@@ -1,36 +1,36 @@
-Você está continuando o desenvolvimento do projeto Dungeons & Talkies (D&T), um MCP server em Python que serve como engine para um AI Dungeon Master em sessões de RPG.
+You are continuing development of the Dungeons & Talkies (D&T) project, an MCP server in Python that serves as the engine for an AI Dungeon Master during RPG sessions.
 
-## Contexto Atual
+## Current Context
 
-O projeto está na fase de design/conceito. Nenhuma linha de código foi escrita. Os documentos de design estão em `docs/`:
+The project is in the design/concept phase. No code has been written yet. The design documents live in `docs/`:
 
-- **README.md** — Visão geral, arquitetura, features list
-- **docs/brainstorm.md** — Sessão de brainstorm completa com decisões tomadas
-- **docs/architecture.md** — Arquitetura detalhada, módulos core, adapters, persistência
-- **docs/data-model.md** — Modelo de dados de todas as entidades (World, Session, Character, NPC, Adventure, Encounter)
-- **docs/mcp-interface.md** — Especificação completa de Tools e Resources do MCP
+- **README.md** — Overview, architecture, feature list
+- **docs/brainstorm.md** — Complete brainstorming session with decisions made
+- **docs/architecture.md** — Detailed architecture, core modules, adapters, persistence
+- **docs/data-model.md** — Data model for all entities (World, Session, Character, NPC, Adventure, Encounter)
+- **docs/mcp-interface.md** — Full specification of MCP Tools and Resources
 
-## Decisões Arquiteturais Tomadas
+## Architectural Decisions Made
 
 - **Backend:** Python
-- **Persistência:** Markdown (OKF) + JSON para estruturas complexas
-- **RAG/Vector Search:** Não planejado
-- **Sistema RPG:** Plugável — core genérico + adapters por sistema
+- **Persistence:** Markdown (OKF) + JSON for complex structures
+- **RAG/Vector Search:** Not planned
+- **RPG System:** Plugable — generic core + per-system adapters
 - **Templates:** Jinja2 + YAML frontmatter
-- **Atributos:** Modelo genérico key-value (funciona pra D&D, CoC, etc.)
-- **Event Log:** Append-only, imutável, por sessão
-- **Primeiro adapter:** D&D 5e (referência)
+- **Attributes:** Generic key-value model (works for D&D, CoC, etc.)
+- **Event Log:** Append-only, immutable, per-session
+- **First adapter:** D&D 5e (reference)
 
-## Arquitetura
+## Architecture
 
 ```
 Players (Chat) → LLM (Creative DM) → MCP Server (Engine) → Persistence (MD/JSON)
 ```
 
-O LLM é o DM criativo. O MCP server é a engine de estado, regras, persistência.
+The LLM is the creative DM. The MCP server is the state, rules, and persistence engine.
 
 ## Status
 
-🟡 Brainstorm finalizado. Documentos de design escritos. Nada codificado ainda.
+🟡 Brainstorm finalized. Design documents written. Nothing coded yet.
 
-Próxima decisão: Definir MVP scope.
+Next decision: Define the MVP scope.

@@ -6,4 +6,4 @@ This file provides context for AI agents working on this project.
 
 When starting a new session, read `CONTINUATION_PROMPT.md` first for full context.
 
-- **CONTINUATION_PROMPT.md** — Prompt de continuação para retomar o projeto em uma nova sessão
+- **CONTINUATION_PROMPT.md** — Continuation prompt to resume the project in a new session
