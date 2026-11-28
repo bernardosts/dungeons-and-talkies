@@ -104,10 +104,14 @@ Enforcement, delivery, undo:
 
 ## 9. DM steer channel
 
-The DM can inject a message directed to the LLM (steer context, veto, edit intent). Rules:
+The DM can inject a message directed to the LLM. It is the only DM-only input channel. Rules:
 - Invisible to players.
 - Not logged as a game event (keeps state/history clean).
 - Distinct from player chat and from the event log.
+- Two effects, decided by the backend at receipt:
+  - Context steer (default): folded into the LLM's next turn as `dm_instruction`; it never changes state directly - the LLM acts on it. Last steer wins (overwrite reducer).
+  - Veto/edit of a pending gated tool: when a gated tool is awaiting approval (interrupt active), the steer is consumed as a decision on that pending approval - veto -> decline; an edit intent -> re-run the tool with the steer text as the edit instruction. This ties steer to the existing approval round-trip (section 13); there is no separate veto mechanism.
+- Precedence: a pending approval takes precedence. While a gate is open, `steer` is consumed as a decision and is NOT folded as context, so the DM cannot inject context into a turn whose gate is already open.
 
 ## 10. Narration layer
 
@@ -175,7 +179,7 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 
 ### DM steer
 
-- A `steer` message is routed to the LLM as steer context (invisible to players, not logged as a game event), per section 9.
+- A `steer` message is DM-only input routed by the backend. If a gated tool is pending (interrupt active), the backend delivers it to `apply_dm_decision` as a decision (veto -> decline; edit intent -> re-run with edits); otherwise it is folded into `dm_instruction` for the next turn (context steer). Either way it is invisible to players and not logged as a game event, per section 9.
 
 ## 14. Resilience and error handling
 
