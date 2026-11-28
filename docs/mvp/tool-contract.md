@@ -27,6 +27,8 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 
 ## 3. Tool contracts
 
+**Read-response envelope.** Reads return a single-object envelope so responses parse uniformly (see mcp-interface.md): single-entity reads wrap the entity (`{world: {...}}`, `{session: {...}}`, `{character: {...}}`, `{npc: {...}}`, `{encounter: {...}}`); list reads wrap a keyed array (`{worlds: [...]}`, `{sessions: [...]}`, `{characters: [...]}`, `{npcs: [...]}`). The bare entity names below (WorldState, CharacterSheet, ...) are the contents of the wrapped object, not the raw response.
+
 ### world.create
 - When to use: at session start, before anything else. Establishes the chronicle.
 - Schema: `{ name: string (req), description: string (req), system?: string (default dnd5e), tags?: string[] }`
@@ -37,7 +39,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 ### world.get
 - When to use: when the DM needs full world state. Read-only.
 - Schema: `{ world_id: string (req) }`
-- Returns: full WorldState
+- Returns: `{ world: <WorldState> }`
 - Errors: WORLD_NOT_FOUND
 - Tier: auto
 
@@ -51,7 +53,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 ### session.get
 - When to use: read session state + roster summary. Read-only. Feeds context every turn.
 - Schema: `{ session_id: string (req) }`
-- Returns: SessionState + roster summary
+- Returns: `{ session: <SessionState + roster summary> }`
 - Errors: SESSION_NOT_FOUND
 - Tier: auto
 
@@ -72,7 +74,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 ### character.get
 - When to use: read a character sheet. Read-only.
 - Schema: `{ character_id: string (req) }`
-- Returns: CharacterSheet
+- Returns: `{ character: <CharacterSheet> }`
 - Errors: CHARACTER_NOT_FOUND
 - Tier: auto
 
@@ -86,7 +88,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 ### character.list
 - When to use: compact roster (HP / status / level) at turn start. Read-only.
 - Schema: `{ session_id: string (req) }`
-- Returns: `[ { id, name, class, level, hp } ]`
+- Returns: `{ characters: [ { id, name, class, level, hp } ] }`
 - Errors: SESSION_NOT_FOUND
 - Tier: auto
 
@@ -100,7 +102,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 ### npc.get
 - When to use: read an NPC sheet. Read-only.
 - Schema: `{ npc_id: string (req) }`
-- Returns: NPCSheet
+- Returns: `{ npc: <NPCSheet> }`
 - Errors: NPC_NOT_FOUND
 - Tier: auto
 
@@ -121,7 +123,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 ### encounter.get
 - When to use: read participant HP/status + outcome + light turn order. Read-only. Feeds context every turn.
 - Schema: `{ encounter_id: string (req) }`
-- Returns: EncounterState
+- Returns: `{ encounter: <EncounterState> }`
 - Errors: ENCOUNTER_NOT_FOUND
 - Tier: auto
 
@@ -137,6 +139,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 - Schema: `{ expression: string (req), modifiers?: { flat?: int, advantage?: bool, disadvantage?: bool }, label?: string }`
 - Returns: `{ expression, rolls[], modifiers, total, breakdown }`
 - Supported: NdX +/- N, advantage/disadvantage, crits (auto 20/1). Defer 4d6dl1/dh1.
+- Determinism: dice uses a seeded RNG; the seed and full breakdown are recorded in the event log so every roll is auditable and replayable. The engine is state-deterministic (deterministic state ops + seeded dice), not truly random (m7).
 - Errors: INVALID_DICE_EXPRESSION
 - Tier: auto
 
@@ -146,6 +149,6 @@ All tools return structured JSON. Errors follow the codes in mcp-interface.md (W
 
 ## 5. Open questions (for v1 design)
 
-- Which fields belong in the "public" read-only view for other players? (defined in harness.md section 11; confirm the exact field list here for character/npc schemas).
+- Which fields belong in the "public" read-only view for other players? Resolved. The canonical public-field list is defined in data-model.md (public: name, class, class_level, hp_current, hp_max, ac, speed, conditions, ability_scores; denylist: notes, secret equipment items, private flags; NPC: public name/stats/ac, denylist notes/faction secrets). This list is authoritative (m11).
 - Do we need batch tools (e.g. apply damage to all PCs at once)? Probably not for v1 single-room.
 - Should `dice.roll` carry a session-scoped label so results can be correlated in narration?

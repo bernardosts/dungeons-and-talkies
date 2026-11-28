@@ -57,7 +57,7 @@ updated_at: 2025-09-17T22:00:00Z
 | `id` | string | Yes | Unique identifier |
 | `name` | string | Yes | World name |
 | `description` | string | Yes | World overview |
-| `system` | string | Yes | Default RPG system |
+| `system` | string | No | RPG system; defaults to dnd5e when omitted |
 | `tags` | string[] | No | Organizational tags |
 | `created_at` | datetime | Yes | Creation timestamp |
 | `updated_at` | datetime | Yes | Last update timestamp |
@@ -177,6 +177,8 @@ updated_at: 2025-09-17T22:30:00Z
 - Waterskin
 - Holy symbol (amulet)
 
+**Equipment item schema.** Each item in `equipment` is an object: `name` (string, required), `quantity` (int, optional, default 1), `weight` (number, optional), `properties` (string[], optional, e.g. `["finesse", "light"]`). The same schema is used for character and NPC inventory.
+
 ## Spells
 - None (Fighter, non-spellcaster)
 
@@ -201,7 +203,7 @@ Grog is a gruff but loyal warrior. Lost his sword in the last encounter.
 | `id` | string | Yes | Unique identifier |
 | `name` | string | Yes | Character name |
 | `type` | enum | Yes | `player_character`, `npc`, `monster` |
-| `system` | string | Yes | RPG system |
+| `system` | string | No | RPG system; defaults to dnd5e when omitted |
 | `world_id` | string | Yes | Parent world |
 | `session_id` | string | No | Current session (null if not in play) |
 | `class` | string | No | Character class |
@@ -213,22 +215,24 @@ Grog is a gruff but loyal warrior. Lost his sword in the last encounter.
 | `ability_scores` | object | Yes | Key-value stat map |
 | `hp_current` | int | Yes | Current HP |
 | `hp_max` | int | Yes | Maximum HP |
-| `ac` | int | Yes | Armor class |
+| `ac` | int | Yes | Armor class; v1 manually maintained, v2 adapter-driven recomputation |
 | `initiative` | int | Yes | Initiative modifier |
 | `speed` | int | No | Movement speed |
 | `conditions` | object | No | Persistent conditions from the sheet: `{condition: rounds_remaining}` e.g. `{poisoned: 2}` |
-| `proficiency_bonus` | int | Yes | Proficiency bonus |
+| `proficiency_bonus` | int | Yes | Proficiency bonus; v1 manually maintained, v2 adapter-driven recomputation |
 | `hit_dice_total` | string | No | e.g., "3d10" |
 | `hit_dice_used` | int | No | HD spent |
 | `saving_throws` | object | No | Proficient saving throws |
 | `skills` | object | No | Skill proficiencies |
-| `equipment` | object[] | Yes | Inventory items |
+| `equipment` | object[] | Yes | Inventory items; item schema `{name, quantity?, weight?, properties?}` |
 | `spells` | object[] | No | Known/prepared spells |
 | `features` | object[] | No | Class/race/background features |
 | `personality` | object | No | Ideals, bonds, flaws, traits |
 | `notes` | string | No | Free-text notes |
 | `created_at` | datetime | Yes | Creation timestamp |
 | `updated_at` | datetime | Yes | Last update timestamp |
+
+**Public fields (player-visible).** When a character sheet is projected to a player's pane, only public fields are shown. Public: `name`, `class`, `class_level`, `hp_current`, `hp_max`, `ac`, `speed`, `conditions`, `ability_scores`. Denylist (never shown to other players): `notes`, secret `equipment` items, and any field flagged private. NPC public fields follow the same rule (public: `name`, `stats`, `ac`; denylist: `notes`, `faction` secrets). This list is canonical; harness.md section 11 and tool-contract.md section 5 reference it.
 
 ---
 
@@ -421,7 +425,8 @@ A discrete game event (combat, social, investigation).
 
 ## Generic Attribute System
 
-All entities use a generic key-value attribute system. This allows the core to work with any RPG system.
+All entities use a generic key-value attribute system. This allows the core to work with any RPG system. Attribute entries support several key types: `stat` (a numeric/percentage base score), `computed` (derived, e.g. an ability modifier), `list` (a repeated collection), and `condition` (a timed status: `{condition: rounds_remaining}`). Beyond raw stats, structured fields model skills, saving throws, spell slots, and conditions (see Skills / Saving Throws). How proficiency + ability modifiers combine is a system computation owned by the adapter; the core stores the resolved values.
+
 
 ```python
 # Example: D&D 5e stats

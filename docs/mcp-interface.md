@@ -22,6 +22,10 @@ This document defines the MCP Tools and Resources that the Dungeons & Talkies se
 
 All tools return structured JSON via MCP's `arguments`/`content` mechanism.
 
+**Read-response envelope (canonical).** Reads return a single-object envelope so the frontend parses responses uniformly: single-entity reads wrap the entity (`{world: {...}}`, `{session: {...}}`, `{character: {...}}`, `{npc: {...}}`, `{encounter: {...}}`); list reads wrap a keyed array (`{worlds: [...]}`, `{sessions: [...]}`, `{characters: [...]}`, `{npcs: [...]}`). Mutations return a status envelope (`{<noun>_id, status, updated_fields}` or the tool-specific envelope). `tool-contract.md` section 3 uses this same envelope.
+
+**v1 slice.** The locked 16-tool v1 slice (scope.md section 3) is: world.create, world.get, session.create, session.get, session.update, character.create, character.get, character.update, character.list, npc.create, npc.get, npc.update, encounter.create, encounter.get, encounter.update, dice.roll. The tools defined here but deferred in v1 (not part of the 16) are: world.update, world.list, session.list, adventure.*, template.*, search, and the resource/URI mechanisms. scope.md is locked; this note records their v1 status here so the 16-tool set is unambiguous.
+
 ### World Management
 
 #### `world.create`

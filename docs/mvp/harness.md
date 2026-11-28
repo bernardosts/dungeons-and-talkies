@@ -127,7 +127,7 @@ DM has full read + write on all data by default - matches real D&D, kills comple
 | Player | full read+write | read-only public fields (name, class, level, HP, status) | read-only as needed |
 
 - The character pane: player edits own sheet (stats, inventory, notes, HP). For others, a compact read-only card showing only public fields.
-- The one filter that must be nailed before coding the pane: other players see only public fields - NOT notes or secret items. Define the field list now so the filter is explicit.
+- The one filter that must be nailed before coding the pane: other players see only public fields - NOT notes or secret items. The canonical public-field list is defined in data-model.md (public: name, class, class_level, hp_current, hp_max, ac, speed, conditions, ability_scores; denylist: notes, secret equipment items, private flags; NPC: public name/stats/ac, denylist notes/faction secrets). This list is authoritative; tool-contract.md section 5 and the character/npc schemas reference it (m11).
 - Private notes are DM-visible by default. If players later want player-only notes, adding a flag is mechanical.
 
 ## 12. Session end
