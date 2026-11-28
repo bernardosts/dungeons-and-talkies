@@ -1,4 +1,4 @@
-# Architecture — Dungeons & Talkies
+# Architecture - Dungeons & Talkies
 
 > Status: Design Phase
 > Last Updated: 2025-09-17
@@ -14,73 +14,73 @@ Dungeons & Talkies is a Python MCP server that provides structured RPG game stat
 ## High-Level Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                      Players                                │
-│           (Humans via Chat / Other AIs)                      │
-└────────────────────────────┬────────────────────────────────┘
-                             │ MCP Protocol (stdio or SSE)
-                             ▼
-┌─────────────────────────────────────────────────────────────┐
-│              LLM = Creative Dungeon Master                  │
-│         Claude / Gemini / Local LLM / etc.                  │
-│                                                             │
-│  • Makes narrative decisions                                │
-│  • Describes scenes and NPCs                                │
-│  • Roleplays NPCs                                           │
-│  • Uses MCP Server as its game engine                       │
-└────────────────────────────┬────────────────────────────────┘
-                             │
-                             ▼
-┌─────────────────────────────────────────────────────────────┐
-│            MCP Server — Dungeons & Talkies                  │
-│                                                             │
-│  ┌─────────────┐  ┌──────────────┐  ┌───────────────────┐  │
-│  │  MCP Layer   │  │ Tools        │  │ Resources         │  │
-│  │             │  │ (execute)    │  │ (read)            │  │
-│  └──────┬──────┘  └──────────────┘  └───────────────────┘  │
-│         │                                                   │
-│  ┌──────▼──────────────────────────────────────────────┐   │
-│  │                  Core Engine                         │   │
-│  │                                                      │   │
-│  │  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌────────┐  │   │
-│  │  │ World    │ │ Session  │ │ Dice     │ │Template│  │   │
-│  │  │ Manager  │ │ Manager  │ │ Engine   │ │ Engine │  │   │
-│  │  └──────────┘ └──────────┘ └──────────┘ └────────┘  │   │
-│  │  ┌──────────┐ ┌──────────┐ ┌──────────────────────┐  │   │
-│  │  │ Persist. │ │ Event    │ │ Attribute System     │  │   │
-│  │  │ Layer    │ │ Log      │ │ (generic key-value)  │  │   │
-│  │  └──────────┘ └──────────┘ └──────────────────────┘  │   │
-│  └──────────────────────────┬───────────────────────────┘   │
-│                             │                               │
-│  ┌──────────────────────────▼───────────────────────────┐   │
-│  │              RPG System Adapters                     │   │
-│  │                                                      │   │
-│  │  ┌──────────┐  ┌──────────┐  ┌──────────────────┐   │   │
-│  │  │ D&D 5e   │  │ Pathfinder│  │ System (future)  │   │   │
-│  │  │ Adapter  │  │ Adapter   │  │    Adapter       │   │   │
-│  │  └──────────┘  └──────────┘  └──────────────────┘   │   │
-│  └──────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────┘
-                             │
-                             ▼
-┌─────────────────────────────────────────────────────────────┐
-│                    Persistence Layer                         │
-│                                                             │
-│  ┌─────────────────────┐  ┌────────────────────────────┐   │
-│  │  Markdown Files     │  │  JSON Files                │   │
-│  │  (human-readable)   │  │  (complex structures)      │   │
-│  │                     │  │                            │   │
-│  │  worlds/            │  │  sessions/                 │   │
-│  │    world-001.md     │  │    session-042.json        │   │
-│  │  characters/        │  │    encounter-state.json    │   │
-│  │    char-001.md      │  │                            │   │
-│  │  npcs/              │  │  templates/                │   │
-│  │    npc-001.md       │  │    (bundled + custom)      │   │
-│  │  adventures/        │  │                            │   │
-│  │    adv-001.md       │  │  inventory/                │   │
-│  │                     │  │    (item definitions)      │   │
-│  └─────────────────────┘  └────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────┘
++-------------------------------------------------------------+
+|                      Players                                |
+|           (Humans via Chat / Other AIs)                      |
++----------------------------+--------------------------------+
+                             | MCP Protocol (stdio or SSE)
+                             v
++-------------------------------------------------------------+
+|              LLM = Creative Dungeon Master                  |
+|         Claude / Gemini / Local LLM / etc.                  |
+|                                                             |
+|  * Makes narrative decisions                                |
+|  * Describes scenes and NPCs                                |
+|  * Roleplays NPCs                                           |
+|  * Uses MCP Server as its game engine                       |
++----------------------------+--------------------------------+
+                             |
+                             v
++-------------------------------------------------------------+
+|            MCP Server - Dungeons & Talkies                  |
+|                                                             |
+|  +-------------+  +--------------+  +-------------------+  |
+|  |  MCP Layer   |  | Tools        |  | Resources         |  |
+|  |             |  | (execute)    |  | (read)            |  |
+|  +------+------+  +--------------+  +-------------------+  |
+|         |                                                   |
+|  +------v----------------------------------------------+   |
+|  |                  Core Engine                         |   |
+|  |                                                      |   |
+|  |  +----------+ +----------+ +----------+ +--------+  |   |
+|  |  | World    | | Session  | | Dice     | |Template|  |   |
+|  |  | Manager  | | Manager  | | Engine   | | Engine |  |   |
+|  |  +----------+ +----------+ +----------+ +--------+  |   |
+|  |  +----------+ +----------+ +----------------------+  |   |
+|  |  | Persist. | | Event    | | Attribute System     |  |   |
+|  |  | Layer    | | Log      | | (generic key-value)  |  |   |
+|  |  +----------+ +----------+ +----------------------+  |   |
+|  +--------------------------+---------------------------+   |
+|                             |                               |
+|  +--------------------------v---------------------------+   |
+|  |              RPG System Adapters                     |   |
+|  |                                                      |   |
+|  |  +----------+  +----------+  +------------------+   |   |
+|  |  | D&D 5e   |  | Pathfinder|  | System (future)  |       |   |
+|  |  | Adapter  |  | Adapter   |  |    Adapter       |       |   |
+|  |  +----------+  +----------+  +------------------+   |   |
+|  +------------------------------------------------------+   |
++-------------------------------------------------------------+
+                             |
+                             v
++-------------------------------------------------------------+
+|                    Persistence Layer                         |
+|                                                             |
+|  +---------------------+  +----------------------------+   |
+|  |  Markdown Files     |  |  JSON Files                |   |
+|  |  (human-readable)   |  |  (complex structures)      |   |
+|  |                     |  |                            |   |
+|  |  worlds/            |  |  sessions/                 |   |
+|  |    world-001.md     |  |    session-042.json        |   |
+|  |  characters/        |  |    encounter-state.json    |   |
+|  |    char-001.md      |  |                            |   |
+|  |  npcs/              |  |  templates/                |   |
+|  |    npc-001.md       |  |    (bundled + custom)      |   |
+|  |  adventures/        |  |                            |   |
+|  |    adv-001.md       |  |  inventory/                |   |
+|  |                     |  |    (item definitions)      |   |
+|  +---------------------+  +----------------------------+   |
++-------------------------------------------------------------+
 ```
 
 ---
@@ -101,7 +101,7 @@ Manages persistent world state.
 
 ### 2. Session Manager
 
-Manages game sessions — isolated gameplay periods within a world.
+Manages game sessions - isolated gameplay periods within a world.
 
 **Responsibilities:**
 - Create/load/save sessions
@@ -359,76 +359,77 @@ Used for structured data with many nested properties.
 
 ```
 dungeons-and-talkies/
-├── README.md
-├── docs/
-│   ├── brainstorm.md
-│   ├── architecture.md
-│   ├── data-model.md
-│   └── mcp-interface.md
-├── src/
-│   ├── __init__.py
-│   ├── main.py              # MCP server entry point
-│   ├── core/
-│   │   ├── __init__.py
-│   │   ├── world/
-│   │   │   ├── __init__.py
-│   │   │   └── manager.py
-│   │   ├── session/
-│   │   │   ├── __init__.py
-│   │   │   └── manager.py
-│   │   ├── dice/
-│   │   │   ├── __init__.py
-│   │   │   └── engine.py
-│   │   ├── template/
-│   │   │   ├── __init__.py
-│   │   │   └── engine.py
-│   │   ├── persistence/
-│   │   │   ├── __init__.py
-│   │   │   ├── markdown.py
-│   │   │   └── json_store.py
-│   │   └── events/
-│   │       ├── __init__.py
-│   │       └── log.py
-│   ├── adapters/
-│   │   ├── __init__.py
-│   │   └── dnd5e/
-│   │       ├── __init__.py
-│   │       └── adapter.py
-│   └── mcp/
-│       ├── __init__.py
-│       ├── server.py
-│       ├── tools/
-│       │   ├── __init__.py
-│       │   └── world_tools.py
-│       │   └── character_tools.py
-│       │   └── dice_tools.py
-│       │   └── session_tools.py
-│       │   └── template_tools.py
-│       └── resources/
-│           ├── __init__.py
-│           └── world_resource.py
-│           └── character_resource.py
-├── templates/
-│   ├── world/
-│   │   └── default.md
-│   ├── character/
-│   │   ├── blank.md
-│   │   └── fighter.md
-│   ├── npc/
-│   │   ├── merchant.md
-│   │   └── guard.md
-│   ├── adventure/
-│   │   └── quest.md
-│   └── encounter/
-│       ├── combat.md
-│       └── social.md
-├── tests/
-│   ├── __init__.py
-│   ├── test_dice_engine.py
-│   ├── test_persistence.py
-│   └── test_template_engine.py
-├── pyproject.toml
-└── .gitignore
++-- README.md
++-- docs/
+|   +-- brainstorm.md
+|   +-- architecture.md
+|   +-- data-model.md
+|   +-- mcp-interface.md
++-- src/
+|   +-- __init__.py
+|   +-- main.py              # MCP server entry point
+|   +-- core/
+|       |   +-- __init__.py
+|       |   +-- world/
+|       |   |   +-- __init__.py
+|       |   |   +-- manager.py
+|       |   +-- session/
+|       |   |   +-- __init__.py
+|       |   |   +-- manager.py
+|       |   +-- dice/
+|       |   |   +-- __init__.py
+|       |   |   +-- engine.py
+|       |   +-- template/
+|       |   |   +-- __init__.py
+|       |   |   +-- engine.py
+|       |   +-- persistence/
+|       |   |   +-- __init__.py
+|       |   |   +-- markdown.py
+|       |   |   +-- json_store.py
+|       |   +-- events/
+|       |       +-- __init__.py
+|       |       +-- log.py
+|   +-- adapters/
+|       |   +-- __init__.py
+|       |   +-- dnd5e/
+|       |       +-- __init__.py
+|       |       +-- adapter.py
+|   +-- mcp/
+|       +-- __init__.py
+|       +-- server.py
+|       +-- tools/
+|       |   +-- __init__.py
+|       |   +-- world_tools.py
+|       |   +-- character_tools.py
+|       |   +-- npc_tools.py
+|       |   +-- encounter_tools.py
+|       |   +-- session_tools.py
+|       |   +-- dice_tools.py
+|       +-- resources/
+|           +-- __init__.py
+|           +-- world_resource.py
+|           +-- character_resource.py
++-- templates/
+|   +-- world/
+|       |   +-- default.md
+|   +-- character/
+|       |   +-- blank.md
+|       |   +-- fighter.md
+|   +-- npc/
+|       |   +-- merchant.md
+|       |   +-- guard.md
+|   +-- adventure/
+|       |   +-- quest.md
+|   +-- encounter/
+|       +-- combat.md
+|       +-- social.md
++-- tests/
+|   +-- __init__.py
+|   +-- test_dice_engine.py
+|   +-- test_persistence.py
+|   +-- test_template_engine.py
++-- pyproject.toml
++-- .gitignore
 ```
 
 ---
@@ -440,8 +441,8 @@ dungeons-and-talkies/
 | MCP transport: stdio or SSE? | Affects deployment model | TBD |
 | Multi-world vs single-world per instance? | Architecture decision | TBD |
 | Where are user templates stored? | Configuration decision | TBD |
-| Template validation — strict or permissive? | UX decision | TBD |
-| Character sheet rendering — markdown or JSON? | Resource format decision | TBD |
+| Template validation - strict or permissive? | UX decision | TBD |
+| Character sheet rendering - markdown or JSON? | Resource format decision | TBD |
 
 ---
 

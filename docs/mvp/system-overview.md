@@ -9,7 +9,7 @@
 | Piece | Responsibility | Nature |
 |-------|----------------|--------|
 | **MCP Server** | Execute tools atomically, persist state, keep the event log. Deterministic. | Engine - "remembers everything" |
-| **Backend** | Own room/session state machine AND run the graph execution harness (LangGraph) on top of that state. | State + orchestration |
+| **Backend** | Own the room lifecycle machine (membership + OPEN/ACTIVE/CLOSED) AND run the graph execution harness (LangGraph). Game entities and the event log are owned by the engine, not the backend. | Room state + orchestration |
 | **Frontend** | Pipe player messages in, render narration and UI state, capture DM steer input. | Dumb pipe + rendering |
 
 ## 2. System topology
@@ -22,7 +22,7 @@
    <------------------- UI state (roster, character pane, room status)
 
 [Backend]
-   - Room/session state machine  (source of truth for the chronicle)
+   - Room lifecycle machine  (membership + OPEN/ACTIVE/CLOSED; NOT game entities)
    - LangGraph harness:
        context assembly -> LLM call -> tool-call emit -> MCP transport -> engine execute -> results -> loop until done
    - LLM adapter (abstract endpoint) -------------------> [LLM endpoint]
@@ -32,6 +32,7 @@
 [MCP Server / engine]
    tools: world / session / character / npc / encounter / dice
    persistence: Markdown + JSON, append-only event log
+   durable source of truth for game entities + event log (backend reads/writes via MCP only)
 ```
 
 ## 3. The critical boundary: harness vs engine

@@ -1,4 +1,4 @@
-# MCP Interface Spec — Dungeons & Talkies
+# MCP Interface Spec  -  Dungeons & Talkies
 
 > Status: Design Phase
 > Last Updated: 2025-09-17
@@ -343,7 +343,7 @@ Roll dice with modifiers.
 - With modifier: `2d6+3`, `1d20-2`
 - Multiple dice types: `2d10+1d4`
 - Drop/higher/lower: `4d6dl1` (drop lowest), `4d6dh1` (drop highest)
-- Advantage/disadvantage: `d20` with `advantage: true` → roll 2d20, take higher
+- Advantage/disadvantage: `d20` with `advantage: true` -> roll 2d20, take higher
 - Critical: auto-20 or auto-1 handling
 
 ---
@@ -535,7 +535,7 @@ Start a new encounter.
 
 #### `encounter.get`
 
-Read encounter state.
+Read encounter state: participants, their HP/status, and outcome.
 
 **Arguments:**
 ```json
@@ -547,33 +547,22 @@ Read encounter state.
 **Response:**
 ```json
 {
-  "encounter": { /* full encounter state with rounds */ }
+  "encounter": { /* encounter_id, name, type, status, participants [{actor_id, hp_current, hp_max, status}], outcome */ }
 }
 ```
 
+Note: v1 `encounter.get` returns participant HP/status + outcome only. Turn order / initiative is deferred to v2 (added when `encounter.update` gains a turn-action model).
+
 #### `encounter.update`
 
-Add a turn or update encounter state.
+Update participant HP/status or end the encounter. v1 uses a flat update model (see scope.md / tool-contract.md). A turn-action model (per-actor turns, rounds) is deferred to v2.
 
 **Arguments:**
 ```json
 {
   "encounter_id": "string (required)",
-  "action": {
-    "type": "add_turn | end_round | end_encounter",
-    "turn": {
-      "actor_id": "string",
-      "actions": [
-        {
-          "type": "attack | spell | move | interact | flee",
-          "target_id": "string (optional)",
-          "roll": "int (optional)",
-          "damage": "int (optional)",
-          "description": "string (optional)"
-        }
-      ]
-    }
-  }
+  "hp_updates": "{ [actor_id]: { hp_current?, status? } } (optional)",
+  "status": "enum (optional, active | completed | aborted)"
 }
 ```
 
@@ -586,9 +575,13 @@ Add a turn or update encounter state.
 }
 ```
 
+Note: `current_round` is only meaningful once rounds are tracked (v2 turn-action model); it is returned for forward compatibility.
+
 ---
 
 ### Template System
+
+> NOTE: The template system is deferred to v2 (scope.md section 5). `template.list` and `template.render` are defined here for completeness and are NOT in the v1 tool set (scope.md section 3).
 
 #### `template.list`
 
@@ -701,7 +694,7 @@ Resources are served as text content in MCP's `resources/read` protocol.
 
 **Example: `world://world-001`**
 
-Returns the full markdown content of `worlds/world-001.md` — frontmatter + body.
+Returns the full markdown content of `worlds/world-001.md`  -  frontmatter + body.
 
 **Example: `character://char-001`**
 

@@ -31,14 +31,38 @@ Note: "one identity per chat room" from early design is dropped. There is one ro
 
 - A room = a chronicle boundary: world + lore + quest + players' characters.
 - Creator of the room = DM. Players join as participants.
-- The room is a state machine (see section 8). Rooms move through: OPEN -> ACTIVE -> CLOSED.
-- Room state and session state live in the backend. Local storage holds only identity.
+- A room is the backend-owned chronicle container. It holds membership (who is in the room) and its lifecycle (OPEN -> ACTIVE -> CLOSED).
+- Creator of the room = DM. Players join as participants.
+- One room = one world. The world is created ONCE, when the room is created, via the engine `world.create` tool over MCP (the backend never imports the engine). `room_id` <-> `world_id` is a 1:1 binding stored in the backend room record.
+- One room can host multiple sessions over time (each kickoff starts a new session in the same world).
+- The room is a state machine. Rooms move through: OPEN -> ACTIVE -> CLOSED.
+
+### Room <-> session <-> world mapping
+
+The "room" (backend) and "session" (engine entity) are distinct. The mapping:
+
+| Room state | Session state (engine) | Meaning |
+|------------|------------------------|---------|
+| OPEN | no active session (or a paused session) | Roster building / players joining / characters created. World exists; no session running. |
+| ACTIVE | `active` | A session is running. |
+| CLOSED | `completed` (or `archived`); room read-only | Session ended; room is a read-only archive. |
+
+- `paused` is a session-level sub-state within an ACTIVE room (a break). It does not change the room state; resuming returns the session to `active`.
+- When the DM starts a new session in the same room, a new engine `session` is created in the same world; the previous session moves to `completed`.
+
+### Source of truth (single durable store per concern)
+
+- Engine (durable, authoritative): all game entities (world, session, character, NPC, encounter) and the immutable event log. Persisted to Markdown/JSON. The backend reads/writes them only through MCP tools; it never imports the engine or keeps its own copy of game state.
+- Backend room machine (backend-owned, durable in backend): `room_id`, membership/roster (which identity has which character, or "pending"), room status (OPEN/ACTIVE/CLOSED), invite code. This is the chronicle-container state; the engine does not know about it.
+- LangGraph State (transient per-run cache): a snapshot of engine state assembled at the start of each run and refreshed in `assemble_context`. It is NOT a checkpointed source of truth for game state and is never used to reconstruct the chronicle after a restart.
+
+Local storage holds only identity.
 
 ## 5. Session-kickoff states
 
 A room being open is not yet a session. Three explicit steps turn a room into a session:
 
-1. DM starts the session -> engine `world.create` + `session.create`. Until this fires, the room is an empty chat box with no state.
+1. DM starts the session -> engine `session.create` (the world was created when the room opened, via engine `world.create`). Until a session starts, the room is an OPEN chat box with no session state.
 2. Each player creates a character. With templates deferred, this needs a real (simple) flow: pick class, generate stats, confirm. If players just type "I'm a wizard", we fall back on model discipline to fill the sheet.
 3. Roster complete -> first turn.
 
@@ -48,7 +72,8 @@ Chat input -> harness assembles context -> calls LLM -> LLM decides tool calls -
 
 - Players never call tools directly. Only the DM's LLM drives state via tools.
 - The state-change mechanism (LLM classifies chat intent, engine enforces + persists) is the differentiator from a plain chat app - but it is SHARED: the engine must validate every change or the state management is fiction.
-- Concurrency: multiple players type asynchronously. Two messages at once could trigger two context builds and duplicate DM responses. Need a turn queue or "DM is thinking" state so turns do not collide. Name this; do not paper over it.
+- Attribution: each player message is attributed to a room member by identity. The backend keeps the room membership map (identity -> character_id, or "pending" if no character yet). The attributing identity and character are attached to the message and carried in the LangGraph State as the turn actor, so context (roster HP, "X says ...") is correct per turn.
+- Turn queue (queue-and-process): incoming player messages are appended to a per-room queue. The backend runs one harness graph invocation per room at a time; while a run is in progress (the "DM is thinking" state), new messages wait in the queue and are not dropped. When the run finishes, the next queued message is processed. This serializes turns without losing any player input, which is the correct default for the controlled 3-4 player test setting.
 
 ## 7. Context payload
 
@@ -97,18 +122,61 @@ DM has full read + write on all data by default - matches real D&D, kills comple
 ## 12. Session end
 
 A backend endpoint marks the room as CLOSED. After CLOSED:
-- The room is read-only - no modification allowed (part of the state machine in section 8).
+- The room is read-only - no modification allowed (part of the room state machine in section 4).
 - Identities can still access it read-only.
 
 Session end is loose for v1 but a room must close cleanly.
 
-## 13. Deferred decisions (carried from scope.md)
+## 13. Wire contract (frontend <-> backend)
+
+The frontend is a dumb pipe; the backend is the only piece that talks to the engine. The wire contract defines how they exchange messages. This is a new spec for v1.
+
+- Transport: WebSocket for a bidirectional, event-driven stream. SSE is the alternative for one-way push. In-process calls are acceptable for the very first prototype, but the protocol below still applies.
+- Message framing: every message is a single JSON object with a `type` field and a `room_id`. The frontend and backend distinguish direction by `type`.
+
+### Frontend -> backend (client messages)
+
+| type | fields | meaning |
+|------|--------|---------|
+| `room.create` | `name` | Create a room; backend returns `room_id` + invite code. |
+| `room.join` | `name`, `invite_code` | Join a room; backend returns `room_id`. |
+| `chat` | `text` | Player text; backend attributes by identity and enqueues. |
+| `steer` | `text` | DM-directed message to the LLM (invisible to players). |
+| `approval` | `encounter_id`, `decision` (`approve`|`reject`|`edit`), `edits?` | Respond to a pending approval. |
+| `room.leave` | - | Leave the room. |
+
+### Backend -> frontend (server events)
+
+| type | fields | meaning |
+|------|--------|---------|
+| `narration` | `text`, `speaker?` | DM/LLM narration or NPC dialogue to all players. |
+| `event` | `kind`, `payload` | Roster/encounter/state change (HP update, encounter start, etc.) for UI refresh. |
+| `room_status` | `status` | Room OPEN/ACTIVE/CLOSED change. |
+| `pending_approval` | `encounter_id`, `summary` | DM gate awaiting a decision. |
+| `error` | `message` | User-facing error (unknown invite code, room closed, etc.). |
+| `history` | `narration[]`, `roster`, `encounter` | State snapshot on cold start or reconnect. |
+
+### Cold start and reconnection
+
+- On join, the backend sends a `history` event with the room's current narration tail, roster, and active encounter so the UI renders immediately.
+- On reconnect, the frontend re-sends `room.join` (or a `resume` with the room_id); the backend re-sends `history` and replays any state events that occurred while disconnected.
+
+### Approval round-trip
+
+- A gated tool call triggers `interrupt()` in the harness. The backend emits `pending_approval` and pauses the graph.
+- The DM's `approval` response resumes the graph with the decision (approve/reject/edit). Reject/edit re-runs the tool with edits or discards it; the outcome is narrated to the room.
+
+### DM steer
+
+- A `steer` message is routed to the LLM as steer context (invisible to players, not logged as a game event), per section 9.
+
+## 14. Deferred decisions (carried from scope.md)
 
 - MCP transport: stdio vs SSE.
 - LLM hosting: which model, API key, cost, latency.
 - Multi-world per instance?
 - Player concurrency model in the chat app (this doc handles it via turn queue + "DM is thinking").
 
-## 14. Risk note
+## 15. Risk note
 
 The biggest threat to a full session is not missing tools - it is the LLM misusing or ignoring them. Model discipline carries the UX. Mitigations: rich tool descriptions with a few-shot example flow, the context payload in section 7, a deterministic event log, and the DM steer channel. The system prompt (the harness's real work) must enforce what counts as an action requiring a tool versus free narration.

@@ -22,8 +22,10 @@ State flows through every node. Fields are either scalars (overwritten) or colle
 | Field | Type | Reducer | Purpose |
 |-------|------|---------|---------|
 | room_id | str | overwrite | chronicle boundary |
+| phase | str | overwrite | OPEN | ACTIVE | IDLE (mirrors the room lifecycle in harness.md section 4); gate before ACTIVE |
 | session_id | Optional[str] | overwrite | active session (None until kickoff) |
 | world_id | Optional[str] | overwrite | parent world |
+| turn_actor | Optional[dict] | overwrite | {identity, character_id} attributing the current turn (set at intake)
 | objective | str | overwrite | current turn objective (from prior narration/DM) |
 | context | dict | overwrite | assembled turn payload fed to the LLM (section 7) |
 | last_response | dict | overwrite | normalized LLM output: {narration, tools} |
@@ -39,7 +41,9 @@ State flows through every node. Fields are either scalars (overwritten) or colle
 | done | bool | overwrite | loop finished |
 | turn_count | int | increment | iterations this run |
 
-Reducer note: use `operator.add` for append reducers; a custom `replace` reducer (`def replace(_prev, new): return new`) for roster/encounter/objective/response_tools/pending_approvals; plain assignment semantics for scalars.
+Reducer note: use `operator.add` for append reducers; a custom `replace` reducer (`def replace(_prev, new): return new`) for roster/encounter/objective/response_tools/pending_approvals/phase/turn_actor; plain assignment semantics for scalars.
+
+**Kickoff gate.** The harness does not drive game state while `phase == OPEN`. In OPEN the LLM may only build/adjust the roster and answer questions; it must not start encounters or mutate session/world state. The phase moves to ACTIVE when the backend calls `session.create` (the engine now has an active session). `turn_actor` is set at intake by the backend membership map. `roster` and `encounter` are refreshed from the engine in `assemble_context`, so the whole State is a transient per-run cache - never a checkpointed source of truth.
 
 ## 4. Nodes
 

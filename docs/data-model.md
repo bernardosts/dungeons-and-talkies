@@ -1,4 +1,4 @@
-# Data Model — Dungeons & Talkies
+# Data Model  -  Dungeons & Talkies
 
 > Status: Design Phase
 > Last Updated: 2025-09-17
@@ -31,13 +31,13 @@ updated_at: 2025-09-17T22:00:00Z
 # The Shattered Kingdoms
 
 ## Geography
-- **The Ashen Wastes** — Scorched desert in the north
-- **Verdant Expanse** — Dense forest covering the central plateau
-- **Coral Coast** — Fractured coastline with hidden coves
+- **The Ashen Wastes**  -  Scorched desert in the north
+- **Verdant Expanse**  -  Dense forest covering the central plateau
+- **Coral Coast**  -  Fractured coastline with hidden coves
 
 ## Factions
-- The Iron Covenant — Mercenary company
-- The Silver Circle — Arcane scholars
+- The Iron Covenant  -  Mercenary company
+- The Silver Circle  -  Arcane scholars
 
 ## Pantheon
 - Solara, Goddess of Dawn
@@ -46,7 +46,7 @@ updated_at: 2025-09-17T22:00:00Z
 
 ## History
 - Year 0: The Godwar begins
-- Year 312: The Sundering — continent splits
+- Year 312: The Sundering  -  continent splits
 ...
 ```
 
@@ -233,7 +233,7 @@ Grog is a gruff but loyal warrior. Lost his sword in the last encounter.
 
 ### NPC
 
-Non-player character. Shares the Character model structure but with NPC-specific fields.
+Non-player character. Shares the Character model structure but with NPC-specific fields. On disk an NPC lives at `npcs/{id}.md` (its own directory, distinct from player characters in `characters/`); monsters are NPCs with combat stats and share this path.
 
 ```markdown
 ---
@@ -533,7 +533,7 @@ version: 1.0
 |--------|--------|---------|
 | World | `worlds/{world_id}.md` | `worlds/world-001.md` |
 | Character | `characters/{character_id}.md` | `characters/char-001.md` |
-| NPC | `characters/{npc_id}.md` | `characters/npc-010.md` |
+| NPC | `npcs/{id}.md` | `npcs/npc-010.md` |
 | Adventure | `adventures/{adventure_id}.md` | `adventures/adv-001.md` |
 | Session | `sessions/{session_id}.json` | `sessions/session-042.json` |
 | Encounter | `sessions/encounters/{encounter_id}.json` | `sessions/encounters/encounter-001.json` |
