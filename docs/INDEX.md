@@ -14,11 +14,12 @@
 
 ## MVP Deliverables
 
-Folder `mvp/` holds the scoped, locked deliverables. Each is a self-contained slice of the design.
+Folder `mvp/` holds the scoped deliverables for the first version. Each is a self-contained slice of the design.
 
-| File | Purpose |
-|------|---------|
-| [scope.md](mvp/scope.md) | **Locked engine MVP.** The 16-tool vertical slice (world/session/character/NPC + minimal encounter + dice), in/out of scope, and the model-discipline risk it mitigates. This is the deliverable the harness drives against. |
+| File | Status | Purpose |
+|------|--------|---------|
+| [scope.md](mvp/scope.md) | LOCKED | Engine MVP: the 16-tool vertical slice (world/session/character/NPC + minimal encounter + dice), in/out of scope, and the model-discipline risk it mitigates. This is the deliverable the harness drives against. |
+| [harness.md](mvp/harness.md) | IN DESIGN | Interface MVP: the chat app (registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility). This is what drives the engine. |
 
 ## Status
 
