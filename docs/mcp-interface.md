@@ -219,7 +219,7 @@ Create a new character.
 {
   "session_id": "string (required)",
   "name": "string (required)",
-  "template": "string (optional, template ID)",
+  "template": "string (optional, accepted but not resolved in v1 - template engine deferred to v2)",
   "data": {
     "class": "string (optional)",
     "race": "string (optional)",
@@ -302,10 +302,12 @@ List characters in a session or world.
 ```json
 {
   "characters": [
-    { "id": "char-001", "name": "...", "class": "Fighter", "level": 3, "hp": "12/12" }
+    { "id": "char-001", "name": "...", "class": "Fighter", "level": 3, "hp": "12/12", "status": "healthy" }
   ]
 }
 ```
+
+**Projection note (public-field view):** this response projects stored fields to a UI-friendly shape. `level` = stored `class_level`; `hp` = `{hp_current}/{hp_max}`; `status` = derived from `conditions` and HP ratio (`healthy` | `wounded` | `down`, etc.), matching the roster description in scope.md. The stored Character schema (data-model.md) uses `class_level`, `hp_current`, `hp_max`, `conditions`; this list view does not expose those raw fields.
 
 ---
 
@@ -364,7 +366,7 @@ Create a new NPC.
   "world_id": "string (required)",
   "session_id": "string (optional)",
   "name": "string (required)",
-  "template": "string (optional, template ID)",
+  "template": "string (optional, accepted but not resolved in v1 - template engine deferred to v2)",
   "data": {
     "description": "string (optional)",
     "role": "string (optional, quest_giver | merchant | villain | ally)",

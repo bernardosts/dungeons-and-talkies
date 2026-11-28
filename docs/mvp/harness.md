@@ -99,6 +99,7 @@ Do NOT make the DM approve every change - that turns combat into an approval bac
 Enforcement, delivery, undo:
 
 - Per-argument tiering: a tier is defined on (tool, argument-path) pairs, not on the whole tool. Only the tiered arguments of a tool are gated; the other arguments of the same tool execute normally. A tool is held in full only when one of its tiered arguments falls in the gated range (tool-contract.md section 2).
+- Tier registry (data structure): a dict keyed by `(tool, arg_path)` -> tier (`auto` | `notify` | `gated`). For numeric args (hp, ac, etc.) a tier entry may also carry a numeric range (min/max) so only values inside the range are gated; a value outside every range for that `(tool, arg_path)` auto-executes. `execute_tools` looks up the tier for each argument path before executing and holds the whole tool when any tiered argument is gated (tool-contract.md section 2).
 - Notify delivery: a notify-tier result carries a delivery target (room_id) and message. The backend relays it to the affected player channel(s); the engine does not push directly to clients.
 - Undo: notify is best-effort and carries a message_id + session_id for logging; full retraction is deferred to v2.
 
@@ -115,7 +116,7 @@ The DM can inject a message directed to the LLM. It is the only DM-only input ch
 
 ## 10. Narration layer
 
-When the engine applies a state change, players must see it ("the rat takes 7 slashing damage"). A silent tool execution disconnects players. The harness translates tool results back into chat prose. This is harness work, not engine work.
+When the engine applies a state change, players must see it ("the rat takes 7 slashing damage"). A silent tool execution disconnects players. Narration is harness work, not engine work: the engine owns state and returns structured results (plus a mechanical `narration_hint` for lifecycle events), and the harness - via the LLM - composes the turn's prose from its own narration text blocks and those mechanical hints. The harness never fabricates story prose directly from raw structured tool results; engine hints are mechanical, not creative. See langgraph-design.md (assemble_context narration) and prompt-strategy.md.
 
 ## 11. Character visibility and access model
 
@@ -144,6 +145,7 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 
 - Transport: WebSocket for a bidirectional, event-driven stream. SSE is the alternative for one-way push. In-process calls are acceptable for the very first prototype, but the protocol below still applies.
 - Message framing: every message is a single JSON object with a `type` field and a `room_id`. The frontend and backend distinguish direction by `type`.
+- Attribution without identity on the wire: the backend maps each connection to its registered identity (section 3), so per-message attribution needs no identity field. v1 has one identity per room, so the connection's identity is the message author. (Multi-identity rooms, if ever added, would carry an `identity_id` on `chat`.)
 
 ### Frontend -> backend (client messages)
 
@@ -153,7 +155,7 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 | `room.join` | `name`, `invite_code` | Join a room; backend returns `room_id`. |
 | `chat` | `text` | Player text; backend attributes by identity and enqueues. |
 | `steer` | `text` | DM-directed message to the LLM (invisible to players). |
-| `approval` | `encounter_id`, `decision` (`approve`|`reject`|`edit`), `edits?` | Respond to a pending approval. |
+| `approval` | `approval_id`, `decision` (`approve`|`reject`|`edit`), `edits?` | Respond to a pending approval. |
 | `room.leave` | - | Leave the room. |
 
 ### Backend -> frontend (server events)
@@ -161,21 +163,21 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 | type | fields | meaning |
 |------|--------|---------|
 | `narration` | `text`, `speaker?` | DM/LLM narration or NPC dialogue to all players. |
-| `event` | `kind`, `payload` | Roster/encounter/state change (HP update, encounter start, etc.) for UI refresh. |
+| `event` | `seq`, `kind`, `payload` | Roster/encounter/state change (HP update, encounter start, etc.) for UI refresh. `seq` is a monotonic event sequence number assigned by the backend. |
 | `room_status` | `status` | Room OPEN/ACTIVE/CLOSED change. |
-| `pending_approval` | `encounter_id`, `summary` | DM gate awaiting a decision. |
+| `pending_approval` | `approval_id`, `tool`, `summary` | DM gate awaiting a decision. |
 | `error` | `message` | User-facing error (unknown invite code, room closed, etc.). |
 | `history` | `narration[]`, `roster`, `encounter` | State snapshot on cold start or reconnect. |
 
 ### Cold start and reconnection
 
 - On join, the backend sends a `history` event with the room's current narration tail, roster, and active encounter so the UI renders immediately.
-- On reconnect, the frontend re-sends `room.join` (or a `resume` with the room_id); the backend re-sends `history` and replays any state events that occurred while disconnected.
+- On reconnect, the frontend re-sends `room.join` (or a `resume` with the room_id and last-seen `seq`); the backend re-sends `history` and replays only the state events whose `seq` is greater than the last-seen `seq`, so replay is exact and idempotent.
 
 ### Approval round-trip
 
-- A gated tool call triggers `interrupt()` in the harness. The backend emits `pending_approval` and pauses the graph.
-- The DM's `approval` response resumes the graph with the decision (approve/reject/edit). Reject/edit re-runs the tool with edits or discards it; the outcome is narrated to the room.
+- A gated tool call triggers `interrupt()` in the harness. The backend emits `pending_approval` (carrying `approval_id` + `tool`) and pauses the graph.
+- The DM's `approval` response (carrying `approval_id`) resumes the graph with the decision (approve/reject/edit). Reject/edit re-runs the tool with edits or discards it; the outcome is narrated to the room.
 
 ### DM steer
 

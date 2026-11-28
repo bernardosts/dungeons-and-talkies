@@ -84,13 +84,13 @@ Affects every LLM call  -  the single most-executed path.
 
 **M1. `encounter.update` has two incompatible models.**
 [CONFIRMED, agent1 + agent3] `scope.md` (LOCKED) and `tool-contract.md` define it as flat
-`{encounter_id, hp_updates?, status?}`. `mcp-interface.md` defines it as a turn-action model
+`{encounter_id, participant_updates?, status?}`. `mcp-interface.md` defines it as a turn-action model
 `{encounter_id, action:{type:add_turn|end_round|end_encounter, turn:{actor_id, actions:[...]}}}`.
 The locked MVP uses the flat model ("Not the full round-by-round spec"), so the turn model is
 v2+ and must not be wired in v1.
 FIX: In `mcp-interface.md`, mark the turn-action `encounter.update` as v2 and pin the flat
-`hp_updates`/`status` model as the authoritative v1 contract; remove the turn/action example from
-the v1 definition.
+`participant_updates`/`status` model as the authoritative v1 contract; remove the turn/action example from
+the v1 definition. RESOLVED (v1): turn-action model marked v2; flat model pinned as authoritative v1; argument name aligned to `participant_updates` across scope.md, tool-contract.md, mcp-interface.md and data-model.md.
 
 **M2. `encounter.get` promises "light turn order" but no engine tool produces it.**
 [CONFIRMED, agent1 + agent3] `scope.md`/`tool-contract.md` say `encounter.get` returns
@@ -99,7 +99,7 @@ HP/status  -  there is no tool to build or maintain initiative/turn order. The p
 no source.
 FIX: Either add a minimal turn-order mechanism (e.g. an initiative list via `encounter.update`)
 or remove "turn order" from the `encounter.get` contract for v1. Do not leave a documented field
-with no backing tool.
+with no backing tool. RESOLVED (v1): "turn order" removed from the encounter.get/encounter.create contract; the initiative VALUE is a `participant_state` field, and round-by-round turn order is deferred to v2 (no backing tool required).
 
 **M3. Missing conditions tracking + no update path for AC / initiative / hp_max.**
 [agent1] D&D combat is condition-driven, yet Character/NPC have no `conditions` field and the

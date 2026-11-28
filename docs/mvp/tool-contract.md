@@ -66,7 +66,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 
 ### character.create
 - When to use: a player creates a character (kickoff step 2). Picks class, generates stats, confirms.
-- Schema: `{ session_id: string (req), name: string (req), template?: string, data?: { class?, race?, background?, ability_scores?, notes? } }`
+- Schema: `{ session_id: string (req), name: string (req), template?: string (optional; accepted but not resolved in v1), data?: { class?, race?, background?, ability_scores?, notes? } }`
 - Returns: `{ character_id }`
 - Errors: SESSION_NOT_FOUND, INVALID_CHARACTER
 - Tier: auto
@@ -94,7 +94,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 
 ### npc.create
 - When to use: a new NPC enters the scene. Every session has NPCs.
-- Schema: `{ world_id: string (req), session_id?: string, name: string (req), template?: string, data?: { description?, role?, faction?, ability_scores?, notes? } }`
+- Schema: `{ world_id: string (req), session_id?: string, name: string (req), template?: string (optional; accepted but not resolved in v1), data?: { description?, role?, faction?, ability_scores?, notes? } }`
 - Returns: `{ npc_id }`
 - Errors: WORLD_NOT_FOUND, INVALID_NPC
 - Tier: gated
@@ -114,22 +114,22 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 - Tier: notify
 
 ### encounter.create
-- When to use: start a combat/social/investigation/exploration encounter. Minimal wrapper (HP/status/outcome/light turn order).
+- When to use: start a combat/social/investigation/exploration encounter. Minimal wrapper (participants/type/location).
 - Schema: `{ session_id: string (req), name: string (req), type: enum(combat|social|investigation|exploration) (req), location: string (req), participants?: { player_characters?: string[], hostile?: string[], neutral?: string[] } }`
 - Returns: `{ encounter_id, name, type, status }`
 - Errors: SESSION_NOT_FOUND
 - Tier: gated
 
 ### encounter.get
-- When to use: read participant HP/status + outcome + light turn order. Read-only. Feeds context every turn.
+- When to use: read participant HP/status + outcome (initiative is a participant field; turn order / round-by-round state deferred to v2). Read-only. Feeds context every turn.
 - Schema: `{ encounter_id: string (req) }`
 - Returns: `{ encounter: <EncounterState> }`
 - Errors: ENCOUNTER_NOT_FOUND
 - Tier: auto
 
 ### encounter.update
-- When to use: update participant HP/status or end the encounter.
-- Schema: `{ encounter_id: string (req), hp_updates?: { [actor_id]: { hp_current?, status? } }, status?: enum(active|completed|aborted) }`
+- When to use: update participant combat fields (HP/ac/speed/initiative/conditions) or end the encounter.
+- Schema: `{ encounter_id: string (req), participant_updates?: { [actor_id]: { hp_current?, hp_max?, ac?, speed?, initiative?, conditions? } }, status?: enum(active|completed|aborted) }`
 - Returns: `{ encounter_id, status, current_round }`
 - Errors: ENCOUNTER_NOT_FOUND
 - Tier: gated (encounter end) / notify (HP updates)

@@ -47,23 +47,26 @@ The backend talks to the engine over MCP protocol (stdio), not by importing it. 
 
 The harness is built as a LangGraph state machine over a shared state object that flows through nodes, rather than a hand-written loop. Nodes are functions that read/update state; edges are control flow; conditional edges branch on the LLM output.
 
-Proposed topology (concrete graph still to be designed):
+Concrete topology (see langgraph-design.md for the shared State schema and node/edge details):
 
 ```
-start -> assemble_context -> llm_node -> conditional_edge
-conditional_edge -> (execute_tools) -> assemble_context   (loop)
-conditional_edge -> finish                                     (done)
+START -> assemble_context -> llm_node -> should_continue
+should_continue --response_tools--> execute_tools -> assemble_context   (loop)
+should_continue --pending_approvals--> await_dm_decision -> apply_dm_decision -> assemble_context   (loop)
+should_continue --end--> publish
 ```
 
-- **assemble_context**: builds the turn payload from room state + recent-chat window + roster HP/status + active encounter + recent events. Never full raw history.
+- **assemble_context**: builds the turn payload from room state + recent-chat window + roster HP/status + active encounter + recent events. Never full raw history. Refreshes roster/encounter from the engine. Idempotent.
 - **llm_node**: calls the LLM adapter with system prompt + tool schema. The prompt enforces what counts as a tool action vs free narration. Emits narration text and/or tool calls.
-- **execute_tools**: runs tool calls via the MCP client against the engine. Gated changes (harness.md section 8) use LangGraph `interrupt()` to wait for DM approval before committing. Results flow back into state.
-- **conditional_edge**: continues the loop or returns control, based on whether the LLM emitted more tool calls.
-- **finish**: publishes narration to chat; UI state is updated.
+- **execute_tools**: runs tool calls via the MCP client against the engine. Auto/notify tools execute immediately; gated tools move to `pending_approvals`. Results flow back into state.
+- **should_continue**: conditional edge (not a node). Routes on phase (kickoff gate: no game-state tool execution while phase != ACTIVE, harness.md section 5), then on pending_approvals/response_tools/done.
+- **await_dm_decision**: when `pending_approvals` is non-empty, calls `graph.interrupt()` and pauses until the DM decides (approve/decline/edit).
+- **apply_dm_decision**: post-resume; executes approved gated tools, discards declined, re-runs edited tools, then loops back to assemble_context.
+- **publish**: emits narration to chat and refreshes UI state.
 
 LangGraph gives the bounded loop, structured shared state, and human-in-the-loop (interrupts) for free - which maps directly onto approval tiers.
 
-## 4.1 LLM substrate: fully abstracted
+## 4.2 LLM substrate: fully abstracted
 
 The LLM is an endpoint behind a single adapter interface (base URL + token + model). Provider/model/key/cost/latency are out of scope - the DM hosts it in v1. The adapter is the only place the harness touches the LLM, so swapping provider or model is a config change, not a code change. LangGraph drives it through its standard LLM calls.
 

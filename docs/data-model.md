@@ -378,28 +378,6 @@ A discrete game event (combat, social, investigation).
     "hostile": ["npc-010", "npc-011", "npc-012"],
     "neutral": []
   },
-  "rounds": [
-    {
-      "round": 1,
-      "turn_order": ["char-001", "npc-010", "char-002", "npc-011"],
-      "turns": [
-        {
-          "actor_id": "char-001",
-          "actions": [
-            {
-              "type": "attack",
-              "target_id": "npc-010",
-              "roll": 15,
-              "modifier": 3,
-              "total": 18,
-              "damage": 7,
-              "damage_type": "slashing"
-            }
-          ]
-        }
-      ]
-    }
-  ],
   "started_at": "2025-09-17T22:30:00Z",
   "ended_at": null
 }
@@ -417,7 +395,7 @@ A discrete game event (combat, social, investigation).
 | `location` | string | Yes | Where it happens |
 | `participants` | object | Yes | Grouped by alignment |
 | `participant_state` | object | No | Live combat snapshot: `{actor_id: {hp_current, hp_max, ac, speed, initiative, conditions}}`; the transient combat values (damage, combat-applied conditions) that differ from the base Character |
-| `rounds` | object[] | Yes | Round-by-round state |
+| `rounds` | object[] | No | Round-by-round turn order (turn-action model) - deferred to v2; the initiative VALUE is tracked as a `participant_state` field, not as turn order |
 | `started_at` | datetime | Yes | Start time |
 | `ended_at` | datetime | No | End time |
 
@@ -490,6 +468,27 @@ SPELL_CAST        = "spell_cast"
 REST_COMPLETED    = "rest_completed"
 NOTE_ADDED        = "note_added"
 ```
+
+Example payloads (the `data` dict is event-specific):
+
+| Event type | `data` payload |
+|------------|----------------|
+| session_started | `{ world_id, title }` |
+| session_ended | `{ ended_at, reason? }` |
+| character_created | `{ character_id, name, class }` |
+| character_updated | `{ character_id, updated_fields: [string], changes: { field: {before, after} } }` |
+| character_died | `{ character_id, cause? }` |
+| npc_created | `{ npc_id, name }` |
+| npc_updated | `{ npc_id, updated_fields: [string], changes: { field: {before, after} } }` |
+| npc_died | `{ npc_id, cause? }` |
+| dice_rolled | `{ session_id, actor_id?, label, expression, roll, breakdown, total }` |
+| encounter_started | `{ encounter_id, name, type, participant_ids: [string] }` |
+| encounter_ended | `{ encounter_id, outcome }` |
+| item_acquired | `{ character_id?, npc_id?, item, quantity }` |
+| item_lost | `{ character_id?, npc_id?, item, quantity }` |
+| spell_cast | `{ caster_id, spell_name, target_ids: [string], roll?, modifier?, total?, damage?, damage_type? }` |
+| rest_completed | `{ session_id, rest_type, hp_restored: { [actor_id]: int } }` |
+| note_added | `{ owner_id, note_id, kind }` |
 
 ## Incremental Summary
 

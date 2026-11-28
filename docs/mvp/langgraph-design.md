@@ -22,16 +22,16 @@ State flows through every node. Fields are either scalars (overwritten) or colle
 | Field | Type | Reducer | Purpose |
 |-------|------|---------|---------|
 | room_id | str | overwrite | chronicle boundary |
-| phase | str | overwrite | OPEN | ACTIVE | IDLE (mirrors the room lifecycle in harness.md section 4); gate before ACTIVE |
+| phase | str | overwrite | OPEN | ACTIVE | CLOSED (mirrors the room lifecycle in harness.md section 4); gate game-state tools while phase != ACTIVE |
 | session_id | Optional[str] | overwrite | active session (None until kickoff) |
 | world_id | Optional[str] | overwrite | parent world |
 | turn_actor | Optional[dict] | overwrite | {identity, character_id} attributing the current turn (set at intake)
 | objective | str | overwrite | current turn objective (from prior narration/DM) |
-| context | dict | overwrite | assembled turn payload fed to the LLM (section 7) |
+| context | dict | overwrite | assembled turn payload fed to the LLM (section 4, assemble_context) |
 | last_response | dict | overwrite | normalized LLM output: {narration, tools} |
 | response_tools | list | replace | tool calls from last_response, consumed once per turn |
 | tool_results | list | append | results of executed tools this turn |
-| pending_approvals | list | replace | gated tool calls awaiting DM decision |
+| pending_approvals | list | replace | list of {approval_id, tool, arg_path, summary} - gated tool calls awaiting DM decision |
 | narration | str | append-join | accumulated narration for this turn |
 | roster | list | replace | compact PC summaries (HP/status/level) |
 | encounter | Optional[dict] | overwrite | active encounter state |
@@ -43,7 +43,7 @@ State flows through every node. Fields are either scalars (overwritten) or colle
 
 Reducer note: use `operator.add` for append reducers; a custom `replace` reducer (`def replace(_prev, new): return new`) for roster/encounter/objective/response_tools/pending_approvals/phase/turn_actor; plain assignment semantics for scalars.
 
-**Kickoff gate.** The harness does not drive game state while `phase == OPEN`. In OPEN the LLM may only build/adjust the roster and answer questions; it must not start encounters or mutate session/world state. The phase moves to ACTIVE when the backend calls `session.create` (the engine now has an active session). `turn_actor` is set at intake by the backend membership map. `roster` and `encounter` are refreshed from the engine in `assemble_context`, so the whole State is a transient per-run cache - never a checkpointed source of truth.
+**Kickoff gate.** The harness does not drive game state while `phase == OPEN`. In OPEN the LLM may only build/adjust the roster and answer questions; it must not start encounters or mutate session/world state. The phase moves to ACTIVE when the backend calls `session.create` (the engine now has an active session). While phase != ACTIVE, should_continue returns 'publish', so the loop never routes to execute_tools - in OPEN the LLM may only narrate/intake (answer questions); character/roster persistence during intake is handled by the backend intake flow, not the game-state tool loop. The game-state tool loop (execute_tools / await_dm_decision / apply_dm_decision) runs only while ACTIVE. `turn_actor` is set at intake by the backend membership map. `roster` and `encounter` are refreshed from the engine in `assemble_context`, so the whole State is a transient per-run cache - never a checkpointed source of truth.
 
 ## 4. Nodes
 
@@ -69,6 +69,7 @@ assemble_context is entered at START and after every execute_tools / apply_dm_de
 ## 6. Conditional edge logic
 
 should_continue(state):
+- if state.phase != "ACTIVE": return "publish"   # kickoff gate: no game-state tool execution while OPEN/CLOSED (harness.md section 5)
 - if state.done: return "publish"
 - elif state.pending_approvals: return "await_dm_decision"
 - elif state.response_tools: return "execute_tools"

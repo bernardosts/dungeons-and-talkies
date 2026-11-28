@@ -245,10 +245,10 @@ Tools are the primary interface for the LLM-DM to interact with the game state.
 | `create_session` | `{world_id, title?}` | `{session_id}` | Start a new session |
 | `load_session` | `{session_id}` | `SessionState` | Load a session |
 | `save_session` | `{session_id}` | `{status}` | Persist session |
-| `create_character` | `{session_id, data, template?}` | `{character_id}` | Create a character |
+| `create_character` | `{session_id, data, template? (accepted but not resolved in v1)}` | `{character_id}` | Create a character |
 | `edit_character` | `{character_id, updates}` | `{character_id}` | Modify character |
 | `get_character` | `{character_id}` | `CharacterSheet` | Read character sheet |
-| `create_npc` | `{world_id, data, template?}` | `{npc_id}` | Create an NPC |
+| `create_npc` | `{world_id, data, template? (accepted but not resolved in v1)}` | `{npc_id}` | Create an NPC |
 | `edit_npc` | `{npc_id, updates}` | `{npc_id}` | Modify NPC |
 | `get_npc` | `{npc_id}` | `NPCSheet` | Read NPC sheet |
 | `roll_dice` | `{expression, modifiers?}` | `{result, breakdown}` | Roll dice |
@@ -285,7 +285,7 @@ Used for human-readable entities. YAML frontmatter for structured metadata.
 id: char-001
 name: Grog Steelblade
 class: Fighter
-level: 3
+class_level: 3
 race: Human
 system: dnd5e
 world: world-001
@@ -333,7 +333,8 @@ Used for structured data with many nested properties.
   "location": "Cellar of the Old Inn",
   "participants": {
     "player_characters": ["char-001", "char-002"],
-    "npcs": ["npc-010", "npc-011"]
+    "hostile": ["npc-010", "npc-011"],
+    "neutral": []
   },
   "rounds": [
     {
@@ -342,7 +343,7 @@ Used for structured data with many nested properties.
         {
           "actor_id": "char-001",
           "actions": [
-            {"type": "attack", "target": "npc-010", "roll": 15, "damage": 7}
+            {"type": "attack", "target_id": "npc-010", "roll": 15, "modifier": 3, "total": 18, "damage": 7, "damage_type": "slashing"}
           ]
         }
       ]
@@ -352,6 +353,8 @@ Used for structured data with many nested properties.
   "started_at": "2025-09-17T22:30:00Z"
 }
 ```
+
+> Format illustration only. `rounds` (round-by-round turn order / turn-action model) is deferred to v2; v1 tracks combat state via `participant_state` (data-model.md). The example's nested structure shows JSON nesting, not a v1 encounter contract.
 
 ---
 

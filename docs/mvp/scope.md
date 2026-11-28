@@ -33,20 +33,20 @@ Each mutating tool auto-appends an immutable event to the session log; there is 
 - `session.update({session_id, updates:{title?, notes?, status?}})`
 
 **Character**
-- `character.create({session_id, name, template?, data?})` -> `{character_id}`
+- `character.create({session_id, name, template? (optional; accepted but not resolved in v1), data?})` -> `{character_id}`
 - `character.get({character_id})` -> full sheet
 - `character.update({character_id, updates})`
 - `character.list({session_id})` -> compact roster (HP / status / level)
 
 **NPC**
-- `npc.create({world_id, session_id?, name, template?, data?})` -> `{npc_id}`
+- `npc.create({world_id, session_id?, name, template? (optional; accepted but not resolved in v1), data?})` -> `{npc_id}`
 - `npc.get({npc_id})` -> full sheet
 - `npc.update({npc_id, updates})`
 
 **Encounter (minimal)**
 - `encounter.create({session_id, name, type, location, participants?})` -> `{encounter_id}`
-- `encounter.get({encounter_id})` -> participant HP / status + outcome + light turn order
-- `encounter.update({encounter_id, hp_updates?, status?})`
+- `encounter.get({encounter_id})` -> participant HP / status + outcome (initiative is a participant field; turn order / round-by-round state deferred to v2)
+- `encounter.update({encounter_id, participant_updates?, status?})`
 
 **Dice**
 - `dice.roll({expression, modifiers?, label?})` -> `{rolls, total, breakdown}`
@@ -62,7 +62,8 @@ Each mutating tool auto-appends an immutable event to the session log; there is 
 ## 5. Out of scope (deferred to v2+)
 
 - Full adventure structure (acts / scenes / hooks).
-- Template engine (Jinja2 / YAML templating).
+- Template engine (Jinja2 / YAML templating). template? params in the v1 signatures above are accepted but not resolved; resolution is deferred to v2.
+- world.update / world.list / session.list - deferred to v2 (v1 has world.create/get, session.create/get/update only).
 - Generic SystemAdapter framework - D&D 5e hardcoded behind a stable interface, refactored later.
 - Search tool.
 - Resource URIs (`world://...`) - serve via tools only; add resources in v2.
