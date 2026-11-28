@@ -30,9 +30,16 @@ Folder `mvp/` holds the scoped deliverables for the first version. Each is a sel
 | [tool-contract.md](mvp/tool-contract.md) | IN DESIGN | Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges mcp-interface.md to executable tool calling. |
 | [langgraph-design.md](mvp/langgraph-design.md) | IN DESIGN | The graph itself: shared State schema (with reducers), nodes, conditional edges, the loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready. |
 
+## Adversarial Review
+
+| File | Status | Purpose |
+|------|--------|---------|
+| [ADVERSARIAL_REVIEW.md](mvp/ADVERSARIAL_REVIEW.md) | COMPLETE | Full adversarial review of the entire MVP design (engine, harness, frontend) checked against the other docs and against real 3-4 player session needs. Verdict: PASS-WITH-ISSUES. Read before implementation; drives the remediation order. |
+
 ## Status
 
 - Design phase: complete. No code written yet.
+- Adversarial review of the entire MVP design: complete, in `docs/mvp/ADVERSARIAL_REVIEW.md`.
 - Engine MVP scope: locked in `docs/mvp/scope.md`.
 - Harness (Telegram/local chat app): in design; see `docs/mvp/harness.md`.
 - System overview (engine + harness + frontend): in design; see `docs/mvp/system-overview.md`.
