@@ -23,7 +23,7 @@ From harness.md section 8. The tier decides whether a change needs a DM gate bef
 - **notify** - executes; DM sees it narratively (harmless updates like HP changes, notes).
 - **gated** - waits for DM approval via LangGraph `interrupt()` before committing (new NPC, item acquisition, character death, encounter end).
 
-The tier is enforced by the `execute_tools` node using a per-tool registry.
+The tier is enforced by the `execute_tools` node using a **per-argument** registry (keyed by `(tool, argument-path)`), so only the tiered arguments of a tool are gated, not the whole tool. Notify results are delivered by the backend to the affected player channel(s) and carry a `message_id` + `session_id` for logging; full retraction (undo) is deferred to v2.
 
 ## 3. Tool contracts
 

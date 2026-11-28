@@ -82,6 +82,7 @@ Every turn the DM's LLM is fed:
 - Roster HP/status summary (all PCs).
 - Active encounter + participant HP.
 - Recent events and a recent-chat window (never raw full history - avoid context overflow and cost).
+- Current session summary (the incremental summary flushed into the chronicle per the feed loop - data-model.md), giving a compact continuity anchor.
 
 This payload is the harness's highest-leverage artifact. A good one makes a 3-4 player session work without the DM losing thread.
 
@@ -94,6 +95,12 @@ The DM decides tiers; this doc presents a default. Tiers decide whether a state 
 - Gated: meaningful state changes (new NPC, item acquisition, character death, encounter end). DM approves/declines before commit.
 
 Do NOT make the DM approve every change - that turns combat into an approval backlog against 3-4 async players.
+
+Enforcement, delivery, undo:
+
+- Per-argument tiering: a tier is defined on (tool, argument-path) pairs, not on the whole tool. Only the tiered arguments of a tool are gated; the other arguments of the same tool execute normally. A tool is held in full only when one of its tiered arguments falls in the gated range (tool-contract.md section 2).
+- Notify delivery: a notify-tier result carries a delivery target (room_id) and message. The backend relays it to the affected player channel(s); the engine does not push directly to clients.
+- Undo: notify is best-effort and carries a message_id + session_id for logging; full retraction is deferred to v2.
 
 ## 9. DM steer channel
 
@@ -170,13 +177,25 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 
 - A `steer` message is routed to the LLM as steer context (invisible to players, not logged as a game event), per section 9.
 
-## 14. Deferred decisions (carried from scope.md)
+## 14. Resilience and error handling
+
+The harness must fail forward, never crash the run. The LangGraph State carries an `error` field (`{stage, message}`) so failures are observable and recoverable.
+
+- LLM exception/timeout -> retry with bounded backoff; on exhaustion, record the error, narrate a short bridge, and continue.
+- MCP tool raises an unexpected exception -> record it in `tool_results` as a structured error (not a crash). The harness feeds it back into context so the LLM narrates the failure and recovers (per prompt-strategy.md malformed-response handling).
+- MCP subprocess dies mid-run -> redrive: restart the subprocess, replay the last in-flight tool call, and continue. The event log is append-only, so a replayed call is idempotent-safe (the engine dedupes by event id).
+- Interrupt hangs (DM does not decide) -> reaper: after a timeout, the harness escalates by auto-declining the gated tool with a narrated "the DM is slow to respond; nothing happens" and continues, so 3-4 async players are not blocked by one absent DM.
+- max_iterations reached -> hard stop: record the error, publish a controlled closing narration, and end the turn cleanly.
+
+See langgraph-design.md (execute_tools error handling, checkpoint store) and prompt-strategy.md.
+
+## 15. Deferred decisions (carried from scope.md)
 
 - MCP transport: stdio vs SSE.
 - LLM hosting: which model, API key, cost, latency.
 - Multi-world per instance?
 - Player concurrency model in the chat app (this doc handles it via turn queue + "DM is thinking").
 
-## 15. Risk note
+## 16. Risk note
 
 The biggest threat to a full session is not missing tools - it is the LLM misusing or ignoring them. Model discipline carries the UX. Mitigations: rich tool descriptions with a few-shot example flow, the context payload in section 7, a deterministic event log, and the DM steer channel. The system prompt (the harness's real work) must enforce what counts as an action requiring a tool versus free narration.

@@ -547,21 +547,21 @@ Read encounter state: participants, their HP/status, and outcome.
 **Response:**
 ```json
 {
-  "encounter": { /* encounter_id, name, type, status, participants [{actor_id, hp_current, hp_max, status}], outcome */ }
+  "encounter": { /* encounter_id, name, type, status, participants, participant_state, outcome */ }
 }
 ```
 
-Note: v1 `encounter.get` returns participant HP/status + outcome only. Turn order / initiative is deferred to v2 (added when `encounter.update` gains a turn-action model).
+Note: v1 `encounter.get` returns participant combat fields (hp_current, hp_max, ac, speed, initiative, conditions) + outcome. Turn ORDER (rounds, whose turn) is deferred to v2 (added when `encounter.update` gains a turn-action model); the initiative VALUE is tracked as a participant field, not the turn order.
 
 #### `encounter.update`
 
-Update participant HP/status or end the encounter. v1 uses a flat update model (see scope.md / tool-contract.md). A turn-action model (per-actor turns, rounds) is deferred to v2.
+Update participant combat fields or end the encounter. v1 uses a flat update model (see scope.md / tool-contract.md). A turn-action model (per-actor turns, rounds) is deferred to v2.
 
 **Arguments:**
 ```json
 {
   "encounter_id": "string (required)",
-  "hp_updates": "{ [actor_id]: { hp_current?, status? } } (optional)",
+  "participant_updates": "{ [actor_id]: { hp_current?, hp_max?, ac?, speed?, initiative?, conditions? } } (optional)",
   "status": "enum (optional, active | completed | aborted)"
 }
 ```

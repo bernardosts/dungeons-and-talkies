@@ -216,6 +216,7 @@ Grog is a gruff but loyal warrior. Lost his sword in the last encounter.
 | `ac` | int | Yes | Armor class |
 | `initiative` | int | Yes | Initiative modifier |
 | `speed` | int | No | Movement speed |
+| `conditions` | object | No | Persistent conditions from the sheet: `{condition: rounds_remaining}` e.g. `{poisoned: 2}` |
 | `proficiency_bonus` | int | Yes | Proficiency bonus |
 | `hit_dice_total` | string | No | e.g., "3d10" |
 | `hit_dice_used` | int | No | HD spent |
@@ -411,6 +412,7 @@ A discrete game event (combat, social, investigation).
 | `status` | enum | Yes | `active`, `completed`, `aborted` |
 | `location` | string | Yes | Where it happens |
 | `participants` | object | Yes | Grouped by alignment |
+| `participant_state` | object | No | Live combat snapshot: `{actor_id: {hp_current, hp_max, ac, speed, initiative, conditions}}`; the transient combat values (damage, combat-applied conditions) that differ from the base Character |
 | `rounds` | object[] | Yes | Round-by-round state |
 | `started_at` | datetime | Yes | Start time |
 | `ended_at` | datetime | No | End time |
@@ -483,6 +485,10 @@ SPELL_CAST        = "spell_cast"
 REST_COMPLETED    = "rest_completed"
 NOTE_ADDED        = "note_added"
 ```
+
+## Incremental Summary
+
+The feed loop (engine -> harness -> chronicle) is half of the model. The engine maintains a rolling **incremental summary** of the session event log: a small text block (one to two paragraphs) that it rewrites after each encounter ends and periodically during play, summarizing recent events without re-summarizing the whole log. The engine flushes this summary into the chronicle (the world.md body) so the durable chronicle grows in bounded chunks rather than as the raw event log. The harness reads the current summary into turn context alongside recent_chat/recent_events, giving the LLM a compact continuity anchor. The summary is derived state (never a source of truth); the event log remains authoritative. The summary field lives on the Session record (see Session fields). See harness.md (context assembly) and langgraph-design.md (assemble_context).
 
 ---
 

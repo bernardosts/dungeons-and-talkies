@@ -49,11 +49,11 @@ Reducer note: use `operator.add` for append reducers; a custom `replace` reducer
 
 1. **assemble_context** - reads raw state (recent_chat, roster, encounter, events, dm_instruction), builds `context`, refreshes `roster`/`encounter` from session state via engine queries. Idempotent; runs before every LLM call so context is always fresh.
 2. **llm_node** - calls the LLM adapter with system prompt + `context` + tool schema (tool-contract.md). Normalizes output into `last_response` ({narration, tools}), sets `response_tools`, appends narration to `narration`, sets `objective`.
-3. **execute_tools** - iterates `response_tools`. For each: determine tier from the per-tool registry (tool-contract.md section 2). Auto/notify -> execute via MCP client now, append result to `tool_results`. Gated -> move to `pending_approvals`. Clears `response_tools`.
+3. **execute_tools** - iterates `response_tools`. For each: determine tier (per-argument, per harness.md section 8). Auto/notify -> execute via MCP client now, append result (or a structured error) to `tool_results`. Gated -> move to `pending_approvals`. Clears `response_tools`. MCP exceptions are captured as structured errors here (never crashes); a dead subprocess triggers redrive (harness.md section 14).
 4. **should_continue** - conditional edge function (section 6). Not a node; it routes.
 5. **await_dm_decision** - when `pending_approvals` is non-empty, calls `graph.interrupt()` and pauses until the DM decides (approve/decline). Resumes into apply_dm_decision.
 6. **apply_dm_decision** - post-resume: for each pending approval, execute approved gated tools via MCP (append to tool_results), discard declined. Clears pending_approvals. Loops back to assemble_context.
-7. **publish** - finish node: publish `narration` to chat, update UI state (roster/encounter) in the backend, set done.
+7. **publish** - finish node: assemble the turn narration = LLM text blocks + any engine `narration_hint`s collected in `tool_results` (narration ownership: LLM owns story narration, engine owns state; hints are mechanical only), publish it to chat, update UI state (roster/encounter) in the backend, set done.
 
 ## 5. Topology
 
@@ -105,12 +105,13 @@ Recommend native for v1; keep the envelope as the normalized internal shape so s
 ## 10. Safety bounds
 
 - max_iterations set on the graph to bound runaway loops (system-overview.md section 8).
-- Per-tool tier registry enforces approval before gated commits.
+- Per-argument tier registry enforces approval before gated commits.
 - assemble_context trims recent_chat/recent_events to their windows (never raw full history).
+- Resilience (harness.md section 14): an `error` State field records stage/message; LLM timeouts retry with backoff, MCP exceptions become structured results, dead subprocesses are redriven, hanging interrupts are reaped, and max_iterations forces a clean hard stop.
 
 ## 11. Open questions (for v1 design)
 
-- Exact reducer set and whether roster/encounter are queried from the engine each turn or cached in state.
+- Exact reducer set and whether roster/encounter are queried from the engine each turn or cached in state. RESOLVED: roster/encounter are queried from the engine each turn in `assemble_context`; State is a transient per-run cache, never a checkpointed source of truth.
 - Whether DM steer (dm_instruction) should also be able to veto/modify pending tools, or only fold into context.
 - Whether publish should send narration incrementally (streaming) or as one message per turn.
 - Checkpoint store TTL / cleanup for completed sessions.

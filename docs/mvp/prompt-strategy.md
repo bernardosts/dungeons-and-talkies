@@ -59,6 +59,8 @@ The envelope below is the **normalized internal shape** produced from the model'
 - A tool raises an unexpected exception -> recorded in `last_response.error`; the harness records it as a loop event, narrates the failure, and continues.
 - The model returns a tool call but no narration text -> `narration` is empty; the turn still executes its tools.
 
+**Narration ownership.** Ownership is unambiguous: the LLM owns all story narration; the engine owns all game state. Engine tools return structured results only - never narration text. The LLM composes the turn's narration from (a) its own text blocks and (b) the structured tool results the harness feeds back into context. For deterministic engine-driven lifecycle events the LLM may not narrate on the same pass (session start/end, encounter completed, world creation), the engine includes a `narration_hint` in its result, which the harness appends to the turn narration. The harness never fabricates story narration; hints are mechanical, not creative. See langgraph-design.md (publish node) and harness.md.
+
 ## 6. Approaches (config-selectable)
 
 - **strict** - minimal free narration; everything mechanical goes through tools. Best for reliability testing and fast iteration.
