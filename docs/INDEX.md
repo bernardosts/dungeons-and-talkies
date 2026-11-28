@@ -22,6 +22,13 @@ Folder `mvp/` holds the scoped deliverables for the first version. Each is a sel
 | [harness.md](mvp/harness.md) | IN DESIGN | Interface MVP: the chat app (registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility). This is what drives the engine. |
 | [system-overview.md](mvp/system-overview.md) | IN DESIGN | High-level architecture of the whole MVP: the three pieces (engine, backend+harness, frontend), the harness/engine boundary, the bounded LLM loop, transport/process model, and safety constraints. Read this to see how all pieces fit together. |
 
+### Harness Implementation Specs
+
+| File | Status | Purpose |
+|------|--------|---------|
+| [prompt-strategy.md](mvp/prompt-strategy.md) | IN DESIGN | The configurable system prompt (role, tool-vs-narration discipline, few-shot flow, output envelope). Prompt-as-data: approaches (strict/balanced/guided) selectable via config with hot-reload, so you can test driving strategies without code changes. |
+| [tool-contract.md](mvp/tool-contract.md) | IN DESIGN | Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges mcp-interface.md to executable tool calling. |
+
 ## Status
 
 - Design phase: complete. No code written yet.
