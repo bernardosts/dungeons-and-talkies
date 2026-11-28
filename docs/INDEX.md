@@ -1,7 +1,7 @@
 # Documentation Index
 
 > The design documentation for Dungeons & Talkies (D&T), an MCP server that powers an AI Dungeon Master for RPG sessions.
-> Read order: brainstorm -> architecture -> data-model -> mcp-interface -> docs/mvp/ (scoped deliverables).
+> Read order: brainstorm -> architecture -> data-model -> mcp-interface -> docs/mvp/system-overview.md (scoped deliverables).
 
 ## Design Phase
 
@@ -20,9 +20,11 @@ Folder `mvp/` holds the scoped deliverables for the first version. Each is a sel
 |------|--------|---------|
 | [scope.md](mvp/scope.md) | LOCKED | Engine MVP: the 16-tool vertical slice (world/session/character/NPC + minimal encounter + dice), in/out of scope, and the model-discipline risk it mitigates. This is the deliverable the harness drives against. |
 | [harness.md](mvp/harness.md) | IN DESIGN | Interface MVP: the chat app (registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility). This is what drives the engine. |
+| [system-overview.md](mvp/system-overview.md) | IN DESIGN | High-level architecture of the whole MVP: the three pieces (engine, backend+harness, frontend), the harness/engine boundary, the bounded LLM loop, transport/process model, and safety constraints. Read this to see how all pieces fit together. |
 
 ## Status
 
 - Design phase: complete. No code written yet.
 - Engine MVP scope: locked in `docs/mvp/scope.md`.
-- Harness (Telegram/local chat app): in design; see `docs/harness.md` once written.
+- Harness (Telegram/local chat app): in design; see `docs/mvp/harness.md`.
+- System overview (engine + harness + frontend): in design; see `docs/mvp/system-overview.md`.
