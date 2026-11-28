@@ -28,6 +28,7 @@ Folder `mvp/` holds the scoped deliverables for the first version. Each is a sel
 |------|--------|---------|
 | [prompt-strategy.md](mvp/prompt-strategy.md) | IN DESIGN | The configurable system prompt (role, tool-vs-narration discipline, few-shot flow, output envelope). Prompt-as-data: approaches (strict/balanced/guided) selectable via config with hot-reload, so you can test driving strategies without code changes. |
 | [tool-contract.md](mvp/tool-contract.md) | IN DESIGN | Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges mcp-interface.md to executable tool calling. |
+| [langgraph-design.md](mvp/langgraph-design.md) | IN DESIGN | The graph itself: shared State schema (with reducers), nodes, conditional edges, the loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready. |
 
 ## Status
 
