@@ -9,7 +9,7 @@
 | Piece | Responsibility | Nature |
 |-------|----------------|--------|
 | **MCP Server** | Execute tools atomically, persist state, keep the event log. Deterministic. | Engine - "remembers everything" |
-| **Backend** | Own room/session state machine AND run the graph execution harness (the LLM loop) on top of that state. | State + orchestration |
+| **Backend** | Own room/session state machine AND run the graph execution harness (LangGraph) on top of that state. | State + orchestration |
 | **Frontend** | Pipe player messages in, render narration and UI state, capture DM steer input. | Dumb pipe + rendering |
 
 ## 2. System topology
@@ -23,9 +23,11 @@
 
 [Backend]
    - Room/session state machine  (source of truth for the chronicle)
-   - Graph execution harness (LLM loop):
-       context assembly -> LLM call -> tool-call emit -> MCP transport -> engine execute -> results -> repeat until done
-   - MCP client --------MCP protocol (stdio or SSE)------> [MCP Server / engine]
+   - LangGraph harness:
+       context assembly -> LLM call -> tool-call emit -> MCP transport -> engine execute -> results -> loop until done
+   - LLM adapter (abstract endpoint) -------------------> [LLM endpoint]
+   - MCP client --------MCP protocol (stdio)------------> [MCP Server / engine]
+   - subprocess --------stdio ---------------------------> [MCP Server / engine]
 
 [MCP Server / engine]
    tools: world / session / character / npc / encounter / dice
@@ -38,25 +40,36 @@
 - The **harness decides what to do next** - it runs the bounded loop that drives the engine.
 - The harness lives in the backend, on top of the state machine. Do NOT put the LLM loop inside the MCP server: a deterministic executor must not carry nondeterministic orchestration.
 
-The backend talks to the engine over MCP protocol (stdio or SSE), not by importing it. This keeps the engine independently usable and preserves the boundary.
+The backend talks to the engine over MCP protocol (stdio), not by importing it. This keeps the engine independently usable and preserves the boundary.
 
-## 4. The graph execution harness (the loop)
+## 4. The graph execution harness (LangGraph)
 
-Triggered by one player message, it is a BOUNDED loop:
+The harness is built as a LangGraph state machine over a shared state object that flows through nodes, rather than a hand-written loop. Nodes are functions that read/update state; edges are control flow; conditional edges branch on the LLM output.
 
-1. Player message arrives at the backend; it is enqueued (see concurrency guard, section 8).
-2. Context assembled from room state + recent-chat window + roster HP/status + active encounter + recent events. Never full raw history.
-3. LLM called with system prompt + tool schema. The prompt enforces what counts as a tool action vs free narration.
-4. LLM emits narration text and/or one or more tool calls.
-5. Tool calls are executed via the MCP client against the engine. Gated changes (section 8 of harness.md) are queued for DM approval before commit.
-6. Results are fed back into the loop context. Repeat until the LLM signals done OR a step budget is reached.
-7. Narration is published to chat; UI state is updated.
+Proposed topology (concrete graph still to be designed):
+
+```
+start -> assemble_context -> llm_node -> conditional_edge
+conditional_edge -> (execute_tools) -> assemble_context   (loop)
+conditional_edge -> finish                                     (done)
+```
+
+- **assemble_context**: builds the turn payload from room state + recent-chat window + roster HP/status + active encounter + recent events. Never full raw history.
+- **llm_node**: calls the LLM adapter with system prompt + tool schema. The prompt enforces what counts as a tool action vs free narration. Emits narration text and/or tool calls.
+- **execute_tools**: runs tool calls via the MCP client against the engine. Gated changes (harness.md section 8) use LangGraph `interrupt()` to wait for DM approval before committing. Results flow back into state.
+- **conditional_edge**: continues the loop or returns control, based on whether the LLM emitted more tool calls.
+- **finish**: publishes narration to chat; UI state is updated.
+
+LangGraph gives the bounded loop, structured shared state, and human-in-the-loop (interrupts) for free - which maps directly onto approval tiers.
+
+## 4.1 LLM substrate: fully abstracted
+
+The LLM is an endpoint behind a single adapter interface (base URL + token + model). Provider/model/key/cost/latency are out of scope - the DM hosts it in v1. The adapter is the only place the harness touches the LLM, so swapping provider or model is a config change, not a code change. LangGraph drives it through its standard LLM calls.
 
 ## 5. Transport and process model
 
 - For v1: **same process** for backend + harness (less plumbing; the context it needs is already there). They are distinct modules so the harness can be extracted into its own orchestrator service later without a rewrite.
-- The engine runs as a **subprocess** driven over stdio by the backend's MCP client. This keeps the engine portable and independently testable.
-- SSE transport is deferred; stdio is the default.
+- The engine runs as a **subprocess** driven over **stdio** by the backend's MCP client. This keeps the engine portable and independently testable. SSE transport is deferred; stdio is the default.
 
 ## 6. Engine interface (what the harness calls)
 
@@ -71,8 +84,8 @@ The harness drives the engine purely through the ~16 tools locked in scope.md: w
 
 ## 8. Safety constraints on the loop
 
-- **Step budget / timeout** - bound the loop so an LLM cannot spin forever against the engine on one player message.
-- **Concurrency guard** - a turn queue or "DM is thinking" state so two players' messages do not interleave two loops and duplicate narration. One active harness run per room at a time.
+- **Step budget** - LangGraph's max iterations bounds the loop so an LLM cannot spin forever against the engine on one player message.
+- **Single room, no parallel requests** - v1 serves exactly one room at a time in a controlled test setting. This removes the concurrency guard as a concern for now; there is only one active harness run per deployment. Revisit only when scaling to multiple rooms.
 - **Gated changes** - meaningful state changes require DM approval before committing (see harness.md section 8).
 
 ## 9. Deferred decisions
