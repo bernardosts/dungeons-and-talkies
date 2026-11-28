@@ -1,0 +1,151 @@
+# Tool Contract - Dungeons & Talkies
+
+> Status: IN DESIGN
+> Date: 2025-09-17
+> Companion to harness.md, prompt-strategy.md, and scope.md / mcp-interface.md. Bridges the full MCP spec (mcp-interface.md) and LangGraph. This is the executable raw material the harness needs to choose which tool to call and when.
+
+## 1. Purpose
+
+For each tool, define:
+- **When to use** - guidance the prompt injects so the LLM picks the right tool.
+- **JSON schema** - the parameter contract LangGraph tool-calling consumes directly.
+- **Return shape** - what the harness gets back.
+- **Error handling** - structured error codes the harness surfaces.
+- **Approval tier** - auto / notify / gated (see section 2).
+
+This doc refines mcp-interface.md into what LangGraph needs: schemas + guidance + tiers, not just argument/response prose.
+
+## 2. Approval tiers
+
+From harness.md section 8. The tier decides whether a change needs a DM gate before it commits.
+
+- **auto** - executes without DM approval (reads, simple rolls).
+- **notify** - executes; DM sees it narratively (harmless updates like HP changes, notes).
+- **gated** - waits for DM approval via LangGraph `interrupt()` before committing (new NPC, item acquisition, character death, encounter end).
+
+The tier is enforced by the `execute_tools` node using a per-tool registry.
+
+## 3. Tool contracts
+
+### world.create
+- When to use: at session start, before anything else. Establishes the chronicle.
+- Schema: `{ name: string (req), description: string (req), system?: string (default dnd5e), tags?: string[] }`
+- Returns: `{ world_id }`
+- Errors: none expected (creation).
+- Tier: auto
+
+### world.get
+- When to use: when the DM needs full world state. Read-only.
+- Schema: `{ world_id: string (req) }`
+- Returns: full WorldState
+- Errors: WORLD_NOT_FOUND
+- Tier: auto
+
+### session.create
+- When to use: to start a session in a world (part of kickoff; section 5 of harness.md).
+- Schema: `{ world_id: string (req), title?: string }`
+- Returns: `{ session_id, world_id, title, status, started_at }`
+- Errors: WORLD_NOT_FOUND
+- Tier: auto
+
+### session.get
+- When to use: read session state + roster summary. Read-only. Feeds context every turn.
+- Schema: `{ session_id: string (req) }`
+- Returns: SessionState + roster summary
+- Errors: SESSION_NOT_FOUND
+- Tier: auto
+
+### session.update
+- When to use: change title/notes/status at closeout or mid-session.
+- Schema: `{ session_id: string (req), updates: { title?: string, notes?: string, status?: enum(active|paused|completed|archived)} }`
+- Returns: `{ session_id, status, updated_fields }`
+- Errors: SESSION_NOT_FOUND
+- Tier: notify
+
+### character.create
+- When to use: a player creates a character (kickoff step 2). Picks class, generates stats, confirms.
+- Schema: `{ session_id: string (req), name: string (req), template?: string, data?: { class?, race?, background?, ability_scores?, notes? } }`
+- Returns: `{ character_id }`
+- Errors: SESSION_NOT_FOUND, INVALID_CHARACTER
+- Tier: auto
+
+### character.get
+- When to use: read a character sheet. Read-only.
+- Schema: `{ character_id: string (req) }`
+- Returns: CharacterSheet
+- Errors: CHARACTER_NOT_FOUND
+- Tier: auto
+
+### character.update
+- When to use: change HP, ability scores, equipment, notes, experience. Handles rests/spells/equipment (no separate tools).
+- Schema: `{ character_id: string (req), updates: { hp_current?, hp_max?, ability_scores?, equipment?, notes?, experience? } }`
+- Returns: `{ character_id, status, updated_fields }`
+- Errors: CHARACTER_NOT_FOUND, INVALID_CHARACTER
+- Tier: notify
+
+### character.list
+- When to use: compact roster (HP / status / level) at turn start. Read-only.
+- Schema: `{ session_id: string (req) }`
+- Returns: `[ { id, name, class, level, hp } ]`
+- Errors: SESSION_NOT_FOUND
+- Tier: auto
+
+### npc.create
+- When to use: a new NPC enters the scene. Every session has NPCs.
+- Schema: `{ world_id: string (req), session_id?: string, name: string (req), template?: string, data?: { description?, role?, faction?, ability_scores?, notes? } }`
+- Returns: `{ npc_id }`
+- Errors: WORLD_NOT_FOUND, INVALID_NPC
+- Tier: gated
+
+### npc.get
+- When to use: read an NPC sheet. Read-only.
+- Schema: `{ npc_id: string (req) }`
+- Returns: NPCSheet
+- Errors: NPC_NOT_FOUND
+- Tier: auto
+
+### npc.update
+- When to use: change NPC HP/description/notes.
+- Schema: `{ npc_id: string (req), updates: { description?, hp_current?, notes? } }`
+- Returns: `{ npc_id, status, updated_fields }`
+- Errors: NPC_NOT_FOUND
+- Tier: notify
+
+### encounter.create
+- When to use: start a combat/social/investigation/exploration encounter. Minimal wrapper (HP/status/outcome/light turn order).
+- Schema: `{ session_id: string (req), name: string (req), type: enum(combat|social|investigation|exploration) (req), location: string (req), participants?: { player_characters?: string[], hostile?: string[], neutral?: string[] } }`
+- Returns: `{ encounter_id, name, type, status }`
+- Errors: SESSION_NOT_FOUND
+- Tier: gated
+
+### encounter.get
+- When to use: read participant HP/status + outcome + light turn order. Read-only. Feeds context every turn.
+- Schema: `{ encounter_id: string (req) }`
+- Returns: EncounterState
+- Errors: ENCOUNTER_NOT_FOUND
+- Tier: auto
+
+### encounter.update
+- When to use: update participant HP/status or end the encounter.
+- Schema: `{ encounter_id: string (req), hp_updates?: { [actor_id]: { hp_current?, status? } }, status?: enum(active|completed|aborted) }`
+- Returns: `{ encounter_id, status, current_round }`
+- Errors: ENCOUNTER_NOT_FOUND
+- Tier: gated (encounter end) / notify (HP updates)
+
+### dice.roll
+- When to use: any check, save, attack, damage roll. The most frequent tool.
+- Schema: `{ expression: string (req), modifiers?: { flat?: int, advantage?: bool, disadvantage?: bool }, label?: string }`
+- Returns: `{ expression, rolls[], modifiers, total, breakdown }`
+- Supported: NdX +/- N, advantage/disadvantage, crits (auto 20/1). Defer 4d6dl1/dh1.
+- Errors: INVALID_DICE_EXPRESSION
+- Tier: auto
+
+## 4. Return & error convention
+
+All tools return structured JSON. Errors follow the codes in mcp-interface.md (WORLD_NOT_FOUND, SESSION_NOT_FOUND, CHARACTER_NOT_FOUND, NPC_NOT_FOUND, ENCOUNTER_NOT_FOUND, INVALID_DICE_EXPRESSION, INVALID_CHARACTER, TEMPLATE_NOT_FOUND, SESSION_REQUIRED, WORLD_REQUIRED, INTERNAL_ERROR). The harness treats a tool error as a loop event: record it, narrate the failure to the player, and continue.
+
+## 5. Open questions (for v1 design)
+
+- Which fields belong in the "public" read-only view for other players? (defined in harness.md section 11; confirm the exact field list here for character/npc schemas).
+- Do we need batch tools (e.g. apply damage to all PCs at once)? Probably not for v1 single-room.
+- Should `dice.roll` carry a session-scoped label so results can be correlated in narration?
