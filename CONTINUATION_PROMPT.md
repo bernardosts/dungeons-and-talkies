@@ -43,7 +43,7 @@ The graph execution harness lives inside the backend, on top of the state machin
 
 ## Design Phase: COMPLETE
 
-No code written yet. Design phase is done. All MVP design docs are in `docs/mvp/`, listed in `docs/INDEX.md`:
+Design phase is done. The **engine (MCP server) is implemented and merged to `master`** (branch `feature/mcp-engine-v1`, merged at `0f57b3a`, README reference `7d671b9`): all 16 v1 tools, state machine + persistence + event log, stdio transport, 80 tests green, `ruff`/`mypy`/ASCII clean, runnable via `python -m src.main`. All MVP design docs are in `docs/mvp/`, listed in `docs/INDEX.md`:
 
 ### Core design
 - **scope.md** - LOCKED. Engine MVP: the 16-tool vertical slice (world/session/character/NPC + minimal encounter + dice). In/out of scope, and the model-discipline risk it mitigates. This is the deliverable the harness drives against.
@@ -57,15 +57,27 @@ No code written yet. Design phase is done. All MVP design docs are in `docs/mvp/
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Next Task (NOT NOW)
+## Status: engine done; backend + harness + frontend pending
 
-Before writing any code, run an **adversarial review of the entire MVP design**, one file/aspect at a time. Do not do this now. Review each doc against the others and against real-world 3-4 player session needs, surfacing gaps, inconsistencies, and risks before implementation begins.
+The engine (MCP server) is complete (see above). The remaining work is the **backend + harness** (per `harness.md` + `langgraph-design.md`) and the **frontend** (per `harness.md`).
 
-Then implement the three pieces: engine (per scope.md), backend+harness (per harness.md + langgraph-design.md), frontend (per harness.md).
+## Next Session Focus (NEXT SESSION)
+
+Next session starts on the **backend + harness** and, in particular, the **mechanisms of how the LLM interacts with the chat session**. Key threads to settle and design:
+
+- **Harness = LangGraph state machine** over a shared State (nodes, edges, conditional branches, interrupts for DM approvals). How the chat loop is driven.
+- **LLM-chat interaction model**: chat text -> harness assembles context -> calls LLM -> LLM classifies intent and drives state via MCP tools -> engine executes/persists -> results narrated back. Players never call tools directly.
+- **Prompt strategy** (`prompt-strategy.md`): system prompt as data (role, tool-vs-narration discipline, few-shot flow, output envelope), configurable with hot-reload.
+- **Tool contract** (`tool-contract.md`): per-tool when-to-use guidance, JSON schema, return shape, error codes, approval tier.
+- **Graph topology** (`langgraph-design.md`): shared State schema with reducers, nodes, conditional edges, loop topology, DM-approval/interrupt flow.
+- **Context feeding**: sliding window + incremental summary (never raw full history).
+- **Safety**: bounded loop (max_iterations), one active harness run per room, gated DM-approval changes via LangGraph `interrupt()`.
+
+Before coding the harness, run an **adversarial review of the harness/interface design docs** (`harness.md`, `system-overview.md`, `prompt-strategy.md`, `tool-contract.md`, `langgraph-design.md`) -- one file/aspect at a time -- against the engine's actual 16-tool surface and against real-world 3-4 player session needs, surfacing gaps, inconsistencies, and risks.
 
 ## Git Conventions
 
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Use the trailer flag: `--trailer "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)"`
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `4ceb671` (INDEX lists langgraph-design as harness implementation spec).
+- Latest commit at time of handoff: `4088930db4c8125428a6f0ad063f7099bca60ba6` (continuation prompt: engine merged to master, next session on the harness + LLM-chat interaction)
