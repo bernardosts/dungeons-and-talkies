@@ -76,7 +76,7 @@ def parse_expression(expression: str) -> tuple[list[tuple[str, int]], int]:
                 face_digits.append(text[j])
                 j += 1
             face_str = "".join(face_digits)
-            if int(face_str) < 1:
+            if not face_str or int(face_str) < 1:
                 raise DiceError(f"invalid die face count: d{face_str}")
             count = int(pending_count_str if pending_count_str is not None else "1")
             dice.append((f"d{face_str}", count))

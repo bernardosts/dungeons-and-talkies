@@ -43,6 +43,21 @@ def test_parse_garbage_raises_dice_error() -> None:
     raise AssertionError("expected DiceError for unparseable expression")
 
 
+def test_parse_empty_face_die_raises_dice_error() -> None:
+    for expression in ("dX", "d+", "1dabc", "d0"):
+        try:
+            parse_expression(expression)
+        except DiceError:
+            return
+        raise AssertionError(f"expected DiceError for {expression}")
+    for expression in ("dX", "d+", "1dabc", "d0"):
+        try:
+            roll(expression, seed=1)
+        except DiceError:
+            return
+        raise AssertionError(f"expected DiceError for roll({expression}, seed=1)")
+
+
 def test_roll_total_matches_rolls_sum_and_flat() -> None:
     result = roll("2d6", seed=1)
     assert result["total"] == sum(entry["result"] for entry in result["rolls"]) + result["modifiers"]["flat"]
