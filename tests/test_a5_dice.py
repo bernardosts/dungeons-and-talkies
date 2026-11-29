@@ -103,3 +103,46 @@ def test_breakdown_omit_flat_when_zero() -> None:
     result = roll("2d6", seed=1)
     assert " = " in result["breakdown"]
     assert result["modifiers"] == {"flat": 0}
+
+
+def test_sign_before_first_die_raises_dice_error() -> None:
+    # A leading sign before a die token ("+NdX" / "-NdX") is malformed: the
+    # sign would be silently dropped, so it must raise DiceError.
+    for expression in ("-2d6", "+2d6"):
+        try:
+            parse_expression(expression)
+        except DiceError:
+            pass
+        else:
+            raise AssertionError(f"expected DiceError for {expression}")
+        try:
+            roll(expression, seed=1)
+        except DiceError:
+            pass
+        else:
+            raise AssertionError(f"expected DiceError for roll({expression}, seed=1)")
+
+
+def test_valid_multidie_expression_still_parses() -> None:
+    # The sign-before-die guard must not reject a sign that separates two dice.
+    dice, flat = parse_expression("2d6+2d4")
+    assert ("d6", 2) in dice
+    assert ("d4", 2) in dice
+    assert flat == 0
+
+
+def test_concatenated_dice_without_operator_raises_dice_error() -> None:
+    # Two dice concatenated with no operator ("d20d20") is outside the grammar.
+    for expression in ("d20d20",):
+        try:
+            parse_expression(expression)
+        except DiceError:
+            pass
+        else:
+            raise AssertionError(f"expected DiceError for {expression}")
+        try:
+            roll(expression, seed=1)
+        except DiceError:
+            pass
+        else:
+            raise AssertionError(f"expected DiceError for roll({expression}, seed=1)")

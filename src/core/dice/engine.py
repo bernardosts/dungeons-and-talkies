@@ -54,6 +54,11 @@ def parse_expression(expression: str) -> tuple[list[tuple[str, int]], int]:
             if j < n and text[j] == "d":
                 # Digits are the die's count, not a flat modifier; consume only
                 # the sign so the digit run and 'd' are parsed as a die token.
+                # This is only valid when a sign already separates two dice
+                # ("NdX +/- NdX"). A sign before the very first token ("+NdX" /
+                # "-NdX") is malformed: the sign would be silently dropped.
+                if not dice and flat == 0:
+                    raise DiceError(f"unexpected sign before die token at position {i}")
                 i += 1
                 continue
             flat += sign * int("".join(digits))
@@ -78,6 +83,11 @@ def parse_expression(expression: str) -> tuple[list[tuple[str, int]], int]:
             face_str = "".join(face_digits)
             if not face_str or int(face_str) < 1:
                 raise DiceError(f"invalid die face count: d{face_str}")
+            # A die token must either start the expression or follow an operator
+            # ("NdX +/- NdX"). A die token with no count and no preceding token
+            # means two dice were concatenated without an operator ("d20d20").
+            if dice and pending_count_str is None:
+                raise DiceError(f"missing operator before die token at position {i}")
             count = int(pending_count_str if pending_count_str is not None else "1")
             dice.append((f"d{face_str}", count))
             pending_count_str = None
