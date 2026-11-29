@@ -1,35 +1,9 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-*.egg
-*.egg-info/
-dist/
-build/
-.mypy_cache/
-.pytest_cache/
-.coverage
-htmlcov/
-
-# Virtual environments
 .venv/
-venv/
-ENV/
-env/
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Project-specific
-data/
-*.bak
-*.tmp
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+dnt-data/
+*.egg-info/
+build/
+dist/
