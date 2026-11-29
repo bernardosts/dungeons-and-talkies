@@ -27,48 +27,41 @@ that root (created on demand):
   sessions/encounters/*.json   # active encounter state
 ```
 
-## Tool List
-
-- `world.create` - create a world (world definition + status `created`).
-- `session.create` - start a session for a world (session id + status `active`).
-- `character.create` - create a character in a session (frontmatter + `created`).
-- `npc.create` - create an NPC with session context (frontmatter + `created`).
-- `encounter.create` - create an active combat encounter (status `active`).
-- `encounter.update` - update participant state / encounter status (e.g. `completed`).
-- `dice.roll` - roll dice expressions (returns per-roll results and total).
-- `character.list` - list the session's characters with public fields.
-
 ## Tools (v1)
 
-All v1 MCP tools exposed by the server, grouped by module:
+The server exposes 16 v1 MCP tools, grouped by module. Each tool takes a single
+JSON object argument and returns a plain-dict envelope (`{status, ...}` on
+success, or `{error: {code, message}}` on error). A required parameter is
+marked `*`; an optional one is marked `?`. `dice.roll` is the only stateless
+tool - it appends no session event.
 
 ### World
-- `world.create` - create a world (world definition + status `created`).
-- `world.get` - fetch a world's definition.
+- `world.create` - params: `name*`, `description*`, `system?`, `tags?` - create a world.
+- `world.get` - params: `world_id*` - fetch a world's definition.
 
 ### Session
-- `session.create` - start a session for a world (session id + status `active`).
-- `session.get` - fetch session state.
-- `session.update` - update session state.
+- `session.create` - params: `world_id*`, `title?` - start a session for a world.
+- `session.get` - params: `session_id*` - fetch session state.
+- `session.update` - params: `session_id*`, `updates*` - update session state.
 
 ### Character
-- `character.create` - create a character in a session (frontmatter + `created`).
-- `character.get` - fetch a character's definition.
-- `character.update` - update a character.
-- `character.list` - list the session's characters with public fields.
+- `character.create` - params: `name*`, `session_id*`, `data?`, `template?` - create a character in a session.
+- `character.get` - params: `character_id*` - fetch a character's definition.
+- `character.update` - params: `character_id*`, `updates*` - update a character.
+- `character.list` - params: `session_id?`, `type?`, `world_id?` - list the session's characters with public fields.
 
 ### NPC
-- `npc.create` - create an NPC with session context (frontmatter + `created`).
-- `npc.get` - fetch an NPC's definition.
-- `npc.update` - update an NPC.
+- `npc.create` - params: `world_id*`, `name?`, `data?`, `session_id?`, `template?` - create an NPC with session context.
+- `npc.get` - params: `npc_id*` - fetch an NPC's definition.
+- `npc.update` - params: `npc_id*`, `updates*` - update an NPC.
 
 ### Encounter
-- `encounter.create` - create an active combat encounter (status `active`).
-- `encounter.get` - fetch encounter state.
-- `encounter.update` - update participant state / encounter status (e.g. `completed`).
+- `encounter.create` - params: `name*`, `type*`, `location*`, `session_id*`, `participants?` - create an active combat encounter.
+- `encounter.get` - params: `encounter_id*` - fetch encounter state.
+- `encounter.update` - params: `encounter_id*`, `status?`, `participant_updates?` - update participant state / encounter status.
 
 ### Dice
-- `dice.roll` - roll dice expressions (returns per-roll results and total).
+- `dice.roll` - params: `expression*`, `label?`, `modifiers?` - roll a dice expression (stateless). `modifiers` accepts `flat?`, `advantage?`, `disadvantage?`.
 
 ## Tests
 
