@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from .dispatch import DispatchAction, DispatchError, RouteInput, RouteResult, route
 from .ws_transport import WirePushSink, WebSocketAdapter, WebSocketSession
+from .sse_transport import SSEStream, SSESession, format_event
 from .messages import (
     ALL_TYPES,
     WIRE_CLIENT_TYPES,
@@ -79,6 +80,9 @@ __all__ = [
     "WebSocketAdapter",
     "WebSocketSession",
     "WirePushSink",
+    "SSEStream",
+    "SSESession",
+    "format_event",
     "from_json",
     "route",
     "to_json",
