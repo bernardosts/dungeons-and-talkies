@@ -57,13 +57,26 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Status: engine done; backend + harness + frontend pending
+## Status: engine done; backend wire layer in progress; harness + frontend pending
 
-The engine (MCP server) is complete (see above). The remaining work is the **backend + harness** (per `harness.md` + `langgraph-design.md`) and the **frontend** (per `harness.md`).
+The engine (MCP server) is complete (see above). The backend is being built from
+scratch in ordered Units (see `CONTINUATION_PROMPT.md` history + `/tmp/dnt_unit3_decomposition.md`):
+
+- **Unit 1 (shared helpers)** and **Unit 2 (state machine: room/session/turn-buffer)** - DONE, committed, reviewed.
+- **Unit 3 (wire layer - WebSocket/SSE)** - IN PROGRESS.
+  - **U3-1** (pure wire message protocol, `backend/wire/messages.py`) - DONE, committed (`0a8fca6`), reviewed PASS-WITH-FIXES (fixes applied).
+  - **U3-2** (event sequencing + replay store, `backend/wire/seq.py` + `replay.py`) - DONE, committed (`b33afc0`), reviewed PASS-WITH-FIXES (findings #1/#2/#3/#4 applied).
+  - **U3-3** (WebSocket transport), **U3-4** (SSE transport), **U3-5** (dispatch/registry) - PENDING.
+- **Unit 4 (LangGraph harness loop)** and **Unit 5 (snapshot/restore rollback F-01)** - PENDING.
+
+The remaining work is the **backend wire transport (U3-3..U3-5)**, the **harness** (per `docs/harness.md` + `docs/mvp/langgraph-design.md`), and the **frontend** (per `harness.md`).
 
 ## Next Session Focus (NEXT SESSION)
 
-Next session starts on the **backend + harness** and, in particular, the **mechanisms of how the LLM interacts with the chat session**. Key threads to settle and design:
+Continue the **backend wire layer (Unit 3)** and then build the **harness (Unit 4)**. U3-1 and U3-2 are done; next is **U3-3 (WebSocket transport)** then **U3-4 (SSE transport)** then **U3-5 (dispatch/registry)**, each per the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit). The wire decomposition is in `/tmp/dnt_unit3_decomposition.md`.
+
+After the wire layer, the harness work (mechanisms of how the LLM interacts with the chat session), key threads:
+
 
 - **Harness = LangGraph state machine** over a shared State (nodes, edges, conditional branches, interrupts for DM approvals). How the chat loop is driven.
 - **LLM-chat interaction model**: chat text -> harness assembles context -> calls LLM -> LLM classifies intent and drives state via MCP tools -> engine executes/persists -> results narrated back. Players never call tools directly.
@@ -80,4 +93,4 @@ Before coding the harness, run an **adversarial review of the harness/interface 
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Use the trailer flag: `--trailer "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)"`
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `4088930db4c8125428a6f0ad063f7099bca60ba6` (continuation prompt: engine merged to master, next session on the harness + LLM-chat interaction)
+- Latest commit at time of handoff: `b33afc0` (backend wire layer: U3-1 wire messages + U3-2 event sequencing/replay store DONE; next U3-3 WebSocket transport). Branch `feature/harness-v1` (pushed); `master` at `432a76f`.
