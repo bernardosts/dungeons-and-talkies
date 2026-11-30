@@ -1,0 +1,387 @@
+"""Pure wire message protocol (U3-1 - foundation).
+
+Defines every frontend<->backend wire message as a dataclass with deterministic
+JSON framing and validates the mandatory ``type`` and ``room_id`` envelope
+fields. This module knows nothing about the engine, the room/session machine,
+or any game logic: it transports structured JSON only and validates the
+protocol shape.
+
+Framing rules:
+
+* Every message is one JSON object carrying ``type`` (always present) and
+  ``room_id`` (always present; ``null`` only for ``room.create``, the
+  bootstrap message in which no room exists yet).
+* Optional fields (``speaker``, ``edits``) are omitted from ``to_json`` when
+  they are ``None`` and included when set.
+* ``to_json`` emits ``json.dumps(..., sort_keys=True, separators=(",", ":"))``
+  so the exact byte string is deterministic and stable across runs.
+
+Only the standard library is used.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Protocol
+
+
+class WireValidationError(Exception):
+    """Base class for all wire protocol framing/validation errors."""
+
+
+class UnknownMessageType(WireValidationError):
+    """Raised when a wire message carries an unknown ``type``."""
+
+
+class WireMessage(Protocol):
+    """Structural contract shared by every wire message dataclass.
+
+    Every dataclass in this module satisfies it: each carries a ``_TYPE``
+    class attribute and the envelope fields ``type`` and ``room_id`` (the
+    latter as an optional dataclass field on client messages, ``null`` on
+    server events and ``room.create``).
+    """
+
+    type: str
+    room_id: str | None
+
+
+@dataclass
+class _WireMessageBase(WireMessage):
+    """Shared framing helper for every wire message dataclass.
+
+    Dataclass subclasses declare their payload fields; ``_TYPE`` is a plain
+    class attribute (the type of each message). ``to_json`` emits the
+    ``type`` and ``room_id`` envelope fields always and every other field
+    only when it is not ``None``.
+    """
+
+    def to_json(self) -> str:
+        """Serialize this message to deterministic JSON text."""
+        fields = {
+            key: value
+            for key, value in self.__dict__.items()
+            if value is not None
+        }
+        # Envelope fields are always present, even when None (e.g. room.create
+        # bootstrap, server events that carry no room_id field).
+        fields["type"] = self._TYPE
+        fields["room_id"] = self.__dict__.get("room_id", None)
+        return json.dumps(fields, sort_keys=True, separators=(",", ":"))
+
+
+# ---------------------------------------------------------------------------
+# Client message dataclasses (frontend -> backend)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RoomCreate(_WireMessageBase):
+    """room.create: bootstrap message, no room exists yet (room_id is null)."""
+
+    _TYPE = "room.create"
+    name: str
+
+
+@dataclass
+class RoomJoin(_WireMessageBase):
+    """room.join: join a room by invite code."""
+
+    _TYPE = "room.join"
+    name: str
+    invite_code: str
+    room_id: str
+
+
+@dataclass
+class Chat(_WireMessageBase):
+    """chat: a client chat line for the room's chat channel."""
+
+    _TYPE = "chat"
+    text: str
+    room_id: str
+
+
+@dataclass
+class Steer(_WireMessageBase):
+    """steer: a DM steer line."""
+
+    _TYPE = "steer"
+    text: str
+    room_id: str
+
+
+@dataclass
+class RunTurn(_WireMessageBase):
+    """run_turn: trigger one turn in the room."""
+
+    _TYPE = "run_turn"
+    room_id: str
+
+
+@dataclass
+class DmToolCall(_WireMessageBase):
+    """dm_tool_call: a DM tool call with its arguments."""
+
+    _TYPE = "dm_tool_call"
+    tool: str
+    args: dict
+    room_id: str
+
+
+@dataclass
+class Approval(_WireMessageBase):
+    """approval: approve/reject/edit a pending DM tool call."""
+
+    _TYPE = "approval"
+    approval_id: str
+    decision: str
+    room_id: str
+    edits: dict | None = None
+
+
+@dataclass
+class RoomLeave(_WireMessageBase):
+    """room.leave: leave the room."""
+
+    _TYPE = "room.leave"
+    room_id: str
+
+
+# ---------------------------------------------------------------------------
+# Server event dataclasses (backend -> frontend)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Narration(_WireMessageBase):
+    """narration: a spoken narration line from the room/engine."""
+
+    _TYPE = "narration"
+    text: str
+    speaker: str | None = None
+
+
+@dataclass
+class Event(_WireMessageBase):
+    """event: a state event with a backend-assigned monotonic ``seq``."""
+
+    _TYPE = "event"
+    seq: int
+    kind: str
+    payload: object
+
+
+@dataclass
+class RoomStatus(_WireMessageBase):
+    """room_status: the room's current status."""
+
+    _TYPE = "room_status"
+    status: str
+
+
+@dataclass
+class PendingApproval(_WireMessageBase):
+    """pending_approval: a pending DM approval request."""
+
+    _TYPE = "pending_approval"
+    approval_id: str
+    tool: str
+    summary: str
+
+
+@dataclass
+class Error(_WireMessageBase):
+    """error: an error event."""
+
+    _TYPE = "error"
+    message: str
+
+
+@dataclass
+class History(_WireMessageBase):
+    """history: the room's snapshot (narration tail, roster, encounter)."""
+
+    _TYPE = "history"
+    narration: list[str]
+    roster: object
+    encounter: object
+
+
+# ---------------------------------------------------------------------------
+# Type sets
+# ---------------------------------------------------------------------------
+
+WIRE_CLIENT_TYPES = frozenset(
+    {
+        "room.create",
+        "room.join",
+        "chat",
+        "steer",
+        "run_turn",
+        "dm_tool_call",
+        "approval",
+        "room.leave",
+    }
+)
+
+WIRE_SERVER_TYPES = frozenset(
+    {
+        "narration",
+        "event",
+        "room_status",
+        "pending_approval",
+        "error",
+        "history",
+    }
+)
+
+ALL_TYPES = WIRE_CLIENT_TYPES | WIRE_SERVER_TYPES
+
+
+# ---------------------------------------------------------------------------
+# Framing dispatch
+# ---------------------------------------------------------------------------
+
+# Map each known wire ``type`` to its dataclass constructor.
+_DISPATCH: dict[str, type[WireMessage]] = {
+    "room.create": RoomCreate,
+    "room.join": RoomJoin,
+    "chat": Chat,
+    "steer": Steer,
+    "run_turn": RunTurn,
+    "dm_tool_call": DmToolCall,
+    "approval": Approval,
+    "room.leave": RoomLeave,
+    "narration": Narration,
+    "event": Event,
+    "room_status": RoomStatus,
+    "pending_approval": PendingApproval,
+    "error": Error,
+    "history": History,
+}
+
+# Approval.decision is only one of these values.
+ALLOWED_APPROVAL_DECISIONS = frozenset({"approve", "reject", "edit"})
+
+
+def from_json(raw: str) -> WireMessage:
+    """Parse one JSON object into the wire message of its ``type``.
+
+    Dispatches by ``type`` to the matching dataclass after validating the
+    envelope: ``type`` must be present and known, and ``room_id`` must
+    satisfy the per-type rules (``room.create`` allows ``null``; every other
+    message requires a non-empty string ``room_id``). ``Approval.decision``
+    must be one of ``approve | reject | edit``.
+
+    Raises :class:`WireValidationError` for any framing/validation failure and
+    :class:`UnknownMessageType` for an unknown ``type``.
+    """
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise WireValidationError(f"invalid JSON frame: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise WireValidationError("message must be a JSON object")
+
+    message_type = parsed.get("type")
+    if message_type is None:
+        raise WireValidationError("missing 'type'")
+    if not isinstance(message_type, str):
+        raise WireValidationError("'type' must be a string")
+
+    cls = _DISPATCH.get(message_type)
+    if cls is None:
+        raise UnknownMessageType(f"unknown message type: {message_type!r}")
+
+    # Validate room_id per the wire contract.
+    # Messages that carry a room_id field (client messages) require a
+    # non-empty string room_id. Messages without a room_id field (server
+    # events and the room.create bootstrap) carry room_id as null in the
+    # envelope and therefore accept null.
+    room_id = parsed.get("room_id", None)
+    has_room_id = "room_id" in cls.__dataclass_fields__
+    if has_room_id and message_type != "room.create":
+        if not isinstance(room_id, str) or room_id == "":
+            raise WireValidationError("room_id must be a non-empty string")
+    else:
+        if room_id is not None and not isinstance(room_id, str):
+            raise WireValidationError("room_id must be null")
+
+    # Build the dataclass from the parsed fields. ``room_id`` is an envelope
+    # field on client messages; server events and room.create have no room_id
+    # field and therefore do not carry one.
+    kwargs: dict[str, object] = {}
+    for field_name in cls.__dataclass_fields__:
+        if field_name == "room_id":
+            kwargs[field_name] = room_id
+        else:
+            kwargs[field_name] = parsed.get(field_name, None)
+
+    # Validate Approval.decision explicitly (decision is not validated by the
+    # dataclass).
+    if cls is Approval:
+        decision = parsed.get("decision", None)
+        if decision is None:
+            raise WireValidationError("missing 'decision'")
+        if decision not in ALLOWED_APPROVAL_DECISIONS:
+            raise WireValidationError(
+                f"decision must be one of {sorted(ALLOWED_APPROVAL_DECISIONS)}, "
+                f"got {decision!r}"
+            )
+
+    # Validate the remaining required payload fields for every type. The wire
+    # contract lists these fields as mandatory, so a missing or null value
+    # would otherwise silently produce a degenerate message (to_json drops
+    # None and the field vanishes). Validate presence and, where the type is
+    # fixed by the contract, the type as well.
+    if cls is RoomCreate and (parsed.get("name") is None):
+        raise WireValidationError("room.create requires a non-null 'name'")
+    if cls is Chat and (parsed.get("text") is None):
+        raise WireValidationError("chat requires a non-null 'text'")
+    if cls is Steer and (parsed.get("text") is None):
+        raise WireValidationError("steer requires a non-null 'text'")
+    if cls is RoomJoin and (
+        parsed.get("name") is None or parsed.get("invite_code") is None
+    ):
+        raise WireValidationError(
+            "room.join requires non-null 'name' and 'invite_code'"
+        )
+    if cls is DmToolCall:
+        if parsed.get("tool") is None:
+            raise WireValidationError("dm_tool_call requires a non-null 'tool'")
+        if "args" not in parsed or parsed.get("args") is None:
+            raise WireValidationError("dm_tool_call requires a non-null 'args'")
+        if not isinstance(parsed.get("args"), dict):
+            raise WireValidationError("dm_tool_call 'args' must be an object")
+    if cls is Event and (
+        parsed.get("seq") is None
+        or parsed.get("kind") is None
+        or parsed.get("payload") is None
+    ):
+        raise WireValidationError(
+            "event requires non-null 'seq', 'kind' and 'payload'"
+        )
+    if cls is RoomStatus and (parsed.get("status") is None):
+        raise WireValidationError("room_status requires a non-null 'status'")
+    if cls is PendingApproval and (
+        parsed.get("approval_id") is None
+        or parsed.get("tool") is None
+        or parsed.get("summary") is None
+    ):
+        raise WireValidationError(
+            "pending_approval requires non-null 'approval_id', 'tool' and 'summary'"
+        )
+    if cls is Error and (parsed.get("message") is None):
+        raise WireValidationError("error requires a non-null 'message'")
+    if cls is History and (
+        parsed.get("narration") is None
+        or parsed.get("roster") is None
+        or parsed.get("encounter") is None
+    ):
+        raise WireValidationError(
+            "history requires non-null 'narration', 'roster' and 'encounter'"
+        )
+
+    return cls(**kwargs)

@@ -1,0 +1,200 @@
+"""Deterministic tests for backend/wire/messages.py (U3-1 foundation).
+
+No randomness, no disk, no network, no engine. All assertions are exact.
+"""
+import json
+
+import pytest
+
+from backend.wire import (
+    ALL_TYPES,
+    WIRE_CLIENT_TYPES,
+    WIRE_SERVER_TYPES,
+    Approval,
+    Chat,
+    DmToolCall,
+    Error,
+    Event,
+    History,
+    Narration,
+    PendingApproval,
+    RoomCreate,
+    RoomJoin,
+    RoomLeave,
+    RoomStatus,
+    RunTurn,
+    Steer,
+    UnknownMessageType,
+    WireValidationError,
+    from_json,
+)
+
+# The 14 message types: 8 client + 6 server.
+TYPES = [
+    ("room.create", RoomCreate),
+    ("room.join", RoomJoin),
+    ("chat", Chat),
+    ("steer", Steer),
+    ("run_turn", RunTurn),
+    ("dm_tool_call", DmToolCall),
+    ("approval", Approval),
+    ("room.leave", RoomLeave),
+    ("narration", Narration),
+    ("event", Event),
+    ("room_status", RoomStatus),
+    ("pending_approval", PendingApproval),
+    ("error", Error),
+    ("history", History),
+]
+
+# Representative per-type payload fields (room_id is always supplied by the
+# callers below via the raw dicts).
+TYPE_FIELDS = {
+    "room.create": {"name": "r1"},
+    "room.join": {"name": "r1", "invite_code": "inv", "room_id": "r1"},
+    "chat": {"text": "hi", "room_id": "r1"},
+    "steer": {"text": "hi", "room_id": "r1"},
+    "run_turn": {"room_id": "r1"},
+    "dm_tool_call": {"tool": "dice.roll", "args": {"a": 1}, "room_id": "r1"},
+    "approval": {"approval_id": "a1", "decision": "approve", "edits": {"e": 1}, "room_id": "r1"},
+    "room.leave": {"room_id": "r1"},
+    "narration": {"text": "hi"},
+    "event": {"seq": 1, "kind": "state", "payload": {"x": 1}},
+    "room_status": {"status": "open"},
+    "pending_approval": {"approval_id": "a1", "tool": "dice.roll", "summary": "roll"},
+    "error": {"message": "boom"},
+    "history": {"narration": ["n1"], "roster": {"a": 1}, "encounter": {"b": 1}},
+}
+
+
+def test_round_trip_for_all_14_types():
+    """from_json(msg.to_json()) == msg for every one of the 14 types."""
+    for type_, cls in TYPES:
+        msg = cls(**TYPE_FIELDS[type_])
+        assert from_json(msg.to_json()) == msg
+
+
+def test_to_json_emits_type_and_room_id():
+    """Every to_json() output parses to a dict containing type and room_id."""
+    for type_, cls in TYPES:
+        msg = cls(**TYPE_FIELDS[type_])
+        data = json.loads(msg.to_json())
+        assert data["type"] == cls._TYPE
+        assert "room_id" in data
+
+
+def test_narration_omits_and_includes_speaker():
+    data = json.loads(Narration(text="x").to_json())
+    assert data["type"] == "narration"
+    assert "speaker" not in data
+    assert data["room_id"] is None
+    data_with_speaker = json.loads(Narration(text="x", speaker="DM").to_json())
+    assert data_with_speaker["speaker"] == "DM"
+
+
+def test_approval_omits_and_includes_edits():
+    data = json.loads(Approval(approval_id="a1", decision="approve", room_id="r1").to_json())
+    assert "edits" not in data
+    data_with_edits = json.loads(
+        Approval(approval_id="a1", decision="approve", room_id="r1", edits={"e": 1}).to_json()
+    )
+    assert data_with_edits["edits"] == {"e": 1}
+
+
+def test_from_json_maps_each_of_14_types_to_correct_dataclass():
+    """14 assertions: each known type string maps to its dataclass."""
+    for type_, cls in TYPES:
+        raw = {"type": type_, "room_id": "r1", **TYPE_FIELDS[type_]}
+        result = from_json(json.dumps(raw))
+        assert isinstance(result, cls)
+
+
+def test_from_json_bogus_type_raises_wire_validation_error():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"bogus","room_id":"r1"}')
+
+
+def test_from_json_missing_type_raises():
+    with pytest.raises(WireValidationError):
+        from_json('{"room_id":"r1"}')
+
+
+def test_from_json_missing_room_id_raises():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"chat"}')
+
+
+def test_from_json_room_id_not_a_string_raises():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"chat","room_id":123}')
+
+
+def test_from_json_empty_room_id_raises():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"chat","room_id":""}')
+
+
+def test_from_json_room_create_with_null_room_id_succeeds():
+    msg = from_json('{"type":"room.create","room_id":null,"name":"X"}')
+    assert isinstance(msg, RoomCreate)
+
+
+def test_from_json_invalid_decision_raises():
+    with pytest.raises(WireValidationError):
+        from_json(
+            '{"type":"approval","room_id":"r1","approval_id":"a1","decision":"maybe"}'
+        )
+
+
+def test_deterministic_room_create_string():
+    expected = '{"name":"X","room_id":null,"type":"room.create"}'
+    assert RoomCreate(name="X").to_json() == expected
+
+
+def test_all_types_cover_and_disjoint():
+    assert ALL_TYPES == WIRE_CLIENT_TYPES | WIRE_SERVER_TYPES
+    assert len(WIRE_CLIENT_TYPES) == 8
+    assert len(WIRE_SERVER_TYPES) == 6
+    assert len(ALL_TYPES) == 14
+    assert WIRE_CLIENT_TYPES.isdisjoint(WIRE_SERVER_TYPES)
+
+
+def test_unknown_message_type_is_unknown_message_type():
+    """UnknownMessageType subclasses WireValidationError."""
+    assert issubclass(UnknownMessageType, WireValidationError)
+
+
+# Required payload-field validation (hardening over the minimal envelope
+# validation): a missing or null mandatory field is rejected rather than
+# silently producing a degenerate message.
+
+
+def test_missing_required_payload_fields_raise():
+    cases = [
+        '{"type":"room.create","room_id":null}',
+        '{"type":"room.create","room_id":null,"name":null}',
+        '{"type":"chat","room_id":"r1"}',
+        '{"type":"chat","room_id":"r1","text":null}',
+        '{"type":"steer","room_id":"r1"}',
+        '{"type":"room.join","room_id":"r1","name":"n"}',
+        '{"type":"room.join","room_id":"r1","invite_code":"i"}',
+        '{"type":"dm_tool_call","room_id":"r1","tool":"dice.roll"}',
+        '{"type":"dm_tool_call","room_id":"r1","tool":"dice.roll","args":null}',
+        '{"type":"dm_tool_call","room_id":"r1","tool":"dice.roll","args":[1,2]}',
+        '{"type":"event","seq":1,"kind":"state"}',
+        '{"type":"event","kind":"state","payload":{}}',
+        '{"type":"room_status"}',
+        '{"type":"pending_approval","tool":"t"}',
+        '{"type":"error"}',
+        '{"type":"history","roster":{},"encounter":{}}',
+    ]
+    for raw in cases:
+        with pytest.raises(WireValidationError):
+            from_json(raw)
+
+
+def test_valid_required_payload_fields_pass():
+    # Every type with all mandatory fields present round-trips cleanly.
+    for type_, cls in TYPES:
+        msg = cls(**TYPE_FIELDS[type_])
+        assert from_json(msg.to_json()) == msg

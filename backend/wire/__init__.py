@@ -1,0 +1,64 @@
+"""Wire package for the Dungeons & Talkies harness (Unit 3, U3-1 foundation).
+
+Re-exports the public U3-1 wire protocol symbols: all message dataclasses, the
+:class:`WireMessage` protocol, the validation exceptions, the deterministic
+framing helpers, and the type sets. This package knows nothing about the
+engine, the room/session machine, or any game logic.
+"""
+from __future__ import annotations
+
+from .messages import (
+    ALL_TYPES,
+    WIRE_CLIENT_TYPES,
+    WIRE_SERVER_TYPES,
+    Approval,
+    Chat,
+    DmToolCall,
+    Error,
+    Event,
+    History,
+    Narration,
+    PendingApproval,
+    RoomCreate,
+    RoomJoin,
+    RoomLeave,
+    RoomStatus,
+    RunTurn,
+    Steer,
+    UnknownMessageType,
+    WireMessage,
+    WireValidationError,
+    _WireMessageBase,
+    from_json,
+)
+
+# ``to_json`` is the deterministic framing method on every wire message (each
+# dataclass inherits it from ``_WireMessageBase``). Re-exported here as a
+# module-level symbol so the message framing API is importable from this
+# package.
+to_json = _WireMessageBase.to_json
+
+__all__ = [
+    "ALL_TYPES",
+    "WIRE_CLIENT_TYPES",
+    "WIRE_SERVER_TYPES",
+    "Approval",
+    "Chat",
+    "DmToolCall",
+    "Error",
+    "Event",
+    "History",
+    "Narration",
+    "PendingApproval",
+    "RoomCreate",
+    "RoomJoin",
+    "RoomLeave",
+    "RoomStatus",
+    "RunTurn",
+    "Steer",
+    "UnknownMessageType",
+    "WireMessage",
+    "WireValidationError",
+    "from_json",
+    "to_json",
+]
