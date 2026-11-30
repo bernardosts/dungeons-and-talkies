@@ -1,0 +1,187 @@
+"""Room session manager for the Dungeons & Talkies harness backend.
+
+Composes the three already-built standalone modules into the room session
+state machine:
+
+- backend.session_state  (Phase, RoomSession, PhaseError)
+- backend.turn_buffer    (TurnBuffer)
+- backend.room_lock      (RoomLock)
+
+Domain-neutral: this module owns no game logic and imports no engine package.
+All room/session state is delegated to the composed modules above.
+"""
+
+from backend.room_lock import RoomLock
+from backend.session_state import Phase, RoomSession
+from backend.turn_buffer import TurnBuffer
+
+
+class RoomNotFoundError(Exception):
+    """Raised when an operation targets an unknown room_id."""
+
+
+class RoomClosedError(Exception):
+    """Raised when an operation is attempted on a CLOSED room."""
+
+
+class RoomSessionManager:
+    """Registry of rooms composed of session, buffer, lock, thinking and queue
+    state. Methods stay thin and delegate to the composed modules.
+
+    State fields:
+    - _sessions: dict[str, RoomSession]   (room_id -> session, 2-1)
+    - _buffers:  dict[str, TurnBuffer]    (room_id -> buffer,   2-2)
+    - _lock:     RoomLock                 (per-room single-invocation, 2-3)
+    - _thinking: set[str]                 (rooms currently "DM is thinking")
+    - _queued:   dict[str, list]          (room_id -> FIFO of queued run_turn tokens)
+    """
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, RoomSession] = {}
+        self._buffers: dict[str, TurnBuffer] = {}
+        self._lock: RoomLock = RoomLock()
+        self._thinking: set[str] = set()
+        self._queued: dict[str, list] = {}
+
+    # ------------------------------------------------------------------
+    # room lifecycle
+    # ------------------------------------------------------------------
+    def create_room(self, room_id: str, invite_code: str) -> RoomSession:
+        """Register a room in OPEN with a fresh buffer. Idempotent: if the room
+        already exists, return the existing RoomSession."""
+        if room_id in self._sessions:
+            return self._sessions[room_id]
+        session = RoomSession(room_id=room_id, invite_code=invite_code)
+        self._sessions[room_id] = session
+        self._buffers[room_id] = TurnBuffer()
+        return session
+
+    def get_room(self, room_id: str) -> RoomSession:
+        """Return the RoomSession. Raise RoomNotFoundError if unknown."""
+        return self._require_room(room_id)
+
+    def has_room(self, room_id: str) -> bool:
+        return room_id in self._sessions
+
+    def transition_phase(self, room_id: str, phase: Phase) -> RoomSession:
+        """Move the room's phase via RoomSession.transition. Raise
+        RoomNotFoundError if unknown."""
+        session = self._require_room(room_id)
+        session.transition(phase)
+        return session
+
+    def close_room(self, room_id: str) -> None:
+        """Set CLOSED, clear thinking, release the lock if held and clear the
+        buffer. Unknown room raises RoomNotFoundError."""
+        session = self._require_room(room_id)
+        # The composed RoomSession only supports ACTIVE -> CLOSED transitions
+        # (OPEN -> CLOSED is an illegal transition), so close() the phase to
+        # CLOSED directly; then clear the derived runtime state.
+        session.phase = Phase.CLOSED
+        self._thinking.discard(room_id)
+        self._lock.release(room_id)
+        self._buffers[room_id].clear()
+
+    # ------------------------------------------------------------------
+    # unknown-room guard (shared by all room-touching methods)
+    # ------------------------------------------------------------------
+    def _require_room(self, room_id: str) -> RoomSession:
+        if room_id not in self._sessions:
+            raise RoomNotFoundError(f"unknown room_id: {room_id}")
+        return self._sessions[room_id]
+
+    # ------------------------------------------------------------------
+    # intake: chat (append, NOT a turn)
+    # ------------------------------------------------------------------
+    def add_chat(self, room_id: str, turn_request: dict) -> None:
+        """Append a chat turn_request to this room's buffer (not a turn).
+        Raise RoomNotFoundError if unknown; RoomClosedError if CLOSED."""
+        session = self._require_room(room_id)
+        if session.is_closed():
+            raise RoomClosedError(f"room {room_id} is closed")
+        self._buffers[room_id].append(turn_request)
+
+    def flush_buffer(self, room_id: str) -> list[dict]:
+        """Return the flushed turn_requests (FIFO) and CLEAR the buffer.
+        Raise RoomNotFoundError if unknown."""
+        self._require_room(room_id)
+        return self._buffers[room_id].flush()
+
+    # ------------------------------------------------------------------
+    # dispatch: run_turn (acquire lock + thinking)
+    # ------------------------------------------------------------------
+    def begin_turn(self, room_id: str, holder: str = "run_turn") -> bool:
+        """Raise RoomNotFoundError if unknown; RoomClosedError if CLOSED.
+        Try the lock: if busy return False (caller queues); if free set
+        thinking and hold the lock, return True."""
+        session = self._require_room(room_id)
+        if session.is_closed():
+            raise RoomClosedError(f"room {room_id} is closed")
+        if not self._lock.try_acquire(room_id, holder):
+            return False
+        # The per-room run_turn queue lives with the room from turn start.
+        self._queued.setdefault(room_id, [])
+        self._thinking.add(room_id)
+        return True
+
+    def end_turn(self, room_id: str) -> None:
+        """Clear thinking and release the lock. Idempotent: safe even when
+        begin_turn returned False or no turn is active."""
+        if room_id in self._thinking:
+            self._thinking.discard(room_id)
+        self._lock.release(room_id)
+
+    # ------------------------------------------------------------------
+    # status / queueing
+    # ------------------------------------------------------------------
+    def is_thinking(self, room_id: str) -> bool:
+        return room_id in self._thinking
+
+    def is_locked(self, room_id: str) -> bool:
+        return self._lock.is_acquired(room_id)
+
+    def enqueue_run_turn(self, room_id: str, token) -> None:
+        """Append a run_turn token to the room's FIFO queue."""
+        self._require_room(room_id)
+        self._queued.setdefault(room_id, []).append(token)
+
+    def pop_queued_run_turn(self, room_id: str) -> object | None:
+        """FIFO: return and remove the oldest queued token, or None if the
+        queue is empty."""
+        # The room exists, so the queue key is present (begin_turn initializes
+        # it). An empty queue returns None rather than raising.
+        self._require_room(room_id)
+        queued = self._queued.get(room_id)
+        if not queued:
+            return None
+        token = queued.pop(0)
+        if not queued:
+            del self._queued[room_id]
+        return token
+
+    # ------------------------------------------------------------------
+    # membership accessors (delegate to RoomSession)
+    # ------------------------------------------------------------------
+    def set_character(self, room_id: str, identity: str, character_id: str) -> None:
+        """Register identity -> character_id via RoomSession.set_membership."""
+        session = self._require_room(room_id)
+        session.set_membership(identity, character_id)
+
+    def mark_pending(self, room_id: str, identity: str) -> None:
+        """Register identity with None (pending) via RoomSession.set_membership."""
+        session = self._require_room(room_id)
+        session.set_membership(identity, None)
+
+    def get_character(self, room_id: str, identity: str) -> str | None:
+        """Return the character_id for identity, or None."""
+        session = self._require_room(room_id)
+        return session.get_character(identity)
+
+    def pending_members(self, room_id: str) -> list[str]:
+        """Return identities currently pending (registered with None character_id)."""
+        session = self._require_room(room_id)
+        return [
+            identity
+            for identity, character_id in session.members().items()
+            if character_id is None
+        ]
