@@ -8,6 +8,7 @@ knows nothing about the engine, the room/session machine, or any game logic.
 """
 from __future__ import annotations
 
+from .dispatch import DispatchAction, DispatchError, RouteInput, RouteResult, route
 from .messages import (
     ALL_TYPES,
     WIRE_CLIENT_TYPES,
@@ -50,6 +51,8 @@ __all__ = [
     "Chat",
     "Connection",
     "ConnectionRegistry",
+    "DispatchAction",
+    "DispatchError",
     "DmToolCall",
     "Error",
     "Event",
@@ -63,6 +66,8 @@ __all__ = [
     "RoomJoin",
     "RoomLeave",
     "RoomStatus",
+    "RouteInput",
+    "RouteResult",
     "RunTurn",
     "StateEvent",
     "Steer",
@@ -70,5 +75,6 @@ __all__ = [
     "WireMessage",
     "WireValidationError",
     "from_json",
+    "route",
     "to_json",
 ]
