@@ -69,14 +69,14 @@ scratch in ordered Units (see `CONTINUATION_PROMPT.md` history + `/tmp/dnt_unit3
   - **U3-3** (connection registry, `backend/wire/session_registry.py`) - DONE, committed (`b38b0e1`), reviewed PASS-WITH-FIXES.
   - **U3-4** (dispatch/routing core, `backend/wire/dispatch.py`) - DONE, committed (`5c32495`), reviewed PASS-WITH-FIXES (findings applied).
   - **U3-5** (WebSocket transport, `backend/wire/ws_transport.py`) - DONE, committed (`9dc083e`), reviewed PASS-WITH-FIXES (findings applied).
-  - **U3-6** (SSE transport) - NEXT.
+  - **U3-6** (SSE transport, `backend/wire/sse_transport.py`) - DONE, committed (`1b72a20`), reviewed PASS-WITH-FIXES (F1 live-stream + F2 subscription applied; F3 docstring nit applied). Wire layer complete.
 - **Unit 4 (LangGraph harness loop)** and **Unit 5 (snapshot/restore rollback F-01)** - PENDING.
 
-The remaining work is the **backend wire transport (U3-6 SSE transport)**, the **harness** (per `docs/harness.md` + `docs/mvp/langgraph-design.md`), and the **frontend** (per `harness.md`).
+The remaining work is the **harness** (per `docs/harness.md` + `docs/mvp/langgraph-design.md`) and the **frontend** (per `harness.md`).
 
 ## Next Session Focus (NEXT SESSION)
 
-Continue the **backend wire layer (Unit 3)** and then build the **harness (Unit 4)**. U3-1..U3-5 are done; next is **U3-6 (SSE transport)**, then the **harness (Unit 4)**, each per the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit). The wire decomposition is in `/tmp/dnt_unit3_decomposition.md`.
+The **backend wire layer (Unit 3) is complete** (U3-1..U3-6). Build the **harness (Unit 4)** next, per the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit). The wire decomposition is in `/tmp/dnt_unit3_decomposition.md`; the harness design is in `docs/harness.md` + `docs/mvp/langgraph-design.md` + `docs/mvp/system-overview.md`.
 
 After the wire layer, the harness work (mechanisms of how the LLM interacts with the chat session), key threads:
 
@@ -96,4 +96,4 @@ Before coding the harness, run an **adversarial review of the harness/interface 
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Use the trailer flag: `--trailer "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)"`
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `9dc083e` (backend wire layer: U3-5 WebSocket transport DONE; next U3-6 SSE transport). Branch `feature/u3-5-ws-transport` (unpushed); `feature/harness-v1` at `5c32495` (U3-4); `master` at `432a76f`.
+- Latest commit at time of handoff: `1b72a20` (backend wire layer: U3-6 SSE transport DONE; wire layer complete; next Unit 4 harness). Branch `feature/u3-6-sse-transport` (unpushed); `feature/harness-v1` at `5c32495` (U3-4); `master` at `432a76f`.
