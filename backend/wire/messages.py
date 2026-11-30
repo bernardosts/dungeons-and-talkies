@@ -18,6 +18,7 @@ Framing rules:
 
 Only the standard library is used.
 """
+
 from __future__ import annotations
 
 import json
@@ -59,9 +60,7 @@ class _WireMessageBase(WireMessage):
     def to_json(self) -> str:
         """Serialize this message to deterministic JSON text."""
         fields = {
-            key: value
-            for key, value in self.__dict__.items()
-            if value is not None
+            key: value for key, value in self.__dict__.items() if value is not None
         }
         # Envelope fields are always present, even when None (e.g. room.create
         # bootstrap, server events that carry no room_id field).
@@ -116,6 +115,14 @@ class RunTurn(_WireMessageBase):
     """run_turn: trigger one turn in the room."""
 
     _TYPE = "run_turn"
+    room_id: str
+
+
+@dataclass
+class Cancel(_WireMessageBase):
+    """cancel: abort the running graph and release the per-room lock (DM-only)."""
+
+    _TYPE = "cancel"
     room_id: str
 
 
@@ -219,6 +226,7 @@ WIRE_CLIENT_TYPES = frozenset(
         "chat",
         "steer",
         "run_turn",
+        "cancel",
         "dm_tool_call",
         "approval",
         "room.leave",
@@ -250,6 +258,7 @@ _DISPATCH: dict[str, type[WireMessage]] = {
     "chat": Chat,
     "steer": Steer,
     "run_turn": RunTurn,
+    "cancel": Cancel,
     "dm_tool_call": DmToolCall,
     "approval": Approval,
     "room.leave": RoomLeave,
@@ -360,9 +369,7 @@ def from_json(raw: str) -> WireMessage:
         or parsed.get("kind") is None
         or parsed.get("payload") is None
     ):
-        raise WireValidationError(
-            "event requires non-null 'seq', 'kind' and 'payload'"
-        )
+        raise WireValidationError("event requires non-null 'seq', 'kind' and 'payload'")
     if cls is RoomStatus and (parsed.get("status") is None):
         raise WireValidationError("room_status requires a non-null 'status'")
     if cls is PendingApproval and (

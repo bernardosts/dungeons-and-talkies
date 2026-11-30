@@ -227,6 +227,7 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 | `chat` | `text` | Player text; backend attributes by identity and APPENDS to the per-room turn BUFFER (NOT a turn). |
 | `steer` | `text` | DM-directed message to the LLM (invisible to players). |
 | `run_turn` | - | DM trigger; flushes the per-room turn BUFFER into ONE turn (round). Only valid when no gate is open for the room. |
+| `cancel` | - | DM action; aborts the running graph mid-turn (or during a pending gate) and releases the per-room lock, fully rolling back every state change the LLM made during the turn (nothing commits; a re-trigger reprocesses the whole round from the last stable state). The buffered round is PRESERVED on cancel (not cleared); a canceled turn is NOT replayable/redriven. DM-only. |
 | `dm_tool_call` | `tool`, `args` | DM-authority tool call issued DIRECTLY between turns only (graph idle; between turns); serialized against the per-room lock (waits for the lock to free; never concurrent with the LLM's graph); attributed `role: dm` in the event log. Players still cannot call tools. |
 | `approval` | `approval_id`, `decision` (`approve`|`reject`|`edit`), `edits?` | Respond to a pending approval. |
 | `room.leave` | - | Leave the room. |

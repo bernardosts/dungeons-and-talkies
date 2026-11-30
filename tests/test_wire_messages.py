@@ -2,6 +2,7 @@
 
 No randomness, no disk, no network, no engine. All assertions are exact.
 """
+
 import json
 
 import pytest
@@ -11,6 +12,7 @@ from backend.wire import (
     WIRE_CLIENT_TYPES,
     WIRE_SERVER_TYPES,
     Approval,
+    Cancel,
     Chat,
     DmToolCall,
     Error,
@@ -29,13 +31,14 @@ from backend.wire import (
     from_json,
 )
 
-# The 14 message types: 8 client + 6 server.
+# The 15 message types: 9 client + 6 server.
 TYPES = [
     ("room.create", RoomCreate),
     ("room.join", RoomJoin),
     ("chat", Chat),
     ("steer", Steer),
     ("run_turn", RunTurn),
+    ("cancel", Cancel),
     ("dm_tool_call", DmToolCall),
     ("approval", Approval),
     ("room.leave", RoomLeave),
@@ -55,8 +58,14 @@ TYPE_FIELDS = {
     "chat": {"text": "hi", "room_id": "r1"},
     "steer": {"text": "hi", "room_id": "r1"},
     "run_turn": {"room_id": "r1"},
+    "cancel": {"room_id": "r1"},
     "dm_tool_call": {"tool": "dice.roll", "args": {"a": 1}, "room_id": "r1"},
-    "approval": {"approval_id": "a1", "decision": "approve", "edits": {"e": 1}, "room_id": "r1"},
+    "approval": {
+        "approval_id": "a1",
+        "decision": "approve",
+        "edits": {"e": 1},
+        "room_id": "r1",
+    },
     "room.leave": {"room_id": "r1"},
     "narration": {"text": "hi"},
     "event": {"seq": 1, "kind": "state", "payload": {"x": 1}},
@@ -67,8 +76,8 @@ TYPE_FIELDS = {
 }
 
 
-def test_round_trip_for_all_14_types():
-    """from_json(msg.to_json()) == msg for every one of the 14 types."""
+def test_round_trip_for_all_15_types():
+    """from_json(msg.to_json()) == msg for every one of the 15 types."""
     for type_, cls in TYPES:
         msg = cls(**TYPE_FIELDS[type_])
         assert from_json(msg.to_json()) == msg
@@ -93,16 +102,20 @@ def test_narration_omits_and_includes_speaker():
 
 
 def test_approval_omits_and_includes_edits():
-    data = json.loads(Approval(approval_id="a1", decision="approve", room_id="r1").to_json())
+    data = json.loads(
+        Approval(approval_id="a1", decision="approve", room_id="r1").to_json()
+    )
     assert "edits" not in data
     data_with_edits = json.loads(
-        Approval(approval_id="a1", decision="approve", room_id="r1", edits={"e": 1}).to_json()
+        Approval(
+            approval_id="a1", decision="approve", room_id="r1", edits={"e": 1}
+        ).to_json()
     )
     assert data_with_edits["edits"] == {"e": 1}
 
 
-def test_from_json_maps_each_of_14_types_to_correct_dataclass():
-    """14 assertions: each known type string maps to its dataclass."""
+def test_from_json_maps_each_of_15_types_to_correct_dataclass():
+    """15 assertions: each known type string maps to its dataclass."""
     for type_, cls in TYPES:
         raw = {"type": type_, "room_id": "r1", **TYPE_FIELDS[type_]}
         result = from_json(json.dumps(raw))
@@ -153,9 +166,9 @@ def test_deterministic_room_create_string():
 
 def test_all_types_cover_and_disjoint():
     assert ALL_TYPES == WIRE_CLIENT_TYPES | WIRE_SERVER_TYPES
-    assert len(WIRE_CLIENT_TYPES) == 8
+    assert len(WIRE_CLIENT_TYPES) == 9
     assert len(WIRE_SERVER_TYPES) == 6
-    assert len(ALL_TYPES) == 14
+    assert len(ALL_TYPES) == 15
     assert WIRE_CLIENT_TYPES.isdisjoint(WIRE_SERVER_TYPES)
 
 

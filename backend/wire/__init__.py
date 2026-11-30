@@ -7,16 +7,16 @@ framing helpers, and the type sets), the U3-3 connection registry symbols
 dispatch symbols, and the U3-5 WebSocket transport symbols. This package knows
 nothing about the engine, the room/session machine, or any game logic.
 """
+
 from __future__ import annotations
 
 from .dispatch import DispatchAction, DispatchError, RouteInput, RouteResult, route
-from .ws_transport import WirePushSink, WebSocketAdapter, WebSocketSession
-from .sse_transport import SSEStream, SSESession, format_event
 from .messages import (
     ALL_TYPES,
     WIRE_CLIENT_TYPES,
     WIRE_SERVER_TYPES,
     Approval,
+    Cancel,
     Chat,
     DmToolCall,
     Error,
@@ -39,6 +39,8 @@ from .messages import (
 from .replay import EventLog, StateEvent
 from .seq import EventSequence
 from .session_registry import Connection, ConnectionRegistry, Role
+from .sse_transport import SSESession, SSEStream, format_event
+from .ws_transport import WebSocketAdapter, WebSocketSession, WirePushSink
 
 # ``to_json`` is the deterministic framing method on every wire message (each
 # dataclass inherits it from ``_WireMessageBase``). Re-exported here as a
@@ -51,6 +53,7 @@ __all__ = [
     "WIRE_CLIENT_TYPES",
     "WIRE_SERVER_TYPES",
     "Approval",
+    "Cancel",
     "Chat",
     "Connection",
     "ConnectionRegistry",
@@ -72,16 +75,16 @@ __all__ = [
     "RouteInput",
     "RouteResult",
     "RunTurn",
+    "SSESession",
+    "SSEStream",
     "StateEvent",
     "Steer",
     "UnknownMessageType",
-    "WireMessage",
-    "WireValidationError",
     "WebSocketAdapter",
     "WebSocketSession",
+    "WireMessage",
     "WirePushSink",
-    "SSEStream",
-    "SSESession",
+    "WireValidationError",
     "format_event",
     "from_json",
     "route",

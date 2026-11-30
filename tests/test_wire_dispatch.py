@@ -4,6 +4,7 @@ Deterministic tests: no randomness, no disk, no network. They cover the happy
 routing paths, the wire-contract gate rules (run_turn vs gate, approval vs
 gate, dm_tool_call role), unknown-type handling, and the public re-exports.
 """
+
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import pytest
 
 from backend.wire import (
     Approval,
+    Cancel,
     Chat,
     ConnectionRegistry,
     DispatchAction,
@@ -54,7 +56,9 @@ def test_room_create_routes_to_room_create_with_null_room_id() -> None:
 
 def test_room_join_routes_to_room_join_with_room_id() -> None:
     registry = _registry()
-    result = route(_input(RoomJoin(name="lobby", invite_code="abc", room_id="room-1"), registry))
+    result = route(
+        _input(RoomJoin(name="lobby", invite_code="abc", room_id="room-1"), registry)
+    )
 
     assert result.action == DispatchAction.ROOM_JOIN
     assert result.room_id == "room-1"
@@ -109,7 +113,11 @@ def test_run_turn_raises_when_gate_is_open() -> None:
 def test_approval_routes_when_gate_is_open() -> None:
     registry = _registry()
     registry.open_gate("room-1")
-    result = route(_input(Approval(approval_id="a1", decision="accept", room_id="room-1"), registry))
+    result = route(
+        _input(
+            Approval(approval_id="a1", decision="accept", room_id="room-1"), registry
+        )
+    )
 
     assert result.action == DispatchAction.APPROVAL
     assert result.room_id == "room-1"
@@ -120,14 +128,25 @@ def test_approval_raises_when_gate_is_closed() -> None:
     registry = _registry()
     registry.close_gate("room-1")
     with pytest.raises(DispatchError) as excinfo:
-        route(_input(Approval(approval_id="a1", decision="accept", room_id="room-1"), registry))
+        route(
+            _input(
+                Approval(approval_id="a1", decision="accept", room_id="room-1"),
+                registry,
+            )
+        )
 
     assert str(excinfo.value) == "approval requires an open gate"
 
 
 def test_dm_tool_call_routes_when_conn_is_dm() -> None:
     registry = _registry()
-    result = route(_input(DmToolCall(tool="dice", args={}, room_id="room-1"), registry, conn=registry.register("conn-dm", identity="dm", role=Role.DM)))
+    result = route(
+        _input(
+            DmToolCall(tool="dice", args={}, room_id="room-1"),
+            registry,
+            conn=registry.register("conn-dm", identity="dm", role=Role.DM),
+        )
+    )
 
     assert result.action == DispatchAction.DM_TOOL_CALL
     assert result.room_id == "room-1"
@@ -137,7 +156,13 @@ def test_dm_tool_call_routes_when_conn_is_dm() -> None:
 def test_dm_tool_call_raises_from_player_conn() -> None:
     registry = _registry()
     with pytest.raises(DispatchError) as excinfo:
-        route(_input(DmToolCall(tool="dice", args={}, room_id="room-1"), registry, conn=registry.register("conn-2", identity="player", role=Role.PLAYER)))
+        route(
+            _input(
+                DmToolCall(tool="dice", args={}, room_id="room-1"),
+                registry,
+                conn=registry.register("conn-2", identity="player", role=Role.PLAYER),
+            )
+        )
 
     assert str(excinfo.value) == "only the DM may call tools"
 
@@ -145,9 +170,50 @@ def test_dm_tool_call_raises_from_player_conn() -> None:
 def test_dm_tool_call_raises_when_conn_is_none() -> None:
     registry = _registry()
     with pytest.raises(DispatchError) as excinfo:
-        route(_input(DmToolCall(tool="dice", args={}, room_id="room-1"), registry, conn=None))
+        route(
+            _input(
+                DmToolCall(tool="dice", args={}, room_id="room-1"), registry, conn=None
+            )
+        )
 
     assert str(excinfo.value) == "only the DM may call tools"
+
+
+def test_cancel_routes_when_conn_is_dm() -> None:
+    registry = _registry()
+    result = route(
+        _input(
+            Cancel(room_id="room-1"),
+            registry,
+            conn=registry.register("conn-dm", identity="dm", role=Role.DM),
+        )
+    )
+
+    assert result.action == DispatchAction.CANCEL
+    assert result.room_id == "room-1"
+    assert result.detail is None
+
+
+def test_cancel_raises_from_player_conn() -> None:
+    registry = _registry()
+    with pytest.raises(DispatchError) as excinfo:
+        route(
+            _input(
+                Cancel(room_id="room-1"),
+                registry,
+                conn=registry.register("conn-2", identity="player", role=Role.PLAYER),
+            )
+        )
+
+    assert str(excinfo.value) == "only the DM may cancel"
+
+
+def test_cancel_raises_when_conn_is_none() -> None:
+    registry = _registry()
+    with pytest.raises(DispatchError) as excinfo:
+        route(_input(Cancel(room_id="room-1"), registry, conn=None))
+
+    assert str(excinfo.value) == "only the DM may cancel"
 
 
 def test_unknown_message_type_returns_unknown_without_raising() -> None:

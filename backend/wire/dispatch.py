@@ -11,6 +11,7 @@ Wire-contract gate rules enforced here:
 * ``run_turn`` requires the room's gate to be closed (``registry.has_gate``).
 * ``approval`` requires an open gate.
 * ``dm_tool_call`` may only be issued by a connection whose role is ``DM``.
+* ``cancel`` may only be issued by a connection whose role is ``DM``.
 
 ``route`` returns a :class:`RouteResult` for every message type, including
 unknown types (``UNKNOWN``), so the caller can decide how to handle an
@@ -19,6 +20,7 @@ unrecognized wire message without raising on a single unexpected type.
 Only the standard library is used; no I/O, no disk/network, no engine/game
 dependencies.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -42,6 +44,7 @@ class DispatchAction(Enum):
     CHAT_APPEND = "chat_append"
     STEER = "steer"
     RUN_TURN = "run_turn"
+    CANCEL = "cancel"
     DM_TOOL_CALL = "dm_tool_call"
     APPROVAL = "approval"
     UNKNOWN = "unknown"
@@ -126,17 +129,27 @@ def route(input: RouteInput) -> RouteResult:
     if mtype == "room.create":
         return RouteResult(action=DispatchAction.ROOM_CREATE, room_id=None, detail=None)
     if mtype == "room.join":
-        return RouteResult(action=DispatchAction.ROOM_JOIN, room_id=room_id, detail=None)
+        return RouteResult(
+            action=DispatchAction.ROOM_JOIN, room_id=room_id, detail=None
+        )
     if mtype == "room.leave":
-        return RouteResult(action=DispatchAction.ROOM_LEAVE, room_id=room_id, detail=None)
+        return RouteResult(
+            action=DispatchAction.ROOM_LEAVE, room_id=room_id, detail=None
+        )
     if mtype == "chat":
-        return RouteResult(action=DispatchAction.CHAT_APPEND, room_id=room_id, detail=None)
+        return RouteResult(
+            action=DispatchAction.CHAT_APPEND, room_id=room_id, detail=None
+        )
     if mtype == "steer":
         return RouteResult(action=DispatchAction.STEER, room_id=room_id, detail=None)
     if mtype == "run_turn":
         if registry.has_gate(room_id):
             raise DispatchError("run_turn requires no open gate")
         return RouteResult(action=DispatchAction.RUN_TURN, room_id=room_id, detail=None)
+    if mtype == "cancel":
+        if conn is None or conn.role != Role.DM:
+            raise DispatchError("only the DM may cancel")
+        return RouteResult(action=DispatchAction.CANCEL, room_id=room_id, detail=None)
     if mtype == "approval":
         if not registry.has_gate(room_id):
             raise DispatchError("approval requires an open gate")
@@ -144,7 +157,9 @@ def route(input: RouteInput) -> RouteResult:
     if mtype == "dm_tool_call":
         if conn is None or conn.role != Role.DM:
             raise DispatchError("only the DM may call tools")
-        return RouteResult(action=DispatchAction.DM_TOOL_CALL, room_id=room_id, detail=None)
+        return RouteResult(
+            action=DispatchAction.DM_TOOL_CALL, room_id=room_id, detail=None
+        )
 
     # Unknown wire type: a routing decision, not an error.
     return RouteResult(action=DispatchAction.UNKNOWN, room_id=room_id, detail=None)
