@@ -66,14 +66,17 @@ scratch in ordered Units (see `CONTINUATION_PROMPT.md` history + `/tmp/dnt_unit3
 - **Unit 3 (wire layer - WebSocket/SSE)** - IN PROGRESS.
   - **U3-1** (pure wire message protocol, `backend/wire/messages.py`) - DONE, committed (`0a8fca6`), reviewed PASS-WITH-FIXES (fixes applied).
   - **U3-2** (event sequencing + replay store, `backend/wire/seq.py` + `replay.py`) - DONE, committed (`b33afc0`), reviewed PASS-WITH-FIXES (findings #1/#2/#3/#4 applied).
-  - **U3-3** (WebSocket transport), **U3-4** (SSE transport), **U3-5** (dispatch/registry) - PENDING.
+  - **U3-3** (connection registry, `backend/wire/session_registry.py`) - DONE, committed (`b38b0e1`), reviewed PASS-WITH-FIXES.
+  - **U3-4** (dispatch/routing core, `backend/wire/dispatch.py`) - DONE, committed (`5c32495`), reviewed PASS-WITH-FIXES (findings applied).
+  - **U3-5** (WebSocket transport, `backend/wire/ws_transport.py`) - DONE, committed (`9dc083e`), reviewed PASS-WITH-FIXES (findings applied).
+  - **U3-6** (SSE transport) - NEXT.
 - **Unit 4 (LangGraph harness loop)** and **Unit 5 (snapshot/restore rollback F-01)** - PENDING.
 
-The remaining work is the **backend wire transport (U3-3..U3-5)**, the **harness** (per `docs/harness.md` + `docs/mvp/langgraph-design.md`), and the **frontend** (per `harness.md`).
+The remaining work is the **backend wire transport (U3-6 SSE transport)**, the **harness** (per `docs/harness.md` + `docs/mvp/langgraph-design.md`), and the **frontend** (per `harness.md`).
 
 ## Next Session Focus (NEXT SESSION)
 
-Continue the **backend wire layer (Unit 3)** and then build the **harness (Unit 4)**. U3-1 and U3-2 are done; next is **U3-3 (WebSocket transport)** then **U3-4 (SSE transport)** then **U3-5 (dispatch/registry)**, each per the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit). The wire decomposition is in `/tmp/dnt_unit3_decomposition.md`.
+Continue the **backend wire layer (Unit 3)** and then build the **harness (Unit 4)**. U3-1..U3-5 are done; next is **U3-6 (SSE transport)**, then the **harness (Unit 4)**, each per the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit). The wire decomposition is in `/tmp/dnt_unit3_decomposition.md`.
 
 After the wire layer, the harness work (mechanisms of how the LLM interacts with the chat session), key threads:
 
@@ -93,4 +96,4 @@ Before coding the harness, run an **adversarial review of the harness/interface 
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Use the trailer flag: `--trailer "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)"`
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `b33afc0` (backend wire layer: U3-1 wire messages + U3-2 event sequencing/replay store DONE; next U3-3 WebSocket transport). Branch `feature/harness-v1` (pushed); `master` at `432a76f`.
+- Latest commit at time of handoff: `9dc083e` (backend wire layer: U3-5 WebSocket transport DONE; next U3-6 SSE transport). Branch `feature/u3-5-ws-transport` (unpushed); `feature/harness-v1` at `5c32495` (U3-4); `master` at `432a76f`.
