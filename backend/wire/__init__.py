@@ -2,13 +2,15 @@
 
 Re-exports the public U3-1 wire protocol symbols (all message dataclasses, the
 :class:`WireMessage` protocol, the validation exceptions, the deterministic
-framing helpers, and the type sets) and the U3-3 connection registry symbols
-(:class:`Role`, :class:`Connection`, :class:`ConnectionRegistry`). This package
-knows nothing about the engine, the room/session machine, or any game logic.
+framing helpers, and the type sets), the U3-3 connection registry symbols
+(:class:`Role`, :class:`Connection`, :class:`ConnectionRegistry`), the U3-4
+dispatch symbols, and the U3-5 WebSocket transport symbols. This package knows
+nothing about the engine, the room/session machine, or any game logic.
 """
 from __future__ import annotations
 
 from .dispatch import DispatchAction, DispatchError, RouteInput, RouteResult, route
+from .ws_transport import WirePushSink, WebSocketAdapter, WebSocketSession
 from .messages import (
     ALL_TYPES,
     WIRE_CLIENT_TYPES,
@@ -74,6 +76,9 @@ __all__ = [
     "UnknownMessageType",
     "WireMessage",
     "WireValidationError",
+    "WebSocketAdapter",
+    "WebSocketSession",
+    "WirePushSink",
     "from_json",
     "route",
     "to_json",
