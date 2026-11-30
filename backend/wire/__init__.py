@@ -1,9 +1,10 @@
 """Wire package for the Dungeons & Talkies harness (Unit 3, U3-1 foundation).
 
-Re-exports the public U3-1 wire protocol symbols: all message dataclasses, the
+Re-exports the public U3-1 wire protocol symbols (all message dataclasses, the
 :class:`WireMessage` protocol, the validation exceptions, the deterministic
-framing helpers, and the type sets. This package knows nothing about the
-engine, the room/session machine, or any game logic.
+framing helpers, and the type sets) and the U3-3 connection registry symbols
+(:class:`Role`, :class:`Connection`, :class:`ConnectionRegistry`). This package
+knows nothing about the engine, the room/session machine, or any game logic.
 """
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ from .messages import (
 )
 from .replay import EventLog, StateEvent
 from .seq import EventSequence
+from .session_registry import Connection, ConnectionRegistry, Role
 
 # ``to_json`` is the deterministic framing method on every wire message (each
 # dataclass inherits it from ``_WireMessageBase``). Re-exported here as a
@@ -46,6 +48,8 @@ __all__ = [
     "WIRE_SERVER_TYPES",
     "Approval",
     "Chat",
+    "Connection",
+    "ConnectionRegistry",
     "DmToolCall",
     "Error",
     "Event",
@@ -54,6 +58,7 @@ __all__ = [
     "History",
     "Narration",
     "PendingApproval",
+    "Role",
     "RoomCreate",
     "RoomJoin",
     "RoomLeave",
