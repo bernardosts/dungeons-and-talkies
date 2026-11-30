@@ -68,12 +68,60 @@ A room being open is not yet a session. Three explicit steps turn a room into a 
 
 ## 6. The event loop (harness core)
 
-Chat input -> harness assembles context -> calls LLM -> LLM decides tool calls -> engine executes state changes in D&T -> results published back to chat as narration.
+The table chats freely; the DM decides when to run a turn. The trigger is the DM saying
+"run turn":
 
-- Players never call tools directly. Only the DM's LLM drives state via tools.
-- The state-change mechanism (LLM classifies chat intent, engine enforces + persists) is the differentiator from a plain chat app - but it is SHARED: the engine must validate every change or the state management is fiction.
-- Attribution: each player message is attributed to a room member by identity. The backend keeps the room membership map (identity -> character_id, or "pending" if no character yet). The attributing identity and character are attached to the message and carried in the LangGraph State as the turn actor, so context (roster HP, "X says ...") is correct per turn.
-- Turn queue (queue-and-process): incoming player messages are appended to a per-room queue. The backend runs one harness graph invocation per room at a time; while a run is in progress (the "DM is thinking" state), new messages wait in the queue and are not dropped. When the run finishes, the next queued message is processed. This serializes turns without losing any player input, which is the correct default for the controlled 3-4 player test setting.
+  chat (player text) -> per-room turn BUFFER (accumulates) --run_turn--> harness assembles
+  context -> calls LLM -> LLM adjudicates the buffered actions -> engine executes state
+  changes in D&T -> results streamed back to chat live.
+
+Roles (the scene/consequence split):
+
+- The DM is the NARRATOR (scene, world, atmosphere) and the PACE-KEEPER. The DM runs a turn
+  by saying "run turn" (the ONLY trigger), and referee-gates state changes (approve/reject).
+  In v1 the DM is human (scope.md); an LLM-DM scene narrator is a post-MVP extension (requires
+  a second LLM/adapter and a delivery path) and is explicitly NOT in scope for v1. The
+  rules-engine LLM is NOT the DM.
+- The rules-engine LLM implements the RPG SYSTEM (the "universe laws"). Given the players'
+  stated actions, it adjudicates what happens in CONSEQUENCE per the rules (rolls, damage,
+  success/fail) and narrates those consequences. It does NOT narrate the scene or set the
+  atmosphere - that is the DM's job. See prompt-strategy.md (the role).
+
+Core mechanics:
+
+- Players never call tools directly. Only the rules-engine LLM drives state via tools.
+- The state-change mechanism (LLM classifies player intent, engine enforces + persists) is
+  the differentiator from a plain chat app - but it is SHARED: the engine must validate
+  every change or the state management is fiction.
+- Attribution: each player message is attributed to a room member by identity. The backend
+  keeps the room membership map (identity -> character_id, or "pending" if no character yet).
+  The attributing identity and character are attached to the message and carried in the
+  LangGraph State as the turn actor, so context (roster HP, "X says ...") is correct per turn.
+- Turn buffer (not a queue-of-turns): incoming `chat` lines accumulate in a per-room BUFFER
+  and are NOT turned into runs. The DM runs a turn ("run turn"), which flushes the whole
+  buffer into ONE round; every buffered line is adjudicated together. The backend runs one
+  harness graph invocation per room at a time (the lock); while a run is in progress (the
+  "DM is thinking" state), new chat accumulates in the buffer and is not dropped. This
+  serializes turns without losing any player input, which is the correct default for the
+  controlled 3-4 player test setting.
+- Incremental streaming: the round's narration and state changes are streamed live - per-pass
+  narration and per-tool-result state changes are pushed to the frontend as they are produced
+  (not batched at turn end). The DM sees the round resolve progressively.
+
+Concurrency model: the graph holds the per-room lock while it runs; the DM's only mid-turn lever
+besides resolving a pre-commit gate is CANCEL (CANCEL ABORTS the running graph and releases the
+per-room lock, fully rolling back every state change the LLM made during the turn - a re-trigger
+reprocesses the whole round from the last stable state, the buffered round is PRESERVED on cancel,
+and a canceled turn is NOT replayable/redriven). The DM's direct tool calls (`dm_tool_call`)
+happen ONLY between turns (the graph is idle), serialized against the per-room lock (wait for the
+lock to free; never concurrent with the LLM's graph), role is a DATA KEY in the event payload -
+the entry carries `data={"role": "dm"}` (DM) and `data={"role": "llm"}` (LLM), while the event
+`type` remains the mutation type (e.g. `character_update`) - and committed DIRECTLY with no
+self-gate (the pre-commit gate is one-directional:
+only the LLM's consequential calls are gated), delivered via the new wire message type
+`dm_tool_call` (tool name + args); players still CANNOT call tools. The DM is a DIRECT-TOOL-CALLER:
+in addition to NARRATOR + PACE-KEEPER + REFEREE, the DM may issue tool calls directly - but only
+between turns.
 
 ## 7. Context payload
 
@@ -84,6 +132,15 @@ Every turn the DM's LLM is fed:
 - Recent events and a recent-chat window (never raw full history - avoid context overflow and cost).
 - Current session summary (the incremental summary flushed into the chronicle per the feed loop - data-model.md), giving a compact continuity anchor.
 
+At `run_turn`, the recent-chat window is the FLUSHED turn buffer (every buffered line of the
+round) plus a short prior window for continuity; subsequent passes trim to the window.
+
+Cancel rollback (full rollback): a CANCEL during a turn rolls back every state change the LLM made
+during it - nothing from a canceled turn commits - and a re-trigger reprocesses the whole round from
+the last stable state. The buffered round is PRESERVED on cancel (the buffer is not cleared), so a
+re-trigger reprocesses the same buffered player lines; a canceled turn is NOT replayable/redriven
+(excluded from deterministic replay).
+
 This payload is the harness's highest-leverage artifact. A good one makes a 3-4 player session work without the DM losing thread.
 
 ## 8. Approval tiers
@@ -92,7 +149,7 @@ The DM decides tiers; this doc presents a default. Tiers decide whether a state 
 
 - Auto-execute: pure reads and simple rolls (e.g. `dice.roll`). No gate.
 - Auto-execute + notify: harmless updates (HP changes, notes). Engine applies; DM sees it narratively.
-- Gated: meaningful state changes (new NPC, item acquisition, character death, encounter end). DM approves/declines before commit.
+- Gated: meaningful state changes (new NPC, item acquisition, a PC going down (HP <= 0, per character.list), encounter end). DM approves/declines before commit.
 
 Do NOT make the DM approve every change - that turns combat into an approval backlog against 3-4 async players.
 
@@ -100,12 +157,19 @@ Enforcement, delivery, undo:
 
 - Per-argument tiering: a tier is defined on (tool, argument-path) pairs, not on the whole tool. Only the tiered arguments of a tool are gated; the other arguments of the same tool execute normally. A tool is held in full only when one of its tiered arguments falls in the gated range (tool-contract.md section 2).
 - Tier registry (data structure): a dict keyed by `(tool, arg_path)` -> tier (`auto` | `notify` | `gated`). For numeric args (hp, ac, etc.) a tier entry may also carry a numeric range (min/max) so only values inside the range are gated; a value outside every range for that `(tool, arg_path)` auto-executes. `execute_tools` looks up the tier for each argument path before executing and holds the whole tool when any tiered argument is gated (tool-contract.md section 2).
+- PC-down (HP <= 0) gating: `character.update` and `encounter.update` take ABSOLUTE `hp_current`
+  values (engine: character_tools.py), so the resulting HP is known from the arg itself - no
+  re-read. The tier entry for the hp_current argument carries a `down_threshold` (gate when the
+  resulting hp_current <= 0); a normal HP change (hp_current > 0) stays notify. This makes the
+  REFEREE's 'PC going down -> gated' default implementable pre-execution, without a post-execution
+  re-read of the roster/encounter.
 - Notify delivery: a notify-tier result carries a delivery target (room_id) and message. The backend relays it to the affected player channel(s); the engine does not push directly to clients.
 - Undo: notify is best-effort and carries a message_id + session_id for logging; full retraction is deferred to v2.
 
 ## 9. DM steer channel
 
-The DM can inject a message directed to the LLM. It is the only DM-only input channel. Rules:
+The DM can inject a message directed to the LLM. It is one of the DM-only input channels
+(`run_turn` is the other). Rules:
 - Invisible to players.
 - Not logged as a game event (keeps state/history clean).
 - Distinct from player chat and from the event log.
@@ -113,10 +177,17 @@ The DM can inject a message directed to the LLM. It is the only DM-only input ch
   - Context steer (default): folded into the LLM's next turn as `dm_instruction`; it never changes state directly - the LLM acts on it. Last steer wins (overwrite reducer).
   - Veto/edit of a pending gated tool: when a gated tool is awaiting approval (interrupt active), the steer is consumed as a decision on that pending approval - veto -> decline; an edit intent -> re-run the tool with the steer text as the edit instruction. This ties steer to the existing approval round-trip (section 13); there is no separate veto mechanism.
 - Precedence: a pending approval takes precedence. While a gate is open, `steer` is consumed as a decision and is NOT folded as context, so the DM cannot inject context into a turn whose gate is already open.
+- `run_turn` is NOT a steer: it is a separate DM-only channel that flushes the turn buffer
+  into a round (section 6). steer is DM text folded into context (or a gate decision);
+  run_turn starts/advances a run.
+- Cancel is a DM action, not a steer: a CANCEL issued mid-turn (during streaming, while a gate-
+pause is pending, or otherwise while the graph is in progress) is a mid-turn abort - it aborts the
+graph and releases the per-room lock, and cancels the pending gate resolution (no resume); the
+buffered round is preserved (section 6). Cancel during a pending gate aborts the gate itself.
 
 ## 10. Narration layer
 
-When the engine applies a state change, players must see it ("the rat takes 7 slashing damage"). A silent tool execution disconnects players. Narration is harness work, not engine work: the engine owns state and returns structured results (plus a mechanical `narration_hint` for lifecycle events), and the harness - via the LLM - composes the turn's prose from its own narration text blocks and those mechanical hints. The harness never fabricates story prose directly from raw structured tool results; engine hints are mechanical, not creative. See langgraph-design.md (assemble_context narration) and prompt-strategy.md.
+When the engine applies a state change, players must see it ("the rat takes 7 slashing damage"). A silent tool execution disconnects players. Narration is harness work, not engine work: the engine owns state and returns structured results only (no narration text, no narration hints). The LLM composes the turn's prose from its own narration text blocks plus the structured tool results the harness feeds back into context - including for lifecycle events (session start/end, encounter completed, world creation). The harness never fabricates story prose directly from raw structured tool results; the LLM narrates lifecycle events from the structured results in context. See langgraph-design.md (assemble_context narration) and prompt-strategy.md.
 
 ## 11. Character visibility and access model
 
@@ -153,8 +224,10 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 |------|--------|---------|
 | `room.create` | `name` | Create a room; backend returns `room_id` + invite code. |
 | `room.join` | `name`, `invite_code` | Join a room; backend returns `room_id`. |
-| `chat` | `text` | Player text; backend attributes by identity and enqueues. |
+| `chat` | `text` | Player text; backend attributes by identity and APPENDS to the per-room turn BUFFER (NOT a turn). |
 | `steer` | `text` | DM-directed message to the LLM (invisible to players). |
+| `run_turn` | - | DM trigger; flushes the per-room turn BUFFER into ONE turn (round). Only valid when no gate is open for the room. |
+| `dm_tool_call` | `tool`, `args` | DM-authority tool call issued DIRECTLY between turns only (graph idle; between turns); serialized against the per-room lock (waits for the lock to free; never concurrent with the LLM's graph); attributed `role: dm` in the event log. Players still cannot call tools. |
 | `approval` | `approval_id`, `decision` (`approve`|`reject`|`edit`), `edits?` | Respond to a pending approval. |
 | `room.leave` | - | Leave the room. |
 
@@ -189,7 +262,7 @@ The harness must fail forward, never crash the run. The LangGraph State carries 
 
 - LLM exception/timeout -> retry with bounded backoff; on exhaustion, record the error, narrate a short bridge, and continue.
 - MCP tool raises an unexpected exception -> record it in `tool_results` as a structured error (not a crash). The harness feeds it back into context so the LLM narrates the failure and recovers (per prompt-strategy.md malformed-response handling).
-- MCP subprocess dies mid-run -> redrive: restart the subprocess, replay the last in-flight tool call, and continue. The event log is append-only, so a replayed call is idempotent-safe (the engine dedupes by event id).
+- MCP subprocess dies mid-run -> redrive: restart the subprocess. The engine has NO event dedup, so a replayed mutating call DUPLICATES state and events (replaying character.create makes a second PC; replaying encounter.update(status=completed) re-emits encounter_ended and re-sets outcome). Redrive therefore replays ONLY non-mutating calls (reads, dice.roll) or calls already known to have failed before any state change; mutating calls that may have partially applied are NOT replayed. On resume the harness reconciles against engine state (session.get / encounter.get) rather than trusting the replay.
 - Interrupt hangs (DM does not decide) -> reaper: after a timeout, the harness escalates by auto-declining the gated tool with a narrated "the DM is slow to respond; nothing happens" and continues, so 3-4 async players are not blocked by one absent DM.
 - max_iterations reached -> hard stop: record the error, publish a controlled closing narration, and end the turn cleanly.
 
@@ -200,7 +273,21 @@ See langgraph-design.md (execute_tools error handling, checkpoint store) and pro
 - MCP transport: stdio vs SSE.
 - LLM hosting: which model, API key, cost, latency.
 - Multi-world per instance?
-- Player concurrency model in the chat app (this doc handles it via turn queue + "DM is thinking").
+- CANCEL (mid-turn abort + full rollback): RESOLVED (v1 MVP). The DM's only mid-turn lever besides
+  resolving a pre-commit gate is CANCEL; CANCEL ABORTS the running graph and releases the per-room
+  lock, fully rolling back every state change the turn made (a re-trigger reprocesses from the last
+  stable state), the buffered round is PRESERVED on cancel, and a canceled turn is NOT replayable.
+  See request-lifecycle.md (cancel mid-turn, sections 3.3 / 3.4 / 7 / 11).
+- DM direct tool calls concurrency model: RESOLVED (v1 MVP). The DM may issue tool calls DIRECTLY,
+  between turns only, serialized against the per-room lock, attributed `role: "dm"`, committed
+  directly with no self-gate, delivered via the `dm_tool_call` wire type (tool name + args); only
+  the DM (authority) and the rules-engine LLM may issue tool calls. See request-lifecycle.md (section
+  3.5).
+- Player concurrency model in the chat app (handled via the per-room turn BUFFER + "DM is
+  thinking": chat accumulates; `run_turn` flushes; the lock serializes runs).
+- Post-MVP System One `run_turn` advisor: a calibrated decision-support model that advises
+  the DM WHEN to run a turn; the DM stays the explicit trigger. Separate subsystem from the
+  rules-engine LLM. See request-lifecycle.md section 17.
 
 ## 16. Risk note
 

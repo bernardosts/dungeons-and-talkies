@@ -33,7 +33,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 - When to use: at session start, before anything else. Establishes the chronicle.
 - Schema: `{ name: string (req), description: string (req), system?: string (default dnd5e), tags?: string[] }`
 - Returns: `{ world_id }`
-- Errors: none expected (creation).
+- Errors: INVALID_CHARACTER (blank name/description), INTERNAL_ERROR.
 - Tier: auto
 
 ### world.get
@@ -46,7 +46,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 ### session.create
 - When to use: to start a session in a world (part of kickoff; section 5 of harness.md).
 - Schema: `{ world_id: string (req), title?: string }`
-- Returns: `{ session_id, world_id, title, status, started_at }`
+- Returns: `{ session_id, world_id, status, started_at }` (no `title` in the return; the title is settable via session.update.)
 - Errors: WORLD_NOT_FOUND
 - Tier: auto
 
@@ -80,7 +80,8 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 
 ### character.update
 - When to use: change HP, ability scores, equipment, notes, experience. Handles rests/spells/equipment (no separate tools).
-- Schema: `{ character_id: string (req), updates: { hp_current?, hp_max?, ability_scores?, equipment?, notes?, experience? } }`
+- Schema: `{ character_id: string (req), updates: { hp_current?, hp_max?, ability_scores?, equipment?, notes? } }`
+  - `experience` is NOT a supported key. `character.update` is schema-closed (unknown keys are silently ignored), so an `experience` update is a no-op. XP / rest-experience is not tracked in v1.
 - Returns: `{ character_id, status, updated_fields }`
 - Errors: CHARACTER_NOT_FOUND, INVALID_CHARACTER
 - Tier: notify
@@ -96,7 +97,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 - When to use: a new NPC enters the scene. Every session has NPCs.
 - Schema: `{ world_id: string (req), session_id?: string, name: string (req), template?: string (optional; accepted but not resolved in v1), data?: { description?, role?, faction?, ability_scores?, notes? } }`
 - Returns: `{ npc_id }`
-- Errors: WORLD_NOT_FOUND, INVALID_NPC
+- Errors: WORLD_NOT_FOUND, INVALID_CHARACTER (a blank/invalid NPC name raises INVALID_CHARACTER; there is no INVALID_NPC code.)
 - Tier: gated
 
 ### npc.get
@@ -130,7 +131,7 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 ### encounter.update
 - When to use: update participant combat fields (HP/ac/speed/initiative/conditions) or end the encounter.
 - Schema: `{ encounter_id: string (req), participant_updates?: { [actor_id]: { hp_current?, hp_max?, ac?, speed?, initiative?, conditions? } }, status?: enum(active|completed|aborted) }`
-- Returns: `{ encounter_id, status, current_round }`
+- Returns: `{ encounter_id, status }`. The engine also returns `current_round: 0` as a constant; round/turn-order tracking is NOT modeled in v1 (deferred to v2), so that field is not meaningful.
 - Errors: ENCOUNTER_NOT_FOUND
 - Tier: gated (encounter end) / notify (HP updates)
 
@@ -138,8 +139,9 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 - When to use: any check, save, attack, damage roll. The most frequent tool.
 - Schema: `{ expression: string (req), modifiers?: { flat?: int, advantage?: bool, disadvantage?: bool }, label?: string }`
 - Returns: `{ expression, rolls[], modifiers, total, breakdown }`
-- Supported: NdX +/- N, advantage/disadvantage, crits (auto 20/1). Defer 4d6dl1/dh1.
-- Determinism: dice uses a seeded RNG; the seed and full breakdown are recorded in the event log so every roll is auditable and replayable. The engine is state-deterministic (deterministic state ops + seeded dice), not truly random (m7).
+- Supported: NdX +/- N, advantage/disadvantage. Crits (auto 20/1) are NOT implemented in v1 (the engine applies advantage/disadvantage to a single d20 only); 4d6dl1/dh1 deferred.
+- Label: `label?` is accepted for a uniform tool signature but is IGNORED by the engine (not recorded, not correlated in narration).
+- Determinism: stateless and NON-replayable. `dice.roll` takes no seed (it uses the engine's global RNG) and emits NO event, so the seed is never recorded and no dice event exists. A redriven roll after a crash therefore produces a DIFFERENT value and cannot be audited from the log. The engine is state-deterministic for state operations, but dice is neither seeded nor recorded (m3).
 - Errors: INVALID_DICE_EXPRESSION
 - Tier: auto
 
@@ -151,4 +153,4 @@ All tools return structured JSON. Errors follow the codes in mcp-interface.md (W
 
 - Which fields belong in the "public" read-only view for other players? Resolved. The canonical public-field list is defined in data-model.md (public: name, class, class_level, hp_current, hp_max, ac, speed, conditions, ability_scores; denylist: notes, secret equipment items, private flags; NPC: public name/stats/ac, denylist notes/faction secrets). This list is authoritative (m11).
 - Do we need batch tools (e.g. apply damage to all PCs at once)? Probably not for v1 single-room.
-- Should `dice.roll` carry a session-scoped label so results can be correlated in narration?
+- Should `dice.roll` carry a session-scoped label so results can be correlated in narration? Resolved. The label is accepted for signature uniformity but ignored by the engine (no narration correlation in v1).

@@ -55,7 +55,7 @@ Each mutating tool auto-appends an immutable event to the session log; there is 
 
 - Persistence: Markdown (entities) + JSON (session, encounter). YAML frontmatter.
 - Event log: every mutating tool appends an immutable event. Queryable via `session.get`.
-- Dice: NdX +/- N, advantage/disadvantage, crits (auto 20/1). Defer 4d6dl1/dh1 drop mechanics.
+- Dice: NdX +/- N, advantage/disadvantage (single d20). Crits (auto 20/1) are NOT implemented in v1. Defer 4d6dl1/dh1 drop mechanics.
 - Rests / spells / equipment: NOT separate tools. Handled via `character.update`.
 - Monsters = NPCs with combat stats. Combat = dice + character/npc update + a thin encounter wrapper.
 

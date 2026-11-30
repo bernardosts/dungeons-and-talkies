@@ -34,12 +34,11 @@ Folder `mvp/` holds the scoped deliverables for the first version. Each is a sel
 
 | File | Status | Purpose |
 |------|--------|---------|
-| [ADVERSARIAL_REVIEW.md](mvp/ADVERSARIAL_REVIEW.md) | COMPLETE | Full adversarial review of the entire MVP design (engine, harness, frontend) checked against the other docs and against real 3-4 player session needs. Verdict: PASS-WITH-ISSUES. Read before implementation; drives the remediation order. |
+| [scope.md](mvp/scope.md) | COMPLETE | Engine MVP scope (what the engine builds, what it does not). |
 
 ## Status
 
 - Design phase: complete. No code written yet.
-- Adversarial review of the entire MVP design: complete, in `docs/mvp/ADVERSARIAL_REVIEW.md`.
 - Engine MVP scope: locked in `docs/mvp/scope.md`.
 - Harness (Telegram/local chat app): in design; see `docs/mvp/harness.md`.
 - System overview (engine + harness + frontend): in design; see `docs/mvp/system-overview.md`.

@@ -53,7 +53,9 @@ Reducer note: use `operator.add` for append reducers; a custom `replace` reducer
 4. **should_continue** - conditional edge function (section 6). Not a node; it routes.
 5. **await_dm_decision** - when `pending_approvals` is non-empty, calls `graph.interrupt()` and pauses until the DM decides (approve/decline). Resumes into apply_dm_decision.
 6. **apply_dm_decision** - post-resume: consumes either a plain `approval` or a `steer`-as-decision signal. For each pending approval, execute approved gated tools via MCP (append to tool_results), discard declined; for an edit decision re-run the tool with the edit instruction. Clears pending_approvals. Loops back to assemble_context.
-7. **publish** - finish node: assemble the turn narration = LLM text blocks + any engine `narration_hint`s collected in `tool_results` (narration ownership: LLM owns story narration, engine owns state; hints are mechanical only), publish it to chat, update UI state (roster/encounter) in the backend, set done.
+7. **publish** - finish node: emit ONLY the final closing narration (if any), update UI state (roster/encounter) in the backend, set done. It does NOT assemble, accumulate, or batch narration - that was resolved to incremental streaming (section 6, request-lifecycle.md section 11, harness.md section 6). Every pass's narration and every tool result's state change were already pushed live per-pass; publish emits nothing but the closing line (if any). The engine returns structured results only (no narration_hint); the LLM narrates lifecycle events from the structured results in context (narration ownership: LLM owns story narration, engine owns state). A mid-turn CANCEL aborts the graph rather than publishing the turn: publish is NOT invoked, the turn is fully rolled back (nothing commits), and nothing is published (see request-lifecycle.md section 3.3).
+
+**Cancel (mid-turn).** The DM can cancel a running graph at any time. CANCEL ABORTS the running graph/loop (publish is not invoked), releases the per-room lock, fully rolls back the turn (every state change the LLM made during it is discarded; a re-trigger reprocesses the whole round from the last stable state), preserves the turn BUFFER, and excludes the canceled turn from deterministic replay (not replayable/redriven - harness-side bookkeeping marks it aborted, keyed to turn seq). This is the DM's only mid-turn lever besides resolving a pre-commit gate (harness.md sections 6/9; request-lifecycle.md section 3.3).
 
 ## 5. Topology
 
@@ -77,6 +79,11 @@ should_continue(state):
 
 The loop terminates when the LLM emits only narration (empty response_tools, no pending approvals), or when max_iterations is reached.
 
+Streaming: each pass's narration and each tool result's state change are emitted to the
+frontend as they are produced (incremental, not batched at publish). See request-lifecycle.md section 11.
+
+**Cancel during a gate-pause:** a CANCEL issued while a run is paused at the pending gate (await_dm_decision / interrupt) aborts the pending gate resolution - the interrupt is NOT resumed and no resume path is taken (see request-lifecycle.md section 3.3).
+
 ## 7. Approval / interrupt flow (gated changes)
 
 This is where approval tiers become real (harness.md section 8).
@@ -85,12 +92,14 @@ This is where approval tiers become real (harness.md section 8).
 - should_continue sees pending_approvals non-empty -> await_dm_decision -> graph.interrupt() pauses the run, returning control to the host with the pending decision request.
 - The DM decides via a dedicated channel (approve / decline / optionally edit). The decision arrives as input on resume.
 - apply_dm_decision executes approved tools, discards declined, then loops back through assemble_context -> llm_node so the result informs the next pass.
+- The interrupt/resume cycle does not stop incremental streaming of results already produced; results emitted before the gate stay pushed live.
 
 Interrupts require a persistent checkpoint store so the run is resumable after pause. Use an SQLite checkpoint store (SQLiteCheckpointStore) for v1.
 
 ## 8. Concurrency and checkpointing
 
-- v1 invariant: one room, no parallel requests. The backend guarantees a single active graph invocation per deployment via a simple lock/flag. This makes the turn queue/hard concurrency guard unnecessary now - do not build it yet.
+- v1 invariant: one room, no parallel requests. The backend guarantees a single active graph invocation per room via a per-room lock/flag **that is held across the whole run, including the interrupt/resume cycle** (it is NOT released on interrupt - see request-lifecycle.md section 5). This lock is the hard invariant; it is built.
+- The per-room turn BUFFER is the behavior that satisfies the invariant under async load (3-4 players): incoming `chat` lines accumulate in the buffer while a run is in progress and are flushed into ONE round on `run_turn`. The lock and the buffer are BOTH built; the lock is the guarantee, the buffer is the behavior (reconciles harness.md section 6 with request-lifecycle.md section 4).
 - LangGraph itself does not serialize concurrent invocations; the lock is enforced at the backend boundary, before invoke() is called.
 - Checkpoint store persists state across turns and enables interrupt resume.
 
@@ -114,5 +123,6 @@ Recommend native for v1; keep the envelope as the normalized internal shape so s
 
 - Exact reducer set and whether roster/encounter are queried from the engine each turn or cached in state. RESOLVED: roster/encounter are queried from the engine each turn in `assemble_context`; State is a transient per-run cache, never a checkpointed source of truth.
 - Whether DM steer (dm_instruction) should also be able to veto/modify pending tools, or only fold into context. RESOLVED: steer can veto/edit pending gated tools, routed through the approval round-trip (veto -> decline; edit -> re-run with the steer text as edit); while a gate is open, steer is consumed as a decision and is NOT folded as context (harness.md section 9).
-- Whether publish should send narration incrementally (streaming) or as one message per turn.
+- Whether publish should send narration incrementally (streaming) or as one message per turn. RESOLVED: incrementally (streaming). Per-pass narration and per-tool-result state changes are pushed live; publish emits only the closing narration (request-lifecycle.md section 11, harness.md section 6).
 - Checkpoint store TTL / cleanup for completed sessions.
+- CANCEL (mid-turn abort) + FULL ROLLBACK: RESOLVED (v1 MVP). The DM's only mid-turn lever besides resolving a pre-commit gate is CANCEL: CANCEL ABORTS the running graph and releases the per-room lock, fully rolls back every state change the turn made (a re-trigger reprocesses the whole round from the last stable state), preserves the buffered round, and excludes the canceled turn from replay (not replayable/redriven - harness-side bookkeeping marks it aborted, keyed to turn seq). See request-lifecycle.md section 3.3 (and harness.md sections 6/9).
