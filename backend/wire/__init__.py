@@ -31,6 +31,8 @@ from .messages import (
     _WireMessageBase,
     from_json,
 )
+from .replay import EventLog, StateEvent
+from .seq import EventSequence
 
 # ``to_json`` is the deterministic framing method on every wire message (each
 # dataclass inherits it from ``_WireMessageBase``). Re-exported here as a
@@ -47,6 +49,8 @@ __all__ = [
     "DmToolCall",
     "Error",
     "Event",
+    "EventLog",
+    "EventSequence",
     "History",
     "Narration",
     "PendingApproval",
@@ -55,6 +59,7 @@ __all__ = [
     "RoomLeave",
     "RoomStatus",
     "RunTurn",
+    "StateEvent",
     "Steer",
     "UnknownMessageType",
     "WireMessage",
