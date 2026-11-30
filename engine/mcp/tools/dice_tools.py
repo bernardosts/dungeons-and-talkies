@@ -5,10 +5,10 @@ appended (the tool has no session argument; this is the documented v1
 limitation). Returns plain dict envelopes (success or error_envelope).
 """
 
-from src.core.dice import engine
-from src.core.dice.engine import DiceError
-from src.mcp.envelope import dice_result
-from src.mcp.errors import DntError, ErrorCode, error_envelope
+from engine.core.dice import engine
+from engine.core.dice.engine import DiceError
+from engine.mcp.envelope import dice_result
+from engine.mcp.errors import DntError, ErrorCode, error_envelope
 
 
 def dice_roll(expression: str, modifiers: dict | None = None, label: str | None = None):

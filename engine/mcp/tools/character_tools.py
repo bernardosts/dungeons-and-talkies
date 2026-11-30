@@ -14,10 +14,10 @@ from datetime import UTC, datetime
 
 import yaml
 
-from src.core.events.log import append_event
-from src.core.persistence.markdown import read_markdown
-from src.mcp.envelope import wrap_entity, wrap_keyed_array
-from src.mcp.errors import DntError, ErrorCode, error_envelope
+from engine.core.events.log import append_event
+from engine.core.persistence.markdown import read_markdown
+from engine.mcp.envelope import wrap_entity, wrap_keyed_array
+from engine.mcp.errors import DntError, ErrorCode, error_envelope
 
 
 def _now_iso() -> str:

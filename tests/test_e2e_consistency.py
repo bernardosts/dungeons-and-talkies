@@ -26,9 +26,9 @@ import pytest
 import yaml
 from mcp.server.fastmcp import FastMCP
 
-from src.core.dice import engine
-from src.core.store import Store
-from src.mcp.server import register_tools
+from engine.core.dice import engine
+from engine.core.store import Store
+from engine.mcp.server import register_tools
 
 # -- Scenario constants ("The Crossroads") --------------------------------
 

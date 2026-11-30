@@ -4,8 +4,8 @@ Proves append_event/read_events behavior on a Store-backed session: distinct
 event ids, ordered events with the right shape, and updated_at refresh.
 """
 
-from src.core.events.log import append_event, read_events
-from src.core.store import Store
+from engine.core.events.log import append_event, read_events
+from engine.core.store import Store
 
 
 def _make_session_store(tmp_path, session: dict) -> Store:

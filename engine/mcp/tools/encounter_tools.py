@@ -9,9 +9,9 @@ error_envelope) and never lets an exception escape.
 import uuid
 from datetime import UTC, datetime
 
-from src.core.events.log import append_event
-from src.mcp.envelope import encounter_view
-from src.mcp.errors import DntError, ErrorCode, error_envelope
+from engine.core.events.log import append_event
+from engine.mcp.envelope import encounter_view
+from engine.mcp.errors import DntError, ErrorCode, error_envelope
 
 # Accepted encounter types (v1 enum).
 _ENCOUNTER_TYPES = ("combat", "social", "investigation", "exploration")

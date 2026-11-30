@@ -6,7 +6,7 @@ An MCP server that powers an AI Dungeon Master for RPG sessions. Exposes DOT-for
 
 ```bash
 pip install -e .
-python -m src.main
+python -m engine.main
 ```
 
 The server runs over stdio and exposes DOT-form MCP tools.

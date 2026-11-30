@@ -8,7 +8,7 @@ Store and does not import envelope or tool code.
 import uuid
 from datetime import UTC, datetime
 
-from src.core.store import Store
+from engine.core.store import Store
 
 
 def _utc_timestamp() -> str:

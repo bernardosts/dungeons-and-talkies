@@ -28,8 +28,8 @@ import tempfile
 import pytest
 from mcp.server.fastmcp import FastMCP
 
-from src.core.store import Store
-from src.mcp.server import register_tools
+from engine.core.store import Store
+from engine.mcp.server import register_tools
 
 
 @pytest.fixture

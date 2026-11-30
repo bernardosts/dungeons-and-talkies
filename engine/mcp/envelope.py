@@ -5,11 +5,11 @@ contains no tool, logic, or IO code: it only shapes the dicts returned by
 tools and the engine to their final response shape.
 
 Error envelopes are built exclusively with :func:`error_envelope` from
-``src.mcp.errors`` so there is a single source of truth for the envelope
+``engine.mcp.errors`` so there is a single source of truth for the envelope
 shape (tools never re-implement it).
 """
 
-from src.mcp.errors import error_envelope
+from engine.mcp.errors import error_envelope
 
 __all__ = [
     "dice_result",

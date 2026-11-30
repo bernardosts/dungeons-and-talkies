@@ -12,9 +12,9 @@ import tempfile
 
 from mcp.server.fastmcp import FastMCP
 
-from src.core.persistence.markdown import read_markdown
-from src.core.store import Store
-from src.mcp.tools import npc_tools
+from engine.core.persistence.markdown import read_markdown
+from engine.core.store import Store
+from engine.mcp.tools import npc_tools
 
 
 def _env(module=npc_tools):

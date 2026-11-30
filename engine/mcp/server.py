@@ -5,7 +5,7 @@ from typing import Literal, cast
 
 from mcp.server.fastmcp import FastMCP
 
-from src.core.store import Store
+from engine.core.store import Store
 
 # Module-level server instance.
 server = FastMCP("dungeons-and-talkies")
@@ -23,7 +23,7 @@ def make_store(root: str | None = None) -> Store:
 
 def register_tools(server: FastMCP, store: Store) -> None:
     """Register every tool module onto the given server, in order."""
-    from src.mcp.tools import (
+    from engine.mcp.tools import (
         character_tools,
         dice_tools,
         encounter_tools,

@@ -1,6 +1,6 @@
 """UNIT A5 self-check: dice engine contract."""
 
-from src.core.dice.engine import DiceError, parse_expression, roll
+from engine.core.dice.engine import DiceError, parse_expression, roll
 
 
 def test_zero_face_die_raises_dice_error() -> None:

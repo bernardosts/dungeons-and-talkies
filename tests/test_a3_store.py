@@ -2,8 +2,8 @@
 
 import pytest
 
-from src.core.store import Store
-from src.mcp.errors import DntError
+from engine.core.store import Store
+from engine.mcp.errors import DntError
 
 
 def test_path_helpers_return_expected_paths(tmp_path):

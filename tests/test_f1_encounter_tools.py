@@ -11,8 +11,8 @@ import tempfile
 
 from mcp.server.fastmcp import FastMCP
 
-from src.core.store import Store
-from src.mcp.tools import encounter_tools
+from engine.core.store import Store
+from engine.mcp.tools import encounter_tools
 
 
 def _setup():

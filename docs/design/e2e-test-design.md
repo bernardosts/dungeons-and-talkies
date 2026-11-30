@@ -9,7 +9,7 @@ state model, and event log.
 
 ## 1. Ground-truth constraints (must be asserted, not assumed)
 
-These come from reading `src/` (see `/tmp/dnt_research_state.txt` and
+These come from reading `engine/` (see `/tmp/dnt_research_state.txt` and
 `/tmp/dnt_research_combat.txt`).
 
 1. NO item/inventory system exists. The only item-adjacent field is

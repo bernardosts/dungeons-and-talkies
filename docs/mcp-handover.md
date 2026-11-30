@@ -35,36 +35,36 @@ Environment (already prepared in this repo):
 - Each unit is at most one source file (plus its own tests). Keep it independent.
 - Canonical v1 tool names are DOT form (`world.create`), NOT the snake_case table in architecture.md
   (`create_world`). Use dot form.
-- Every tool raises a `DntError` (from `src/mcp/errors.py`) carrying an `ErrorCode` token; the MCP layer returns
+- Every tool raises a `DntError` (from `engine/mcp/errors.py`) carrying an `ErrorCode` token; the MCP layer returns
   the error envelope `{error: {code, message, details}}`. Do NOT let exceptions escape as 500s.
-- Persistence is via the shared primitives (`src/core/persistence/*`, `src/core/store.py`, `src/core/events/log.py`
+- Persistence is via the shared primitives (`engine/core/persistence/*`, `engine/core/store.py`, `engine/core/events/log.py`
   ). Tools must NOT reimplement file I/O; they call the primitives.
 
 ## Module layout (target)
 
 ```
-src/__init__.py
-src/main.py                       # entry point: server.run(transport="stdio")
-src/core/__init__.py
-src/core/persistence/__init__.py
-src/core/persistence/markdown.py  # read_markdown/write_markdown (YAML frontmatter + body)
-src/core/persistence/json_store.py# read_json/write_json
-src/core/store.py                 # Store: path resolution + entity getters (raises DntError on miss)
-src/core/events/__init__.py
-src/core/events/log.py            # append_event/read_events on session JSON
-src/core/dice/__init__.py
-src/core/dice/engine.py           # parse + roll (seedable for tests)
-src/mcp/__init__.py
-src/mcp/envelope.py               # response/error envelope builders
-src/mcp/errors.py                 # ErrorCode tokens + DntError
-src/mcp/server.py                 # FastMCP instance + register_tools()
-src/mcp/tools/__init__.py
-src/mcp/tools/world_tools.py      # register(server, store)
-src/mcp/tools/session_tools.py    # register(server, store)
-src/mcp/tools/character_tools.py  # register(server, store)
-src/mcp/tools/npc_tools.py        # register(server, store)
-src/mcp/tools/encounter_tools.py  # register(server, store)
-src/mcp/tools/dice_tools.py       # register(server, store)
+engine/__init__.py
+engine/main.py                       # entry point: server.run(transport="stdio")
+engine/core/__init__.py
+engine/core/persistence/__init__.py
+engine/core/persistence/markdown.py  # read_markdown/write_markdown (YAML frontmatter + body)
+engine/core/persistence/json_store.py# read_json/write_json
+engine/core/store.py                 # Store: path resolution + entity getters (raises DntError on miss)
+engine/core/events/__init__.py
+engine/core/events/log.py            # append_event/read_events on session JSON
+engine/core/dice/__init__.py
+engine/core/dice/engine.py           # parse + roll (seedable for tests)
+engine/mcp/__init__.py
+engine/mcp/envelope.py               # response/error envelope builders
+engine/mcp/errors.py                 # ErrorCode tokens + DntError
+engine/mcp/server.py                 # FastMCP instance + register_tools()
+engine/mcp/tools/__init__.py
+engine/mcp/tools/world_tools.py      # register(server, store)
+engine/mcp/tools/session_tools.py    # register(server, store)
+engine/mcp/tools/character_tools.py  # register(server, store)
+engine/mcp/tools/npc_tools.py        # register(server, store)
+engine/mcp/tools/encounter_tools.py  # register(server, store)
+engine/mcp/tools/dice_tools.py       # register(server, store)
 tests/test_engine.py              # deterministic smoke test (H2)
 ```
 
@@ -99,21 +99,21 @@ Each unit depends on all earlier units. Verify the tree builds and tests pass af
 ================================================================
 UNIT A1 - Package skeleton + errors module
 ================================================================
-Objective: Create the importable `src/` package tree, the pinned `pyproject.toml`, `.gitignore`, a README stub, and
+Objective: Create the importable `engine/` package tree, the pinned `pyproject.toml`, `.gitignore`, a README stub, and
  the shared errors module. This is the foundation; nothing imports until this exists.
 
 Files to create:
-- `src/__init__.py` (empty)
-- `src/core/__init__.py` (empty)
-- `src/core/persistence/__init__.py` (empty)
-- `src/core/events/__init__.py` (empty)
-- `src/core/dice/__init__.py` (empty)
-- `src/mcp/__init__.py` (empty)
-- `src/mcp/tools/__init__.py` (empty)
-- `src/mcp/errors.py` (the errors module - see contract below)
+- `engine/__init__.py` (empty)
+- `engine/core/__init__.py` (empty)
+- `engine/core/persistence/__init__.py` (empty)
+- `engine/core/events/__init__.py` (empty)
+- `engine/core/dice/__init__.py` (empty)
+- `engine/mcp/__init__.py` (empty)
+- `engine/mcp/tools/__init__.py` (empty)
+- `engine/mcp/errors.py` (the errors module - see contract below)
 - `pyproject.toml` (overwrite the existing disk copy with the pinned version below)
 - `.gitignore` (overwrite with the existing disk copy content)
-- `README.md` (short stub: project name, MCP server, `pip install -e .`, run via `python -m src.main`)
+- `README.md` (short stub: project name, MCP server, `pip install -e .`, run via `python -m engine.main`)
 
 `pyproject.toml` content (authoritative, already validated in the venv):
 ```toml
@@ -136,12 +136,12 @@ dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.4", "mypy>=1.10"]
 requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 [tool.setuptools]
-packages = ["src"]
+packages = ["engine"]
 ```
 NOTE: the current on-disk pyproject has a broken `build-backend` line (`setuptools.backends._legacy:_Backend`);
  use `setuptools.build_meta` above.
 
-`src/mcp/errors.py` contract:
+`engine/mcp/errors.py` contract:
 - Define `class ErrorCode` with these exact string tokens (use `str` enum or plain constants):
   `WORLD_NOT_FOUND`, `SESSION_NOT_FOUND`, `CHARACTER_NOT_FOUND`, `NPC_NOT_FOUND`, `ADVENTURE_NOT_FOUND`,
   `ENCOUNTER_NOT_FOUND`, `INVALID_DICE_EXPRESSION`, `INVALID_CHARACTER`, `TEMPLATE_NOT_FOUND`,
@@ -154,10 +154,10 @@ NOTE: the current on-disk pyproject has a broken `build-backend` line (`setuptoo
   prefer raising specific codes.
 
 Acceptance criteria (write a tiny inline check or a `tests/test_a1_errors.py`):
-- Import `src.mcp.errors`; every ErrorCode token exists and equals its literal string.
+- Import `engine.mcp.errors`; every ErrorCode token exists and equals its literal string.
 - `DntError(SESSION_NOT_FOUND, "no session")` -> `.code == "SESSION_NOT_FOUND"`, `.message == "no session"`,
   `error_envelope(...)` equals `{"error": {"code": "SESSION_NOT_FOUND", "message": "no session", "details": {}}}`.
-- `python -c "import src.mcp.errors, src.core.persistence, src.mcp.tools"` succeeds (all packages importable).
+- `python -c "import engine.mcp.errors, engine.core.persistence, engine.mcp.tools"` succeeds (all packages importable).
 
 Localdev checks: ASCII-only (`grep -qP '[^\x00-\xFF]'`), `ruff check src`, `mypy src` (strict), package imports.
 Delegating prompt for Spark:
@@ -165,9 +165,9 @@ Delegating prompt for Spark:
 You are implementing UNIT A1 (foundation) of the Dungeons & Talkies MCP server. Read `docs/mcp-handover.md`
 (section UNIT A1) and implement exactly the files listed there. The authoritative error tokens and the DntError
 contract are in the handover. Use the pinned pyproject.toml content verbatim (note the corrected build-backend).
-Create all __init__.py files, src/mcp/errors.py (ErrorCode tokens + DntError + error_envelope), README.md stub,
+Create all __init__.py files, engine/mcp/errors.py (ErrorCode tokens + DntError + error_envelope), README.md stub,
 and overwrite pyproject.toml / .gitignore with the handover content. Rules: ASCII only (no emoji/em-dashes/arrows);
-no third-party imports beyond what is already installed in .venv; the module must be importable as `src.mcp.errors`.
+no third-party imports beyond what is already installed in .venv; the module must be importable as `engine.mcp.errors`.
 Include a minimal self-check (a short __main__ guard or a tests/test_a1_errors.py) proving error_envelope output.
 Report the files created and the self-check result.
 ```
@@ -178,8 +178,8 @@ UNIT A2 - Persistence primitives (markdown + json)
 Objective: Low-level file I/O used by everything else. Two functions per format.
 
 Files to create/modify:
-- `src/core/persistence/markdown.py`
-- `src/core/persistence/json_store.py`
+- `engine/core/persistence/markdown.py`
+- `engine/core/persistence/json_store.py`
 - `tests/test_a2_persistence.py`
 
 `markdown.py` contract (use `yaml` from pyyaml for frontmatter, `json` for nothing here):
@@ -202,14 +202,14 @@ Acceptance criteria (tests/test_a2_persistence.py):
   frontmatter equals the dict (tags list preserved) and body starts with "# Hello".
 - Running the test: `.venv/bin/python -m pytest tests/test_a2_persistence.py -q` passes.
 
-Localdev checks: ASCII-only, `ruff check src/core/persistence`, `mypy` strict on the two files, pytest passes.
+Localdev checks: ASCII-only, `ruff check engine/core/persistence`, `mypy` strict on the two files, pytest passes.
 Delegating prompt for Spark:
 ```
 You are implementing UNIT A2 (persistence primitives) of the Dungeons & Talkies MCP server. Read
 `docs/mcp-handover.md` (UNIT A2) plus `docs/data-model.md` (persistence format section) for context. Implement
-`src/core/persistence/markdown.py` and `src/core/persistence/json_store.py` with the exact function signatures and
+`engine/core/persistence/markdown.py` and `engine/core/persistence/json_store.py` with the exact function signatures and
 behavior in the handover. Use pyyaml (yaml.safe_load / yaml.dump) for frontmatter; json for JSON files with
-ensure_ascii=True. Do NOT import src.mcp.errors here (persistence is lower-level); just raise Python exceptions
+ensure_ascii=True. Do NOT import engine.mcp.errors here (persistence is lower-level); just raise Python exceptions
 (FileNotFoundError, json.JSONDecodeError) that the Store layer will translate. Write tests/test_a2_persistence.py
 proving JSON and markdown round-trips. ASCII only. Verify with `.venv/bin/python -m pytest tests/test_a2_persistence.py -q`.
 Report files created and test output.
@@ -222,7 +222,7 @@ Objective: The bridge between tools and persistence. Resolves entity file paths 
 entities, translating missing-file errors into the right ErrorCode.
 
 Files to create/modify:
-- `src/core/store.py`
+- `engine/core/store.py`
 - `tests/test_a3_store.py`
 
 `Store` contract:
@@ -246,8 +246,8 @@ Files to create/modify:
   - `save_world(world_id, frontmatter)`, `save_character(character_id, frontmatter)`, `save_npc(npc_id,
     frontmatter)`, `save_session(session_id, data)`, `save_encounter(encounter_id, data)`. Each creates parent
     dirs and writes via the persistence primitives.
-- Use `src.core.persistence.markdown` and `src.core.persistence.json_store`. Import `DntError` and `ErrorCode`
-  from `src.mcp.errors`.
+- Use `engine.core.persistence.markdown` and `engine.core.persistence.json_store`. Import `DntError` and `ErrorCode`
+  from `engine.mcp.errors`.
 - The `type` field distinguishes character vs npc on disk: `get_character` reads from `characters/`, `get_npc`
   from `npcs/`. (A monster is an npc with combat stats; it lives in `npcs/`.)
 
@@ -257,16 +257,16 @@ Acceptance criteria (tests/test_a3_store.py):
   check `.code`). Same pattern for CHARACTER_NOT_FOUND / SESSION_NOT_FOUND.
 - `pytest` passes.
 
-Localdev checks: ASCII-only, `ruff check src/core/store.py`, `mypy` strict, pytest passes.
+Localdev checks: ASCII-only, `ruff check engine/core/store.py`, `mypy` strict, pytest passes.
 Delegating prompt for Spark:
 ```
 You are implementing UNIT A3 (Store) of the Dungeons & Talkies MCP server. Read `docs/mcp-handover.md` (UNIT A3).
-Implement `src/core/store.py`: a `Store(root)` class with the path helpers (worlds/{id}.md, characters/{id}.md,
+Implement `engine/core/store.py`: a `Store(root)` class with the path helpers (worlds/{id}.md, characters/{id}.md,
 npcs/{id}.md, sessions/{id}.json, sessions/encounters/{id}.json) and getters (get_world/get_character/get_npc/
 get_session/get_encounter) that return the parsed entity dict and raise DntError with WORLD_NOT_FOUND /
 CHARACTER_NOT_FOUND / NPC_NOT_FOUND / SESSION_NOT_FOUND / ENCOUNTER_NOT_FOUND when the file is missing. Also add
-save_* helpers that write the full entity dict. Use src.core.persistence.markdown and json_store, and import
-DntError/ErrorCode from src.mcp.errors. Write tests/test_a3_store.py proving round-trips and that a missing id
+save_* helpers that write the full entity dict. Use engine.core.persistence.markdown and json_store, and import
+DntError/ErrorCode from engine.mcp.errors. Write tests/test_a3_store.py proving round-trips and that a missing id
 raises the correct ErrorCode. ASCII only. Verify with pytest. Report files and test output.
 ```
 
@@ -277,7 +277,7 @@ Objective: Append immutable events to a session's JSON `events[]` and read them 
 generated here.
 
 Files to create/modify:
-- `src/core/events/log.py`
+- `engine/core/events/log.py`
 - `tests/test_a4_events.py`
 
 `log.py` contract (operate on `Store`):
@@ -301,10 +301,10 @@ Localdev checks: ASCII-only, `ruff`, `mypy` strict, pytest passes.
 Delegating prompt for Spark:
 ```
 You are implementing UNIT A4 (event log) of the Dungeons & Talkies MCP server. Read `docs/mcp-handover.md` (UNIT
-A4) and `docs/data-model.md` (Event Log section) for the event schema. Implement `src/core/events/log.py` with
+A4) and `docs/data-model.md` (Event Log section) for the event schema. Implement `engine/core/events/log.py` with
 `append_event(store, session_id, type, data) -> event_id` (loads session, appends {id, type, timestamp, data} to
 events[], saves, returns id) and `read_events(store, session_id) -> list`. Use uuid4 hex for ids (prefix
-"evt-"), UTC ISO8601 timestamps ending in Z. Use Store from src.core.store. Do NOT import envelope or tool code.
+"evt-"), UTC ISO8601 timestamps ending in Z. Use Store from engine.core.store. Do NOT import envelope or tool code.
 Write tests/test_a4_events.py proving two appends yield two ordered events with the right shape. ASCII only.
 Verify with pytest. Report files and test output.
 ```
@@ -316,7 +316,7 @@ Objective: Parse and roll dice expressions. Pure computation, no persistence, no
 testability.
 
 Files to create/modify:
-- `src/core/dice/engine.py`
+- `engine/core/dice/engine.py`
 - `tests/test_a5_dice.py`
 
 `engine.py` contract:
@@ -354,7 +354,7 @@ Localdev checks: ASCII-only, `ruff`, `mypy` strict, pytest passes.
 Delegating prompt for Spark:
 ```
 You are implementing UNIT A5 (dice engine) of the Dungeons & Talkies MCP server. Read `docs/mcp-handover.md` (UNIT
-A5) and `docs/mcp-interface.md` (dice.roll section). Implement `src/core/dice/engine.py` with `parse_expression`
+A5) and `docs/mcp-interface.md` (dice.roll section). Implement `engine/core/dice/engine.py` with `parse_expression`
 (NdX, multiple die types, +N/-N, raise DiceError on bad input) and `roll(expression, *, advantage, disadvantage,
 seed)` returning {rolls:[{die,result}], modifiers:{flat}, total, breakdown}. Use random.Random(seed) when seed is
 provided so tests are deterministic. Advantage/disadvantage affect a single d20 (take higher/lower). Do NOT
@@ -368,10 +368,10 @@ UNIT B1 - Response / error envelope module
 Objective: Central builders for every tool's response shape so tool files stay thin and consistent.
 
 Files to create/modify:
-- `src/mcp/envelope.py`
+- `engine/mcp/envelope.py`
 - `tests/test_b1_envelope.py`
 
-`envelope.py` contract (reuse `error_envelope` from `src.mcp.errors`):
+`envelope.py` contract (reuse `error_envelope` from `engine.mcp.errors`):
 - `def wrap_entity(entity: dict, key: str) -> dict`: return `{key: entity}` (single-entity read).
 - `def wrap_keyed_array(items: list, key: str) -> dict`: return `{key: items}` (keyed-array read; key is plural,
   e.g. `characters`).
@@ -395,11 +395,11 @@ Localdev checks: ASCII-only, `ruff`, `mypy` strict, pytest passes.
 Delegating prompt for Spark:
 ```
 You are implementing UNIT B1 (envelope builders) of the Dungeons & Talkies MCP server. Read `docs/mcp-handover.md`
-(UNIT B1). Implement `src/mcp/envelope.py` with wrap_entity(entity,key), wrap_keyed_array(items,key),
+(UNIT B1). Implement `engine/mcp/envelope.py` with wrap_entity(entity,key), wrap_keyed_array(items,key),
 mutation_status(entity_id,status,updated_fields=None), dice_result(expression,rolls,total,breakdown,modifiers),
 and encounter_view(encounter). mutation_status returns {"id": entity_id, "status": status} plus updated_fields when
 provided. dice_result returns {expression, rolls, modifiers, total, breakdown}. Reuse error_envelope from
-src.mcp.errors for error shaping. Do NOT import tool or persistence code. Write tests/test_b1_envelope.py proving
+engine.mcp.errors for error shaping. Do NOT import tool or persistence code. Write tests/test_b1_envelope.py proving
 each builder's exact output dict. ASCII only. Verify with pytest. Report files and test output.
 ```
 
@@ -409,7 +409,7 @@ UNIT C1 - World tools (world.create, world.get)
 Objective: First real tools. world.create writes a world markdown; world.get reads it.
 
 Files to create/modify:
-- `src/mcp/tools/world_tools.py`
+- `engine/mcp/tools/world_tools.py`
 - `tests/test_c1_world_tools.py`
 
 Contract (per `docs/mcp-interface.md` + `docs/mvp/scope.md` + `docs/data-model.md`):
@@ -442,12 +442,12 @@ Delegating prompt for Spark:
 ```
 You are implementing UNIT C1 (world tools) of the Dungeons & Talkies MCP server. Read `docs/mcp-handover.md`
 (UNIT C1) and `docs/mcp-interface.md` (world.create, world.get) + `docs/data-model.md` (World fields).
-Implement `src/mcp/tools/world_tools.py` with `register(server, store)`. world.create({name,description,system?,
+Implement `engine/mcp/tools/world_tools.py` with `register(server, store)`. world.create({name,description,system?,
 tags?}) builds a world entity (id world-<hex8>, name, description, system default dnd5e, tags, created_at, updated_at
 ISO Z), saves via store.save_world, returns {world_id, status:"created"} - NO event appended. world.get({world_id})
 returns {"world": store.get_world(world_id)}; missing id -> error envelope WORLD_NOT_FOUND. Return envelopes as
-plain dicts (success or error_envelope(DntError(...))). Use src.mcp.envelope (mutation_status, wrap_entity) and
-src.mcp.errors. Write tests/test_c1_world_tools.py proving create->get round-trip, file on disk, and
+plain dicts (success or error_envelope(DntError(...))). Use engine.mcp.envelope (mutation_status, wrap_entity) and
+engine.mcp.errors. Write tests/test_c1_world_tools.py proving create->get round-trip, file on disk, and
 WORLD_NOT_FOUND. ASCII only. Verify with pytest. Report files and test output.
 ```
 
@@ -458,7 +458,7 @@ Objective: Session lifecycle. session.create starts the session (session_started
 summary; update mutates title/notes/status.
 
 Files to create/modify:
-- `src/mcp/tools/session_tools.py`
+- `engine/mcp/tools/session_tools.py`
 - `tests/test_c2_session_tools.py`
 
 Contract:
@@ -468,7 +468,7 @@ Contract:
   - Behavior: verify the world exists via `store.get_world(world_id)` (else WORLD_NOT_FOUND). Build session dict
     `{id: f"session-{uuid4().hex[:8]}", world_id, title or "", status: "active", started_at: now, ended_at: null,
     characters: [], events: [], current_encounter_id: null, notes: ""}`. Save via store.save_session. Append a
-    `session_started` event via `src.core.events.log.append_event(store, id, "session_started", {world_id, title})`.
+    `session_started` event via `engine.core.events.log.append_event(store, id, "session_started", {world_id, title})`.
     Return `{"session_id": id, "world_id": world_id, "status": "active", "started_at": started_at}`.
 - `session.get`:
   - Args: `session_id` (str, required).
@@ -495,10 +495,10 @@ Delegating prompt for Spark:
 ```
 You are implementing UNIT C2 (session tools) of the Dungeons & Talkies MCP server. Read `docs/mcp-handover.md`
 (UNIT C2) + `docs/mcp-interface.md` (session.create/get/update) + `docs/data-model.md` (Session fields) + the
-handover "Event-append rules". Implement `src/mcp/tools/session_tools.py` with register(server, store):
+handover "Event-append rules". Implement `engine/mcp/tools/session_tools.py` with register(server, store):
 session.create({world_id,title?}) verifies the world exists (WORLD_NOT_FOUND), builds a session entity (status
 active, characters [], events [], current_encounter_id null), saves, appends session_started via
-src.core.events.log.append_event, returns {session_id, world_id, status, started_at}. session.get({session_id})
+engine.core.events.log.append_event, returns {session_id, world_id, status, started_at}. session.get({session_id})
 returns {"session": {...}} with a simple roster (list of {id,name,class,level,hp}; empty if none). 
 session.update({session_id, updates:{title?,notes?,status?}}) applies keys, updates updated_at, appends note_added
 ONLY when notes change, returns {session_id, status:"updated", updated_fields}. Return envelopes as plain dicts
@@ -513,7 +513,7 @@ Objective: Player-character management. character.list projects public fields (l
 derived status).
 
 Files to create/modify:
-- `src/mcp/tools/character_tools.py`
+- `engine/mcp/tools/character_tools.py`
 - `tests/test_d1_character_tools.py`
 
 Contract (per `docs/mcp-interface.md` + `docs/data-model.md` + handover "Public-field projection"):
@@ -569,7 +569,7 @@ Delegating prompt for Spark:
 ```
 You are implementing UNIT D1 (character tools) of the Dungeons & Talkies MCP server. Read `docs/mcp-handover.md`
 (UNIT D1) + `docs/mcp-interface.md` (character.*), `docs/data-model.md` (Character fields + Public-field
-projection) + handover "Event-append rules". Implement `src/mcp/tools/character_tools.py` with register(server,
+projection) + handover "Event-append rules". Implement `engine/mcp/tools/character_tools.py` with register(server,
 store): character.create({session_id,name,template?,data?}) verifies session (SESSION_NOT_FOUND), builds a
 player_character entity (world_id from session, type player_character, class_level/hp_current/hp_max/ac/ability
 _scores/conditions/equipment from data, created_at/updated_at), saves via store.save_character, appends
@@ -590,7 +590,7 @@ UNIT E1 - NPC tools (create, get, update)
 Objective: NPC management. NPCs live in npcs/{id}.md. session_id is optional (world-reserved NPCs get no event).
 
 Files to create/modify:
-- `src/mcp/tools/npc_tools.py`
+- `engine/mcp/tools/npc_tools.py`
 - `tests/test_e1_npc_tools.py`
 
 Contract (per `docs/mcp-interface.md` + `docs/data-model.md` + handover "Event-append rules"):
@@ -626,7 +626,7 @@ Delegating prompt for Spark:
 ```
 You are implementing UNIT E1 (npc tools) of the Dungeons & Talkies MCP server. Read `docs/mcp-handover.md` (UNIT
 E1) + `docs/mcp-interface.md` (npc.*), `docs/data-model.md` (NPC fields) + handover "Event-append rules".
-Implement `src/mcp/tools/npc_tools.py` with register(server, store): npc.create({world_id,session_id?,name,template?,
+Implement `engine/mcp/tools/npc_tools.py` with register(server, store): npc.create({world_id,session_id?,name,template?,
 data?}) verifies the world (WORLD_NOT_FOUND), builds an NPC entity (type npc, world_id, session_id or null, role,
 faction, ability_scores, notes) saved to npcs/{id}.md via store.save_npc; if session_id provided appends npc_created
 else no event; returns {npc_id,name,status:"created"}. npc.get returns {"npc": ...} or NPC_NOT_FOUND. 
@@ -642,7 +642,7 @@ UNIT F1 - Encounter tools (create, get, update)
 Objective: The thin combat wrapper (v1). Flat participant_updates; participant_state combat snapshot; no rounds.
 
 Files to create/modify:
-- `src/mcp/tools/encounter_tools.py`
+- `engine/mcp/tools/encounter_tools.py`
 - `tests/test_f1_encounter_tools.py`
 
 Contract (per `docs/mcp-interface.md` + `docs/data-model.md` + handover "Event-append rules" + handover "E.
@@ -689,7 +689,7 @@ Delegating prompt for Spark:
 ```
 You are implementing UNIT F1 (encounter tools) of the Dungeons & Talkies MCP server. Read `docs/mcp-handover.md`
 (UNIT F1) + `docs/mcp-interface.md` (encounter.*), `docs/data-model.md` (Encounter fields) + handover "E.
-ENCOUNTER MODEL (v1)" + handover "Event-append rules". Implement `src/mcp/tools/encounter_tools.py` with
+ENCOUNTER MODEL (v1)" + handover "Event-append rules". Implement `engine/mcp/tools/encounter_tools.py` with
 register(server, store): encounter.create({session_id,name,type,location,participants?}) verifies session
 (SESSION_NOT_FOUND), builds encounter JSON (status active, participants {player_characters,hostile,neutral},
 participant_state {}, rounds [] DEFERRED, started_at, ended_at null), saves, appends encounter_started (participant
@@ -709,7 +709,7 @@ UNIT G1 - Dice tool (dice.roll)
 Objective: Expose the A5 dice engine as an MCP tool. Stateless; no event appended.
 
 Files to create/modify:
-- `src/mcp/tools/dice_tools.py`
+- `engine/mcp/tools/dice_tools.py`
 - `tests/test_g1_dice_tools.py`
 
 Contract (per `docs/mcp-interface.md` dice.roll + handover "Event-append rules"):
@@ -718,7 +718,7 @@ Contract (per `docs/mcp-interface.md` dice.roll + handover "Event-append rules")
 - `dice.roll`:
   - Args: `expression` (str, required), `modifiers` (dict optional: flat?, advantage?, disadvantage?),
     `label` (str optional).
-  - Behavior: call `src.core.dice.engine.roll(expression, advantage=modifiers.get("advantage",False),
+  - Behavior: call `engine.core.dice.engine.roll(expression, advantage=modifiers.get("advantage",False),
     disadvantage=modifiers.get("disadvantage",False))`. On DiceError return error envelope INVALID_DICE_EXPRESSION.
     On success return `dice_result(expression, rolls, total, breakdown, modifiers or {"flat":0})`.
   - Do NOT append a session event (stateless; no session argument). Documented v1 limitation.
@@ -735,10 +735,10 @@ Localdev checks: ASCII-only, `ruff`, `mypy` strict, pytest passes.
 Delegating prompt for Spark:
 ```
 You are implementing UNIT G1 (dice tool) of the Dungeons & Talkies MCP server. Read `docs/mcp-handover.md` (UNIT
-G1) + `docs/mcp-interface.md` (dice.roll) + handover "Event-append rules". Implement `src/mcp/tools/dice_tools.py`
+G1) + `docs/mcp-interface.md` (dice.roll) + handover "Event-append rules". Implement `engine/mcp/tools/dice_tools.py`
 with register(server, store) exposing dice.roll({expression,modifiers:{flat?,advantage?,disadvantage?},label?}).
-Delegate to src.core.dice.engine.roll; on engine.DiceError return error_envelope(INVALID_DICE_EXPRESSION); on
-success return src.mcp.envelope.dice_result(expression,rolls,total,breakdown,modifiers or {"flat":0}). Do NOT
+Delegate to engine.core.dice.engine.roll; on engine.DiceError return error_envelope(INVALID_DICE_EXPRESSION); on
+success return engine.mcp.envelope.dice_result(expression,rolls,total,breakdown,modifiers or {"flat":0}). Do NOT
 append any event (stateless). Return envelopes as plain dicts. Write tests/test_g1_dice_tools.py proving a normal
 roll total, advantage d20 range, and INVALID_DICE_EXPRESSION. ASCII only. Verify with pytest. Report files and
 test output.
@@ -750,12 +750,12 @@ UNIT H1 - Server bootstrap + wire all tools
 Objective: Assemble the FastMCP server, create the Store from config, and register all 16 tools. Make it runnable.
 
 Files to create/modify:
-- `src/mcp/server.py` (create: FastMCP instance + Store + register_tools + a run helper)
-- `src/main.py` (create: entry point)
+- `engine/mcp/server.py` (create: FastMCP instance + Store + register_tools + a run helper)
+- `engine/main.py` (create: entry point)
 - `tests/test_h1_server.py`
 
 Contract:
-- `src/mcp/server.py`:
+- `engine/mcp/server.py`:
   - `from mcp.server.fastmcp import FastMCP`.
   - `server = FastMCP("dungeons-and-talkies")`.
   - `def make_store(root: str | None = None) -> Store`: root defaults to env `DNT_DATA_DIR` or `./dnt-data/`.
@@ -763,28 +763,28 @@ Contract:
     world_tools, session_tools, character_tools, npc_tools, encounter_tools, dice_tools. (Import each module and
     call register.)
   - `def serve(transport="stdio")`: `store = make_store(); register_tools(server, store); server.run(transport=transport)`.
-- `src/main.py`:
-  - `from src.mcp.server import serve`; `if __name__ == "__main__": serve()`. Also support `python -m src.main`.
+- `engine/main.py`:
+  - `from engine.mcp.server import serve`; `if __name__ == "__main__": serve()`. Also support `python -m engine.main`.
 - The server must import cleanly and expose `server`, `make_store`, `register_tools`, `serve`.
 
 Acceptance criteria (tests/test_h1_server.py):
-- Import `src.mcp.server`; assert `server`, `register_tools`, `make_store` exist.
+- Import `engine.mcp.server`; assert `server`, `register_tools`, `make_store` exist.
 - Create a Store(tmp_path); call register_tools(server_copy, store) on a fresh FastMCP; assert the tools are
   registered by smoke-calling one tool from each module after registration (world.create, session.create,
   character.create, npc.create, encounter.create, dice.roll).
-- `python -c "import src.mcp.server"` and `python -c "import src.main"` succeed.
+- `python -c "import engine.mcp.server"` and `python -c "import engine.main"` succeed.
 - `pytest` passes.
 
 Localdev checks: ASCII-only, `ruff`, `mypy` strict, pytest passes, server imports.
 Delegating prompt for Spark:
 ```
 You are implementing UNIT H1 (server bootstrap + wiring) of the Dungeons & Talkies MCP server. Read
-`docs/mcp-handover.md` (UNIT H1). Implement `src/mcp/server.py`: `from mcp.server.fastmcp import FastMCP`;
+`docs/mcp-handover.md` (UNIT H1). Implement `engine/mcp/server.py`: `from mcp.server.fastmcp import FastMCP`;
 `server = FastMCP("dungeons-and-talkies")`; `make_store(root=None)` (root from env DNT_DATA_DIR or ./dnt-data/);
 `register_tools(server, store)` calling register(server,store) on world_tools, session_tools, character_tools,
-npc_tools, encounter_tools, dice_tools (import from src.mcp.tools); `serve(transport="stdio")` builds the store,
-registers, and runs. Implement `src/main.py` importing serve and calling it under __main__. Ensure
-`import src.mcp.server` and `import src.main` succeed. Write tests/test_h1_server.py that registers on a fresh
+npc_tools, encounter_tools, dice_tools (import from engine.mcp.tools); `serve(transport="stdio")` builds the store,
+registers, and runs. Implement `engine/main.py` importing serve and calling it under __main__. Ensure
+`import engine.mcp.server` and `import engine.main` succeed. Write tests/test_h1_server.py that registers on a fresh
 FastMCP with a Store(tmp_path) and smoke-calls one tool per module (world.create, session.create, character.create,
 npc.create, encounter.create, dice.roll). ASCII only. Verify with pytest. Report files and test output.
 ```
@@ -818,7 +818,7 @@ Contract (tests/test_engine.py, use pytest-asyncio):
   9. Assert persistence files exist on disk (world .md, char .md, npc .md, session .json with >=4 events, encounter
      .json).
 - All assertions must pass deterministically (use fixed seeds in dice where values are checked).
-- README.md: document install (`pip install -e .`), run (`python -m src.main`, stdio), the data dir
+- README.md: document install (`pip install -e .`), run (`python -m engine.main`, stdio), the data dir
   (DNT_DATA_DIR), the 16-tool v1 list, and how to run tests (`pytest`). ASCII only.
 
 Acceptance criteria:
@@ -847,7 +847,7 @@ For each unit, in order: (1) delegate the delegating prompt above to Spark (Spar
 run_subagent; (2) run the unit's pytest + ruff + mypy + ASCII check in the .venv; (3) adversarially review the
 diff with the default model (no small model) checking: matches contract exactly, ASCII-only, no new deps, tests
 green, no logic leaked into the wrong layer; (4) commit one focused commit per unit with a trailer co-author line;
-(5) repeat. After H2, run the full `pytest tests/` and a manual `python -m src.main` stdio sanity check, then
+(5) repeat. After H2, run the full `pytest tests/` and a manual `python -m engine.main` stdio sanity check, then
 consider merging to the mainline branch per the localdev skill.
 
 

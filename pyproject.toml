@@ -1,7 +1,7 @@
 [project]
 name = "dungeons-and-talkies"
 version = "0.0.0-dev"
-description = "An MCP server that powers an AI Dungeon Master for RPG sessions"
+description = "An MCP game engine plus a harness backend for AI-powered D&D sessions"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"
@@ -10,6 +10,8 @@ dependencies = [
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "jinja2>=3.1",
+    "langgraph>=0.2",
+    "starlette>=0.37",
 ]
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.4", "mypy>=1.10", "types-PyYAML"]
@@ -17,4 +19,8 @@ dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.4", "mypy>=1.10", "types-
 requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 [tool.setuptools]
-packages = ["src"]
+packages = ["engine", "backend"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -4,14 +4,14 @@ Each test asserts equality on the full returned dict (not just key presence),
 so the builders cannot drift from their contract.
 """
 
-from src.mcp.envelope import (
+from engine.mcp.envelope import (
     dice_result,
     encounter_view,
     mutation_status,
     wrap_entity,
     wrap_keyed_array,
 )
-from src.mcp.errors import DntError, ErrorCode, error_envelope
+from engine.mcp.errors import DntError, ErrorCode, error_envelope
 
 
 def test_wrap_entity_returns_full_dict():
@@ -61,7 +61,7 @@ def test_dice_result_has_exact_five_keys_with_values():
 
 
 def test_error_envelope_reuses_errors_error_envelope():
-    # Reuse error_envelope from src.mcp.errors; never re-implement it here.
+    # Reuse error_envelope from engine.mcp.errors; never re-implement it here.
     assert error_envelope(DntError(ErrorCode.SESSION_NOT_FOUND, "x")) == {
         "error": {"code": "SESSION_NOT_FOUND", "message": "x", "details": {}}
     }

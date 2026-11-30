@@ -1,14 +1,14 @@
 """Store: path resolution and entity getters for the MCP persistence layer.
 
 The Store bridges tool calls and the persistence primitives in
-``src/core/persistence``. It resolves each entity's file path from a
+``engine/core/persistence``. It resolves each entity's file path from a
 configurable root and translates missing-file errors into the matching
 :class:`DntError` with the canonical :class:`ErrorCode`.
 """
 
-from src.core.persistence.json_store import read_json, write_json
-from src.core.persistence.markdown import read_markdown, write_markdown
-from src.mcp.errors import DntError, ErrorCode
+from engine.core.persistence.json_store import read_json, write_json
+from engine.core.persistence.markdown import read_markdown, write_markdown
+from engine.mcp.errors import DntError, ErrorCode
 
 
 class Store:

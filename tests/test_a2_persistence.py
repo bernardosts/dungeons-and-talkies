@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from src.core.persistence.json_store import read_json, write_json
-from src.core.persistence.markdown import read_markdown, write_markdown
+from engine.core.persistence.json_store import read_json, write_json
+from engine.core.persistence.markdown import read_markdown, write_markdown
 
 
 def test_json_round_trip(tmp_path):

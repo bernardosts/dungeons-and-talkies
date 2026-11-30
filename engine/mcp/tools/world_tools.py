@@ -9,8 +9,8 @@ world.create because worlds carry no session context.
 import uuid
 from datetime import UTC, datetime
 
-from src.mcp.envelope import wrap_entity
-from src.mcp.errors import DntError, ErrorCode, error_envelope
+from engine.mcp.envelope import wrap_entity
+from engine.mcp.errors import DntError, ErrorCode, error_envelope
 
 
 def _now_iso() -> str:

@@ -10,10 +10,10 @@ escapes the tool body.
 import uuid
 from datetime import UTC, datetime
 
-from src.core.events.log import append_event
-from src.core.store import Store
-from src.mcp.envelope import wrap_entity
-from src.mcp.errors import DntError, ErrorCode, error_envelope
+from engine.core.events.log import append_event
+from engine.core.store import Store
+from engine.mcp.envelope import wrap_entity
+from engine.mcp.errors import DntError, ErrorCode, error_envelope
 
 
 def _now_iso() -> str:

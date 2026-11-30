@@ -1,6 +1,6 @@
 """UNIT A1 self-check: errors module contract."""
 
-from src.mcp import errors
+from engine.mcp import errors
 
 
 def test_imports_succeed():

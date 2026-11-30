@@ -368,7 +368,7 @@ dungeons-and-talkies/
 |   +-- architecture.md
 |   +-- data-model.md
 |   +-- mcp-interface.md
-+-- src/
++-- engine/
 |   +-- __init__.py
 |   +-- main.py              # MCP server entry point
 |   +-- core/
