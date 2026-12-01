@@ -1,0 +1,588 @@
+"""Unit/integration tests for backend/harness/turn_graph.py (Unit 4-4).
+
+These tests exercise the turn graph WITHOUT importing the engine, wire layer,
+game logic, or any application source. Every external behavior is supplied by
+fakes wired through turn_graph.set_dependencies(), so the tests only depend on
+stdlib and langgraph.
+
+Constraints honored here:
+  * ASCII-only source (verified with grep -qP '[^\\x00-\\xFF]').
+  * Imports limited to stdlib + langgraph (asyncio, pytest, langgraph.errors,
+    langgraph.types, backend.harness.tiers).
+  * No pytest-asyncio: each async test is driven with asyncio.run(...).
+  * Modern type syntax throughout.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+from collections.abc import Mapping
+from typing import Any
+
+import pytest
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.errors import GraphInterrupt
+from langgraph.types import Interrupt
+
+from backend.harness import turn_graph as tg
+from backend.harness.tiers import Tier
+
+# --------------------------------------------------------------------------- #
+# Fakes and dependency wiring
+# --------------------------------------------------------------------------- #
+
+
+class FakeResponse:
+    """Minimal LLM response: content text plus an optional list of tool calls."""
+
+    def __init__(self, content: str = "", tool_calls: list[dict[str, Any]] | None = None) -> None:
+        self.content = content
+        self.tool_calls = list(tool_calls) if tool_calls is not None else []
+
+
+class FakeBoundModel:
+    """Async bound model returned by FakeAdapter.bind_tools.
+
+    ``raise_on_invoke`` lets a test simulate an adapter/model failure.
+    """
+
+    def __init__(self, adapter: FakeAdapter) -> None:
+        self._adapter = adapter
+
+    async def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+        if self._adapter.raise_on_invoke:
+            raise RuntimeError("model boom")
+        return FakeResponse(content=self._adapter.content, tool_calls=self._adapter.tool_calls)
+
+
+class FakeAdapter:
+    """Stand-in for the LLM adapter: bind_tools, _extract_content, optional failure."""
+
+    def __init__(
+        self,
+        content: str = "",
+        tool_calls: list[dict[str, Any]] | None = None,
+        raise_on_invoke: bool = False,
+    ) -> None:
+        self.content = content
+        self.tool_calls = list(tool_calls) if tool_calls is not None else []
+        self.raise_on_invoke = raise_on_invoke
+
+    def bind_tools(self, tools: list[Any]) -> FakeBoundModel:
+        return FakeBoundModel(self)
+
+    def _extract_content(self, response: FakeResponse) -> str:
+        return response.content
+
+
+class FakeEngine:
+    """Stand-in for the engine: async call_tool plus roster/encounter lookups."""
+
+    def __init__(self, raise_on_call: bool = False) -> None:
+        self.call_log: list[tuple[str, dict[str, Any]]] = []
+        self.raise_on_call = raise_on_call
+
+    async def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.raise_on_call:
+            raise RuntimeError("engine boom")
+        self.call_log.append((name, args))
+        return {"success": True, "tool": name, "called_with": args}
+
+    def character_list(self, session_id: str) -> list[dict[str, Any]]:
+        return [{"name": "Hero", "hp_current": 10}]
+
+    def encounter_get(self, session_id: str) -> dict[str, Any]:
+        return {"status": "active", "participants": []}
+
+
+class FakeTiers:
+    """Delegates tier resolution to the real get_tier (permitted import)."""
+
+    def get_tier(self, name: str, args: Mapping[str, Any]) -> Tier:
+        from backend.harness.tiers import get_tier
+
+        return get_tier(name, dict(args))
+
+
+def _deps(engine: FakeEngine, adapter: FakeAdapter) -> dict[str, object]:
+    return {
+        "engine": engine,
+        "adapter": adapter,
+        "tiers": FakeTiers(),
+        "checkpoint": None,
+        "tools": [],
+    }
+
+
+def _base_state(**overrides: Any) -> dict[str, Any]:
+    """Full base_state template with every State field initialized."""
+    state: dict[str, Any] = {
+        "room_id": "room-1",
+        "phase": "ACTIVE",
+        "session_id": "session-1",
+        "world_id": "world-1",
+        "turn_actor": None,
+        "objective": "Obj",
+        "context": {},
+        "last_response": {},
+        "response_tools": [],
+        "tool_results": [],
+        "pending_approvals": [],
+        "narration": [],
+        "roster": [{"name": "Hero", "hp_current": 10}],
+        "encounter": {"status": "inactive", "participants": []},
+        "recent_chat": [],
+        "recent_events": [],
+        "dm_instruction": "x",
+        "dm_decision": None,
+        "done": False,
+        "turn_count": 0,
+        "incremental_summary": "",
+    }
+    state.update(overrides)
+    return state
+
+
+def _gated_approval(approval_id: str = "approval-1") -> dict[str, Any]:
+    return {
+        "approval_id": approval_id,
+        "tool": "character.create",
+        "args": {"session_id": "s-1", "name": "Gnome"},
+        "summary": 'character.create: {"session_id": "s-1", "name": "Gnome"}',
+        "tier": "gated",
+    }
+
+
+def _build_graph(deps: dict[str, object]):
+    """Build and compile the turn graph (no checkpointer)."""
+    tg.set_dependencies(deps)
+    return tg.build_graph(deps)
+
+
+async def _run_resume_flow(
+    deps: dict[str, object],
+    cfg: dict[str, Any],
+    approve: bool,
+) -> dict[str, Any]:
+    """Drive a full gate-hold + resume in ONE async context (keeps the saver live).
+
+    The approval-gate resume path (aupdate_state + ainvoke) needs a live
+    checkpointer, so this wires a temp SQLite saver into deps and runs the whole
+    hold -> aupdate_state -> ainvoke sequence inside a single event loop.
+    Returns the resumed state.
+    """
+    db = os.path.join(tempfile.gettempdir(), "dnt_resume_test.db")
+    if os.path.exists(db):
+        os.remove(db)
+
+    async with AsyncSqliteSaver.from_conn_string(db) as saver:
+        await saver.setup()
+        deps["checkpoint"] = saver
+        graph = _build_graph(deps)
+
+        result = await graph.ainvoke(_base_state(), cfg)
+        interrupts = result.get("__interrupt__") or []
+        assert len(interrupts) == 1
+        assert deps["engine"].call_log == []  # held, not committed yet
+
+        action = "approve" if approve else "decline"
+        await graph.aupdate_state(
+            cfg,
+            {"__interrupt__": True, "dm_decision": {"action": action, "approval_id": "approval-1"}},
+            as_node="await_dm_decision",
+        )
+        return await graph.ainvoke(None, cfg)
+
+
+# --------------------------------------------------------------------------- #
+# 1. build_graph_compiles
+# --------------------------------------------------------------------------- #
+
+
+def test_build_graph_compiles() -> None:
+    """build_graph compiles and a plain narration-only turn completes (done True)."""
+    engine = FakeEngine()
+    adapter = FakeAdapter(content="The torch flickers.")
+    graph = _build_graph(_deps(engine, adapter))
+    result = asyncio.run(graph.ainvoke(_base_state()))
+    assert result["done"] is True
+    assert result["narration"] == ["The torch flickers."]
+    assert engine.call_log == []  # no tool calls -> engine never invoked
+
+
+# --------------------------------------------------------------------------- #
+# 2-4. assemble_context variants
+# --------------------------------------------------------------------------- #
+
+
+def test_assemble_context_refreshes_from_engine() -> None:
+    """With a session_id, roster/encounter are refreshed from the engine."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = tg.assemble_context(_base_state(session_id="session-1", context={}, roster=[], encounter=None))
+    assert result["context"]["roster"] == [{"name": "Hero", "hp_current": 10}]
+    assert result["context"]["encounter"] == {"status": "active", "participants": []}
+
+
+def test_assemble_context_keeps_seeded_when_no_session() -> None:
+    """Without a session_id, the seeded roster/encounter are kept (no engine call)."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    seeded = {
+        "roster": [{"name": "Custom", "hp_current": 5}],
+        "encounter": {"status": "active", "participants": [{"name": "Boss"}]},
+    }
+    result = tg.assemble_context(_base_state(session_id=None, context={}, roster=seeded["roster"], encounter=seeded["encounter"]))
+    assert result["context"]["roster"] == seeded["roster"]
+    assert result["context"]["encounter"] == seeded["encounter"]
+    assert engine.call_log == []
+
+
+def test_assemble_context_no_session_defaults() -> None:
+    """Without a session_id and no seeded data, context falls back to empty defaults."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = tg.assemble_context(_base_state(session_id=None, context={}, roster=[], encounter=None))
+    assert result["context"]["roster"] == []
+    assert result["context"]["encounter"] is None
+    assert engine.call_log == []
+
+
+# --------------------------------------------------------------------------- #
+# 5-7. llm_node variants
+# --------------------------------------------------------------------------- #
+
+
+def test_llm_node_produces_narration_and_tools() -> None:
+    """An adapter returning narration + tool_calls populates last_response/response_tools/narration."""
+    adapter = FakeAdapter(content="The dungeon looms.", tool_calls=[{"name": "roll_damage", "args": {"damage": 2}}])
+    tg.set_dependencies(_deps(FakeEngine(), adapter))
+    result = asyncio.run(tg.llm_node(_base_state()))
+    assert result["last_response"] == {"narration": "The dungeon looms.", "tools": [{"name": "roll_damage", "args": {"damage": 2}}]}
+    assert result["response_tools"] == [{"name": "roll_damage", "args": {"damage": 2}}]
+    assert result["narration"] == ["The dungeon looms."]
+
+
+def test_llm_node_empty_response() -> None:
+    """An adapter returning only narration yields empty response_tools and an empty narration list."""
+    adapter = FakeAdapter(content="")
+    tg.set_dependencies(_deps(FakeEngine(), adapter))
+    result = asyncio.run(tg.llm_node(_base_state()))
+    assert result["last_response"] == {"narration": "", "tools": []}
+    assert result["response_tools"] == []
+    assert result["narration"] == []
+
+
+def test_llm_node_adapter_error_is_recorded_not_raised() -> None:
+    """An adapter failure is recorded in state['error'] and never crashes the node."""
+    adapter = FakeAdapter(content="x", raise_on_invoke=True)
+    tg.set_dependencies(_deps(FakeEngine(), adapter))
+    result = asyncio.run(tg.llm_node(_base_state()))
+    assert result.get("error") == {"stage": "llm_node", "message": "model boom"}
+    assert result["last_response"] == {"narration": "", "tools": []}
+    assert result["response_tools"] == []
+
+
+# --------------------------------------------------------------------------- #
+# 8-10. execute_tools variants
+# --------------------------------------------------------------------------- #
+
+
+def test_execute_tools_auto_executes() -> None:
+    """An AUTO (tier 0) tool call is executed via the engine with a structured result."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = asyncio.run(tg.execute_tools(_base_state(response_tools=[{"name": "roll_damage", "args": {"damage": 3}}])))
+    assert result["tool_results"] == [
+        {
+            "tool": "roll_damage",
+            "args": {"damage": 3},
+            "result": {"success": True, "tool": "roll_damage", "called_with": {"damage": 3}},
+            "tier": "0",
+            "gated": False,
+        }
+    ]
+    assert engine.call_log == [("roll_damage", {"damage": 3})]
+
+
+def test_execute_tools_gated_holds() -> None:
+    """A GATED (tier 2) tool call is held in pending_approvals and NOT executed."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = asyncio.run(tg.execute_tools(_base_state(response_tools=[{"name": "character.create", "args": {"session_id": "s", "name": "G"}}])))
+    assert result["tool_results"] == []
+    assert len(result["pending_approvals"]) == 1
+    assert result["pending_approvals"][0]["approval_id"] == "approval-1"
+    assert result["pending_approvals"][0]["tier"] == "gated"
+    assert engine.call_log == []  # gated call never executed here
+
+
+def test_execute_tools_engine_error_recorded() -> None:
+    """A call_tool failure is recorded as a structured error result and never crashes."""
+    engine = FakeEngine(raise_on_call=True)
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = asyncio.run(tg.execute_tools(_base_state(response_tools=[{"name": "roll_damage", "args": {"damage": 3}}])))
+    assert result["tool_results"] == [
+        {
+            "tool": "roll_damage",
+            "args": {"damage": 3},
+            "result": None,
+            "tier": "0",
+            "gated": False,
+            "error": {"stage": "execute_tools", "message": "engine boom"},
+        }
+    ]
+    assert engine.call_log == []
+
+
+# --------------------------------------------------------------------------- #
+# 11-13. should_continue precedence
+# --------------------------------------------------------------------------- #
+
+
+def test_should_continue_precedence_publish_when_done() -> None:
+    """done takes precedence: publish even when response_tools and pending_approvals are populated."""
+    state = _base_state(done=True, response_tools=[{"name": "x"}], pending_approvals=[{"x": 1}])
+    assert tg.should_continue(state) == "publish"
+
+
+def test_should_continue_precedence_await_when_pending() -> None:
+    """pending_approvals takes precedence over response_tools: await the DM decision."""
+    state = _base_state(phase="ACTIVE", done=False, response_tools=[{"name": "x"}], pending_approvals=[{"x": 1}])
+    assert tg.should_continue(state) == "await_dm_decision"
+
+
+def test_should_continue_routes_execute_tools_when_response_tools() -> None:
+    """With response_tools and no pending approvals: execute the tools."""
+    state = _base_state(phase="ACTIVE", done=False, response_tools=[{"name": "x"}], pending_approvals=[])
+    assert tg.should_continue(state) == "execute_tools"
+
+
+def test_should_continue_pending_over_response_tools() -> None:
+    """pending_approvals takes precedence over response_tools (the gate wins)."""
+    state = _base_state(response_tools=[{"name": "dice_roll", "args": {}}], pending_approvals=[_gated_approval()])
+    assert tg.should_continue(state) == "await_dm_decision"
+
+
+def test_should_continue_publish_when_phase_not_active() -> None:
+    """A non-ACTIVE phase routes to publish regardless of pending/response_tools."""
+    state = _base_state(phase="COMPLETED", done=False, response_tools=[{"name": "x"}], pending_approvals=[{"x": 1}])
+    assert tg.should_continue(state) == "publish"
+
+
+# --------------------------------------------------------------------------- #
+# 14-15. await_dm_decision
+# --------------------------------------------------------------------------- #
+
+
+def test_await_dm_decision_raises_when_pending() -> None:
+    """With pending approvals, await_dm_decision raises GraphInterrupt carrying the approvals."""
+    tg.set_dependencies(_deps(FakeEngine(), FakeAdapter(content="n")))
+    with pytest.raises(GraphInterrupt) as exc_info:
+        asyncio.run(tg.await_dm_decision(_base_state(pending_approvals=[_gated_approval()])))
+    value = exc_info.value.args[0][0].value
+    assert value["stage"] == "await_dm_decision"
+    assert len(value["approvals"]) == 1
+    assert value["approvals"][0]["tool"] == "character.create"
+
+
+def test_await_dm_decision_returns_when_empty() -> None:
+    """With no pending approvals, await_dm_decision returns {} and does not raise."""
+    tg.set_dependencies(_deps(FakeEngine(), FakeAdapter(content="n")))
+    result = asyncio.run(tg.await_dm_decision(_base_state(pending_approvals=[])))
+    assert result == {}
+
+
+# --------------------------------------------------------------------------- #
+# 16-19. apply_dm_decision variants
+# --------------------------------------------------------------------------- #
+
+
+def test_apply_dm_decision_approve_executes_tool() -> None:
+    """Approving an approval executes the gated tool via the engine, records a gated result, clears it."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = asyncio.run(tg.apply_dm_decision(_base_state(pending_approvals=[_gated_approval()], dm_decision={"action": "approve", "approval_id": "approval-1"})))
+    assert result["tool_results"] == [
+        {
+            "tool": "character.create",
+            "args": {"session_id": "s-1", "name": "Gnome"},
+            "result": {"success": True, "tool": "character.create", "called_with": {"session_id": "s-1", "name": "Gnome"}},
+            "tier": "gated",
+            "gated": True,
+        }
+    ]
+    assert result["pending_approvals"] == []
+    assert engine.call_log == [("character.create", {"session_id": "s-1", "name": "Gnome"})]
+
+
+def test_apply_dm_decision_decline_discards() -> None:
+    """Declining discards the approval: the engine is never called and the approval is cleared."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = asyncio.run(tg.apply_dm_decision(_base_state(pending_approvals=[_gated_approval()], dm_decision={"action": "decline", "approval_id": "approval-1"})))
+    assert result["tool_results"] == []
+    assert result["pending_approvals"] == []
+    assert engine.call_log == []
+
+
+def test_apply_dm_decision_edit_merges_args() -> None:
+    """An edit decision re-runs the tool with edits merged into the args, flagged edited:True."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = asyncio.run(
+        tg.apply_dm_decision(
+            _base_state(
+                pending_approvals=[_gated_approval()],
+                dm_decision={"action": "edit", "approval_id": "approval-1", "edits": {"name": "EditedGnome"}},
+            )
+        )
+    )
+    assert result["tool_results"] == [
+        {
+            "tool": "character.create",
+            "args": {"session_id": "s-1", "name": "EditedGnome"},
+            "result": {"success": True, "tool": "character.create", "called_with": {"session_id": "s-1", "name": "EditedGnome"}},
+            "tier": "gated",
+            "gated": True,
+            "edited": True,
+        }
+    ]
+    assert engine.call_log == [("character.create", {"session_id": "s-1", "name": "EditedGnome"})]
+
+
+def test_apply_dm_decision_unmatched_keeps_pending() -> None:
+    """An approval_id that matches nothing leaves the approval pending and calls no tool."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = asyncio.run(tg.apply_dm_decision(_base_state(pending_approvals=[_gated_approval()], dm_decision={"action": "approve", "approval_id": "approval-9"})))
+    assert result["tool_results"] == []
+    assert result["pending_approvals"] == [_gated_approval()]
+    assert engine.call_log == []
+
+
+# --------------------------------------------------------------------------- #
+# 20. publish
+# --------------------------------------------------------------------------- #
+
+
+def test_publish_finalizes_turn() -> None:
+    """publish marks the turn done (done uses the module-level replace reducer)."""
+    result = tg.publish(_base_state(done=False))
+    assert result == {"done": True, "turn_count": 1}
+
+
+# --------------------------------------------------------------------------- #
+# 21. end_to_end_with_approval_gate
+# --------------------------------------------------------------------------- #
+
+
+def test_end_to_end_with_approval_gate() -> None:
+    """Full turn via ainvoke HOLDS at the approval gate, and the gate logic is verified by direct nodes.
+
+    Part A drives the whole graph with an adapter that always requests a GATED tool
+    (character.create). The graph runs assemble_context -> llm_node -> execute_tools ->
+    should_continue -> await_dm_decision and HOLDS: ainvoke returns the final state with
+    the interrupt carried under ``__interrupt__`` (langgraph 1.x holds rather than raises
+    under the values stream mode), the pending approval is the gated tool, and the engine
+    was never called (the gated tool did not commit).
+
+    Part B covers the gate logic directly (the fallback the task permits when the full
+    async interrupt-resume is hard to drive in a unit): await_dm_decision raises carrying
+    the approval, and apply_dm_decision approve/edit/decline behave correctly.
+    """
+    # ---- Part A: full turn holds at the gate ----
+    engine = FakeEngine()
+    adapter = FakeAdapter(content="spell", tool_calls=[{"name": "character.create", "args": {"session_id": "s-1", "name": "Gnome"}}])
+    graph = _build_graph(_deps(engine, adapter))
+    result = asyncio.run(graph.ainvoke(_base_state()))
+
+    interrupts = result.get("__interrupt__") or []
+    assert len(interrupts) == 1
+    assert isinstance(interrupts[0], Interrupt)
+    value = interrupts[0].value
+    assert value["stage"] == "await_dm_decision"
+    assert len(value["approvals"]) == 1
+    assert value["approvals"][0]["tool"] == "character.create"
+    assert value["approvals"][0]["tier"] == "gated"
+    # The gated tool was held, never executed.
+    assert engine.call_log == []
+    assert result["done"] is False
+    assert len(result["pending_approvals"]) == 1
+
+    # ---- Part B: gate logic via direct node calls ----
+    tg.set_dependencies(_deps(engine, adapter))
+
+    # await_dm_decision raises carrying the pending approval.
+    with pytest.raises(GraphInterrupt) as exc_info:
+        asyncio.run(tg.await_dm_decision(_base_state(pending_approvals=[_gated_approval()])))
+    assert exc_info.value.args[0][0].value["stage"] == "await_dm_decision"
+
+    # apply_dm_decision approve executes the gated tool.
+    approve_result = asyncio.run(
+        tg.apply_dm_decision(_base_state(pending_approvals=[_gated_approval()], dm_decision={"action": "approve", "approval_id": "approval-1"}))
+    )
+    assert approve_result["tool_results"][0]["gated"] is True
+    assert approve_result["pending_approvals"] == []
+
+    # apply_dm_decision decline discards without executing.
+    decline_result = asyncio.run(
+        tg.apply_dm_decision(_base_state(pending_approvals=[_gated_approval()], dm_decision={"action": "decline", "approval_id": "approval-1"}))
+    )
+    assert decline_result["tool_results"] == []
+    assert decline_result["pending_approvals"] == []
+
+    # apply_dm_decision edit merges edits into the tool args.
+    edit_result = asyncio.run(
+        tg.apply_dm_decision(
+            _base_state(
+                pending_approvals=[_gated_approval()],
+                dm_decision={"action": "edit", "approval_id": "approval-1", "edits": {"name": "EditedGnome"}},
+            )
+        )
+    )
+    assert edit_result["tool_results"][0]["edited"] is True
+    assert edit_result["tool_results"][0]["args"]["name"] == "EditedGnome"
+
+
+def test_end_to_end_resume_after_gate() -> None:
+    """Full turn HOLDS at the gate, then RESUMES via aupdate_state+dm_decision+ainvoke.
+
+    Approve -> the held gated tool commits (engine.call_log populated). Decline ->
+    the gate re-holds (tool never commits, pending_approvals still held). This drives
+    the real interrupt-resume contract the design doc section 7 describes.
+    """
+    cfg = {"configurable": {"thread_id": "resume-thread"}}
+
+    # ---- Approve path: resume with an approve decision commits the tool ----
+    engine = FakeEngine()
+    adapter = FakeAdapter(content="spell", tool_calls=[{"name": "character.create", "args": {"session_id": "s-1", "name": "Gnome"}}])
+    resumed = asyncio.run(_run_resume_flow(_deps(engine, adapter), cfg, approve=True))
+
+    assert resumed["tool_results"][0]["gated"] is True
+    assert len(engine.call_log) == 1  # committed on approve
+    assert len(resumed["pending_approvals"]) == 1  # re-held after the loop
+
+    # ---- Decline path: resume with a decline decision re-holds the gate ----
+    engine2 = FakeEngine()
+    adapter2 = FakeAdapter(content="spell", tool_calls=[{"name": "character.create", "args": {"session_id": "s-1", "name": "Gnome"}}])
+    resumed2 = asyncio.run(_run_resume_flow(_deps(engine2, adapter2), cfg, approve=False))
+
+    assert engine2.call_log == []  # never committed on decline
+    assert len(resumed2["pending_approvals"]) == 1  # re-held
+
+
+def test_end_to_end_no_tools() -> None:
+    """Full turn via ainvoke with a narration-only adapter completes the turn (done True)."""
+    engine = FakeEngine()
+    adapter = FakeAdapter(content="The door creaks open.")
+    graph = _build_graph(_deps(engine, adapter))
+    result = asyncio.run(graph.ainvoke(_base_state()))
+    assert result["done"] is True
+    assert result["narration"] == ["The door creaks open."]
+    assert result["response_tools"] == []
+    assert result["tool_results"] == []
+    assert engine.call_log == []
+    assert result["turn_count"] == 1  # increment reducer advanced by publish

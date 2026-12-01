@@ -32,17 +32,18 @@ State flows through every node. Fields are either scalars (overwritten) or colle
 | response_tools | list | replace | tool calls from last_response, consumed once per turn |
 | tool_results | list | append | results of executed tools this turn |
 | pending_approvals | list | replace | list of {approval_id, tool, arg_path, summary} - gated tool calls awaiting DM decision |
-| narration | str | append-join | accumulated narration for this turn |
+| narration | str | replace | accumulated narration for this turn; `llm_node` rebuilds the full list each pass, so `replace` (not append) avoids duplicating narration on loop |
 | roster | list | replace | compact PC summaries (HP/status/level) |
 | encounter | Optional[dict] | overwrite | active encounter state |
-| recent_chat | list | append | sliding window of {role, text, ts} |
-| recent_events | list | append | recent event-log entries |
+| recent_chat | list | replace | sliding window of {role, text, ts} (inert unless a node begins writing it) |
+| recent_events | list | replace | recent event-log entries (inert unless a node begins writing it) |
 | dm_instruction | str | overwrite | DM steer folded into context (harness.md section 9) |
+| dm_decision | dict | overwrite | DM gate decision {action, approval_id, edits?} carried in State before resume; the host injects it via aupdate_state (section 7) |
 | done | bool | overwrite | loop finished |
 | turn_count | int | increment | iterations this run |
 | incremental_summary | str | overwrite | running chronicle summary, refreshed after each turn (the continuity anchor fed back into context; harness.md section 7) |
 
-Reducer note: use `operator.add` for append reducers; a custom `replace` reducer (`def replace(_prev, new): return new`) for roster/encounter/objective/response_tools/pending_approvals/phase/turn_actor; plain assignment semantics for scalars.
+Reducer note: use `operator.add` for append reducers (tool_results); a custom `replace` reducer (`def replace(_prev, new): return new`) for roster/encounter/objective/response_tools/pending_approvals/phase/turn_actor/narration/recent_chat/recent_events; plain assignment semantics for scalars.
 
 **Kickoff gate.** The harness does not drive game state while `phase == OPEN`. In OPEN the LLM may only build/adjust the roster and answer questions; it must not start encounters or mutate session/world state. The phase moves to ACTIVE when the backend calls `session.create` (the engine now has an active session). While phase != ACTIVE, should_continue returns 'publish', so the loop never routes to execute_tools - in OPEN the LLM may only narrate/intake (answer questions); character/roster persistence during intake is handled by the backend intake flow, not the game-state tool loop. The game-state tool loop (execute_tools / await_dm_decision / apply_dm_decision) runs only while ACTIVE. `turn_actor` is set at intake by the backend membership map. `roster` and `encounter` are refreshed from the engine in `assemble_context`, so the whole State is a transient per-run cache - never a checkpointed source of truth.
 
@@ -93,7 +94,7 @@ This is where approval tiers become real (harness.md section 8).
 
 - execute_tools routes gated tools to pending_approvals instead of running them.
 - should_continue sees pending_approvals non-empty -> await_dm_decision, which raises `GraphInterrupt([Interrupt(value)])` to pause the run and return control to the host with the pending decision request.
-- The DM decides via a dedicated channel (approve / decline / optionally edit). The decision is captured in that channel **before** resume; the resume value (`aupdate_state` `__interrupt__: True`) only clears the pause (LangGraph 1.2 does not carry resume input), and `apply_dm_decision` reads the decision from the channel.
+- The DM decides via the `dm_decision` State field (approve / decline / optionally edit). The decision is captured in that field **before** resume: the host calls `aupdate_state(config, {"__interrupt__": True, "dm_decision": {"action": "approve", "approval_id": <id>[, "edits": {...}]}})` -- the resume value clears the pause (`__interrupt__: True`) and simultaneously carries the decision in `dm_decision` (LangGraph 1.2 does not carry resume input). `apply_dm_decision` reads `dm_decision` from that channel after `ainvoke(None, config)`.
 - apply_dm_decision executes approved tools, discards declined, then loops back through assemble_context -> llm_node so the result informs the next pass.
 - The interrupt/resume cycle does not stop incremental streaming of results already produced; results emitted before the gate stay pushed live.
 
