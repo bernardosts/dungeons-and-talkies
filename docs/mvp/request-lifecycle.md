@@ -548,12 +548,14 @@ A gated tool is pending. DM types an approval: approve.
 - MCP transport: stdio in v1 (CONTINUATION_PROMPT.md); SSE deferred.
 - LLM hosting: configured endpoint (base URL + token + model); provider/model/key out of
   scope; DM hosts it in v1.
-- CANCEL (mid-turn abort + gated-only rollback): RESOLVED (v1 MVP). The DM's only mid-turn lever besides
+- CANCEL (mid-turn abort + gated-only rollback): PENDING (Unit 5). The DM's only mid-turn lever besides
   resolving a pre-commit gate is CANCEL; CANCEL ABORTS the graph and releases the per-room lock,
   rolling back every GATED state change the turn attempted (held in interrupt, so never committed)
   while notify-tier changes stay committed (retraction deferred to v2); a re-trigger reprocesses
   from the last stable state. The buffered round is PRESERVED on cancel, and a canceled turn
   is excluded from replay (harness-side bookkeeping marks it aborted, keyed to turn seq).
+  IMPLEMENTATION PENDING (Unit 5): dispatch routes `cancel` to DispatchAction.CANCEL but no consumer
+  aborts the graph or releases the per-room lock yet; gated rollback is not wired into the harness loop.
 - DM direct tool calls: RESOLVED (v1 MVP). The DM may issue tool calls DIRECTLY (between-turns
   only), serialized against the per-room lock, attributed `role: "dm"` in the event log, and
   committed directly with no self-gate; delivered via the new `dm_tool_call` wire type (section
