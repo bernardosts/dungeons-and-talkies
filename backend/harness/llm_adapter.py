@@ -1,0 +1,103 @@
+# Dungeons & Talkies - harness LLM adapter.
+# Thin wrapper around a langchain ChatOpenAI-compatible chat model (langchain owns the HTTP client). Stdlib only.
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from langchain_openai import ChatOpenAI
+
+
+class LLMError(Exception):
+    """Raised when the endpoint errors (non-2xx) or returns an unparseable response."""
+
+
+def _extract_content(response: Any) -> str | None:
+    """Extract assistant text from a langchain AIMessage.
+
+    Read ``response.content`` first: a ``str`` is returned as-is; a list of
+    content blocks is flattened to text (str items and ``text`` blocks), and
+    the concatenation is returned when non-empty. If nothing textual is
+    present in ``content``, fall back to a ``reasoning_content`` string.
+    Returns ``None`` when no textual content is available.
+    """
+    content = getattr(response, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                piece = item.get("text")
+                if isinstance(piece, str):
+                    parts.append(piece)
+        if parts:
+            return "".join(parts)
+    reasoning = getattr(response, "reasoning_content", None)
+    if isinstance(reasoning, str) and reasoning:
+        return reasoning
+    return None
+
+
+DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+
+
+class LLMAdapter:
+    def __init__(
+        self,
+        *,
+        base_url: str = DEFAULT_BASE_URL,
+        api_key: str | None = None,
+        model: str | None = None,
+        chat_model: ChatOpenAI | None = None,
+    ):
+        self._model = chat_model
+        if self._model is None:
+            self._model = ChatOpenAI(
+                base_url=base_url, api_key=api_key, model=model
+            )
+
+    @property
+    def chat_model(self) -> ChatOpenAI | None:
+        return self._model
+
+    def bind_tools(self, tools: Sequence[Any]) -> Any:
+        """Attach the given tools to the chat model for native tool calling.
+
+        U4-4's llm_node attaches engine tool schemas here before invoking the
+        model so it can call them natively. Returns the bound model.
+        """
+        return self._model.bind_tools(tools)
+
+    async def complete(
+        self, messages: Sequence[Mapping[str, object]]
+    ) -> str:
+        """Run the chat model with the messages and return its text content.
+
+        Per-call temperature/max_tokens are construction-time settings now;
+        invoke the model directly and return the assistant text.
+        """
+        response = await self._model.invoke(list(messages))
+        content = _extract_content(response)
+        if not content:
+            raise LLMError("no content extractable from response")
+        return content
+
+
+def default_adapter() -> LLMAdapter:
+    """Build an LLMAdapter from os.environ (OPENROUTER_BASE_URL, OPENROUTER_API_KEY,
+    LLM_MODEL). Raise LLMError if any of the three is missing/empty."""
+    base_url = os.environ.get("OPENROUTER_BASE_URL")
+    api_key = os.environ.get("OPENROUTER_API_KEY")
+    model = os.environ.get("LLM_MODEL")
+    for name, value in (
+        ("OPENROUTER_BASE_URL", base_url),
+        ("OPENROUTER_API_KEY", api_key),
+        ("LLM_MODEL", model),
+    ):
+        if not value:
+            raise LLMError(f"missing required environment variable: {name}")
+    return LLMAdapter(base_url=base_url, api_key=api_key, model=model)
