@@ -112,17 +112,19 @@ purely DM-driven with no time/size cap.
 
 Cancel (mid-turn): the DM's only mid-turn lever besides resolving a pre-commit gate is
 CANCEL. CANCEL is NOT a resume and NOT a new buffered turn: it ABORTS the graph and
-releases the per-room lock, fully rolling back every state change the LLM made during that
-turn (nothing from the canceled turn commits; a re-trigger reprocesses the whole round from
-the last stable state). Cancel during a gate-pause (section 8) aborts everything, including
-the pending gate resolution (no resume). The buffered round is PRESERVED on cancel (the
+releases the per-room lock, rolling back every GATED state change the LLM attempted (held in
+interrupt, so never committed) while notify-tier changes stay committed per harness.md section
+8 (retraction of notify-tier changes is deferred to v2); a re-trigger reprocesses the whole
+round from the last stable state. Cancel during a gate-pause (section 8) aborts everything,
+including the pending gate resolution (no resume). The buffered round is PRESERVED on cancel (the
 buffer is not cleared), so a re-run reprocesses the same buffered player lines against the
 DM's adjustments. A canceled turn is NOT replayable/redriven: the ENGINE event log carries
 only per-mutation state events; the "aborted" marker of a canceled turn is HARNESS-SIDE
 bookkeeping (tracked in harness memory keyed to the turn's seq). Deterministic replay
 excludes canceled turns by that harness-side seq.
 
-Rollback mechanism (how full rollback is implemented): see section 7 (fresh_state / Cancel rollback (full rollback)) for the harness-side snapshot/restore and aborted-turn bookkeeping.
+Rollback mechanism (gated-only): see section 7 (fresh_state / Cancel rollback) for the
+harness-side bookkeeping and aborted-turn handling.
 
 ### 3.4 intake_approval (DM decision on a pending gate)
 
@@ -282,25 +284,22 @@ All other State fields start empty. roster/encounter/objective/context/etc. are 
 assemble_context. State is a transient per-run cache (section 2). The flushed buffer is the
 whole round; the LLM adjudicates every buffered line together.
 
-Cancel rollback (full rollback): a CANCEL aborts the turn and rolls back every state change
-the LLM made during that turn - nothing from a canceled turn commits. Rollback is
-HARNESS-SIDE: the engine cannot undo committed state events, so the canceled turn's engine-
-side mutations are discarded through harness-side bookkeeping (below), and the re-run
-reprocesses the whole turn from the last stable state:
+Cancel rollback (gated-only): a CANCEL aborts the turn and rolls back every GATED state change
+the LLM attempted during that turn (each gated tool result was held in interrupt, so it was
+never committed); notify-tier changes the engine already applied stay committed (retraction of
+notify-tier changes is deferred to v2, per harness.md section 8). Rollback is therefore not a
+snapshot/restore of committed engine state - the engine cannot undo committed events, and
+notify-tier changes are intentionally left in place. Re-run proceeds as follows:
 
-- Before a run starts, the harness SNAPS THE LAST-STABLE STATE: the engine's committed state
-  as of the end of the last completed turn, plus the room machine state, saved as a snapshot
-  for the run to restore.
-- On CANCEL, the harness RESTORES that snapshot - reverting engine-side mutations the canceled
-  turn made. The engine cannot undo them, so the harness re-applies the snapshot to the engine
-  via the normal engine tools with absolute values (or holds the snapshot and seeds
-  fresh_state from it), so the re-run does not inherit the canceled turn's mutations.
-- The canceled turn's committed state events are dropped from active replay via
-  HARNESS-SIDE bookkeeping (marked aborted, keyed to turn seq).
-- fresh_state is then re-run from the snapshot, so the re-run starts from the last stable
-  state, not from the canceled turn's mutations.
+- The canceled turn's GATED tool results are discarded (they were never committed) and the
+  canceled turn is excluded from deterministic replay via HARNESS-SIDE bookkeeping (marked
+  aborted, keyed to turn seq).
+- notify-tier state changes already committed by the engine stay committed.
+- fresh_state is re-seeded from the last stable state, so the re-run does not inherit the
+  canceled turn's (gated, uncommitted) results.
 
-This keeps one mechanical driver honest and makes CANCEL a true "undo the whole turn".
+This keeps one mechanical driver honest and makes CANCEL a precise "undo the gated work of the
+turn" without reverting notify-tier changes the engine already applied.
 A re-run seeds fresh state from the last stable state: the flushed buffer is re-seeded on the
 re-trigger, and the buffered round is preserved on cancel (section 3.3), so the re-run
 reprocesses the same buffered player lines.
@@ -451,11 +450,11 @@ results. See langgraph-design.md (publish node) and prompt-strategy.md.
 - done is set; the lock is released in the dispatcher's finally; the next queued `run_turn`
   runs.
 
-Cancel excluded from replay (full rollback): a CANCELED turn is NOT replayable / not
-redriven (section 3.3). The ENGINE event log carries only per-mutation state events; the
-"aborted" marker of a canceled turn is HARNESS-SIDE bookkeeping (tracked in harness memory
-keyed to the turn's seq); deterministic replay excludes canceled turns by that harness-side seq.
-Nothing from a canceled turn is redriven (full rollback - section 3.3).
+Cancel excluded from replay: a CANCELED turn is NOT replayable / not redriven (section 3.3).
+The ENGINE event log carries only per-mutation state events; the "aborted" marker of a
+canceled turn is HARNESS-SIDE bookkeeping (tracked in harness memory keyed to the turn's seq);
+deterministic replay excludes canceled turns by that harness-side seq. Nothing from a canceled
+turn is redriven (section 3.3).
 
 ## 12. Error handling within the lifecycle (fail forward, never crash the run)
 
@@ -511,7 +510,8 @@ Every buffered line of the round is adjudicated together as one turn.
 
 Cancel exclusion: a CANCELED turn is NOT replayable/redriven (section 3.3) - HARNESS-SIDE
 bookkeeping marks it aborted (keyed to turn seq) and it is excluded from deterministic replay
-(which replays only committed state events by seq). A canceled turn's state changes are fully rolled back; re-running
+(which replays only committed state events by seq). A canceled turn's GATED state changes are
+rolled back (held in interrupt, never committed); notify-tier changes stay committed; re-running
 reprocesses from the last stable state (section 3.3).
 
 
@@ -548,10 +548,11 @@ A gated tool is pending. DM types an approval: approve.
 - MCP transport: stdio in v1 (CONTINUATION_PROMPT.md); SSE deferred.
 - LLM hosting: configured endpoint (base URL + token + model); provider/model/key out of
   scope; DM hosts it in v1.
-- CANCEL (mid-turn abort) + FULL ROLLBACK: RESOLVED (v1 MVP). The DM's only mid-turn lever besides
+- CANCEL (mid-turn abort + gated-only rollback): RESOLVED (v1 MVP). The DM's only mid-turn lever besides
   resolving a pre-commit gate is CANCEL; CANCEL ABORTS the graph and releases the per-room lock,
-  fully rolling back every state change the turn made (nothing commits; a re-trigger reprocesses
-  from the last stable state). The buffered round is PRESERVED on cancel, and a canceled turn
+  rolling back every GATED state change the turn attempted (held in interrupt, so never committed)
+  while notify-tier changes stay committed (retraction deferred to v2); a re-trigger reprocesses
+  from the last stable state. The buffered round is PRESERVED on cancel, and a canceled turn
   is excluded from replay (harness-side bookkeeping marks it aborted, keyed to turn seq).
 - DM direct tool calls: RESOLVED (v1 MVP). The DM may issue tool calls DIRECTLY (between-turns
   only), serialized against the per-room lock, attributed `role: "dm"` in the event log, and
