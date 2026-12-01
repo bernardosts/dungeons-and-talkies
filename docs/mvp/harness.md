@@ -136,11 +136,12 @@ Every turn the DM's LLM is fed:
 At `run_turn`, the recent-chat window is the FLUSHED turn buffer (every buffered line of the
 round) plus a short prior window for continuity; subsequent passes trim to the window.
 
-Cancel rollback (full rollback): a CANCEL during a turn rolls back every state change the LLM made
-during it - nothing from a canceled turn commits - and a re-trigger reprocesses the whole round from
-the last stable state. The buffered round is PRESERVED on cancel (the buffer is not cleared), so a
-re-trigger reprocesses the same buffered player lines; a canceled turn is NOT replayable/redriven
-(excluded from deterministic replay).
+Cancel rollback (scoped to gated state): a CANCEL during a turn rolls back every GATED state change
+the LLM attempted (held in interrupt, so never committed); notify-tier changes already committed by
+the engine stay committed (retraction of notify-tier changes is deferred to v2). A re-trigger
+reprocesses the whole round from the last stable state. The buffered round is PRESERVED on cancel
+(the buffer is not cleared), so a re-trigger reprocesses the same buffered player lines; a canceled
+turn is NOT replayable/redriven (excluded from deterministic replay).
 
 This payload is the harness's highest-leverage artifact. A good one makes a 3-4 player session work without the DM losing thread.
 
@@ -228,7 +229,7 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 | `chat` | `text` | Player text; backend attributes by identity and APPENDS to the per-room turn BUFFER (NOT a turn). |
 | `steer` | `text` | DM-directed message to the LLM (invisible to players). |
 | `run_turn` | - | DM trigger; flushes the per-room turn BUFFER into ONE turn (round). Only valid when no gate is open for the room. |
-| `cancel` | - | DM action; aborts the running graph mid-turn (or during a pending gate) and releases the per-room lock, fully rolling back every state change the LLM made during the turn (nothing commits; a re-trigger reprocesses the whole round from the last stable state). The buffered round is PRESERVED on cancel (not cleared); a canceled turn is NOT replayable/redriven. DM-only. |
+| `cancel` | - | DM action; aborts the running graph mid-turn (or during a pending gate) and releases the per-room lock, rolling back every GATED state change the LLM attempted (held in interrupt, so never committed) while notify-tier changes stay committed per the rule in section 8 (a re-trigger reprocesses the whole round from the last stable state). The buffered round is PRESERVED on cancel (not cleared); a canceled turn is NOT replayable/redriven. DM-only. |
 | `dm_tool_call` | `tool`, `args` | DM-authority tool call issued DIRECTLY between turns only (graph idle; between turns); serialized against the per-room lock (waits for the lock to free; never concurrent with the LLM's graph); attributed `role: dm` in the event log. Players still cannot call tools. |
 | `approval` | `approval_id`, `decision` (`approve`|`reject`|`edit`), `edits?` | Respond to a pending approval. |
 | `room.leave` | - | Leave the room. |
@@ -275,10 +276,11 @@ See langgraph-design.md (execute_tools error handling, checkpoint store) and pro
 - MCP transport: stdio vs SSE.
 - LLM hosting: which model, API key, cost, latency.
 - Multi-world per instance?
-- CANCEL (mid-turn abort + full rollback): RESOLVED (v1 MVP). The DM's only mid-turn lever besides
+- CANCEL (mid-turn abort + gated-state rollback): RESOLVED (v1 MVP). The DM's only mid-turn lever besides
   resolving a pre-commit gate is CANCEL; CANCEL ABORTS the running graph and releases the per-room
-  lock, fully rolling back every state change the turn made (a re-trigger reprocesses from the last
-  stable state), the buffered round is PRESERVED on cancel, and a canceled turn is NOT replayable.
+  lock, rolls back every GATED state change the turn attempted (held in interrupt, so never committed)
+  while notify-tier changes stay committed per the rule in section 8, the buffered round is PRESERVED
+  on cancel, and a canceled turn is NOT replayable.
   See request-lifecycle.md (cancel mid-turn, sections 3.3 / 3.4 / 7 / 11).
 - DM direct tool calls concurrency model: RESOLVED (v1 MVP). The DM may issue tool calls DIRECTLY,
   between turns only, serialized against the per-room lock, attributed `role: "dm"`, committed

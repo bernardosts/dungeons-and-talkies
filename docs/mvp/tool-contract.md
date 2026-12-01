@@ -23,7 +23,8 @@ The tier is enforced by the `execute_tools` node using a **per-argument** regist
 
 - `character.update.updates.hp_current` and `encounter.update.participant_updates.<id>.hp_current` - `gated` when the resulting `hp_current <= down_threshold` (default 0, i.e. a PC/NPC going down or dead); a resulting `hp_current > down_threshold` stays `notify`. This makes the REFEREE rule "PC going down -> gated" implementable pre-execution, without a post-execution re-read.
 - `session.update.updates.title` and `session.update.updates.notes` - `notify` (non-consequential metadata).
-- All other fields of `character.update.updates`, `npc.update.updates`, `encounter.update.updates`, and `session.update.updates` - follow the `gated` baseline.
+- `character.update.updates.notes` and `npc.update.updates.notes` - `notify` (non-consequential metadata).
+- All other fields of `character.update.updates`, `npc.update.updates`, `encounter.update.participant_updates.<id>`, and `session.update.updates` - follow the `gated` baseline.
 
 Because every CREATE/UPDATE baseline is `gated`, no entity-creation or consequential UPDATE executes without a gate. `notify` only applies to the non-lethal HP changes and session metadata above. Notify results are delivered by the backend to the affected player channel(s) and carry a `message_id` + `session_id` for logging; full retraction (undo) is deferred to v2.
 
@@ -151,12 +152,14 @@ Because every CREATE/UPDATE baseline is `gated`, no entity-creation or consequen
 - **Arguments:** `encounter_id` (str, required - must exist), `participant_updates` (dict | None, optional; flat `{actor_id: {fields}}` merged into `participant_state`), `status` (str | None, optional; `completed` / `aborted` closes the encounter and appends `encounter_ended`).
 - **Return:** `{encounter_id, status, current_round: 0}`.
 - **Error handling:** returns `error_envelope` with `ENCOUNTER_NOT_FOUND` if the id is missing.
-- **Approval tier:** `gated` (consequential UPDATE). Per-argument: `participant_updates.<id>.hp_current` `gated` when the resulting value is `<= down_threshold` (default 0), `notify` otherwise; `status` `gated` (encounter end); `participant_updates.hp_max` / `ac`, and the other fields `gated`.
+- **Approval tier:** `gated` (consequential UPDATE). Per-argument: `participant_updates.<id>.hp_current` `gated` when the resulting value is `<= down_threshold` (default 0), `notify` otherwise; `status` `gated` (encounter end); `participant_updates.<id>.hp_max` / `ac`, and the other fields `gated`.
 
 ### dice.roll
 
 - **When to use:** Any time a roll is needed (context assembly, player actions). Pure-compute; no session argument.
-- **Arguments:** `expression` (str, required, e.g. `"2d6+3"`), `modifiers` (dict | None, optional; `flat`, `advantage`, `disadvantage`), `label` (str | None, optional; accepted for uniformity, unused).
+- **Arguments:** `expression` (str, required, e.g. `"2d6+3"`); `modifiers` (dict | None, optional; supports `advantage` and `disadvantage` only - see note below); `label` (str | None, optional; accepted for uniformity, unused).
+
+  > **Flat bonuses come from the expression string only.** The engine applies flat modifiers by parsing the expression (e.g. `"2d6+3"`); it never reads a `flat` key from `modifiers`. Passing `modifiers={"flat": N}` is a silent no-op (the returned `modifiers` key just echoes the input). Use `advantage`/`disadvantage` in `modifiers`; fold any flat bonus into the expression string.
 - **Return:** `{expression, rolls, modifiers, total, breakdown}`.
 - **Error handling:** returns `error_envelope` with `INVALID_DICE_EXPRESSION` (bad expression) or `INTERNAL_ERROR`.
 - **Approval tier:** `auto` (pure-compute).

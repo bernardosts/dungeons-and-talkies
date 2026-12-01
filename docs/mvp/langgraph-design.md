@@ -69,7 +69,7 @@ should_continue --end--> publish
 
 assemble_context is entered at START and after every execute_tools / apply_dm_decision, so context is rebuilt each iteration.
 
-**Multi-turn OPEN loop.** The topology above is one turn; each `run turn` is a fresh graph invocation. Between invocations the room settles back to `OPEN` (a session exists, no turn is running); the DM starts the next turn by saying `run turn` again, flushing the newly accumulated buffer as the next turn. So across turns the room lifecycle is `OPEN -> (ACTIVE -> CLOSED) -> OPEN -> (ACTIVE -> CLOSED) -> ...`, with `incremental_summary` carrying continuity across the OPEN gaps. Session creation (session.create) happens on the first `run turn`, before the first flush.
+**Multi-turn loop.** The topology above is one turn; each `run turn` is a fresh graph invocation. Within one session the room lifecycle stays `ACTIVE` across turns (a session exists; see harness.md section 4/5), so the phase field stays `ACTIVE` between invocations and `should_continue` keeps routing to `execute_tools`. The DM starts the next turn by saying `run turn` again, flushing the newly accumulated buffer as the next turn. So across turns the room lifecycle is `ACTIVE -> CLOSED -> ACTIVE -> CLOSED -> ...` (a session exists the whole time; it only moves to `CLOSED` when the session ends), with `incremental_summary` carrying continuity across the inter-turn gaps. Session creation (`session.create`) happens during intake (harness.md section 5), before the first `run turn`, so the phase is already `ACTIVE` for the first flush.
 
 ## 6. Conditional edge logic
 
