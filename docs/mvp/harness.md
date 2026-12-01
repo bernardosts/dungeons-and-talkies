@@ -43,8 +43,8 @@ The "room" (backend) and "session" (engine entity) are distinct. The mapping:
 
 | Room state | Session state (engine) | Meaning |
 |------------|------------------------|---------|
-| OPEN | no active session (or a paused session) | Roster building / players joining / characters created. World exists; no session running. |
-| ACTIVE | `active` | A session is running. |
+| OPEN | no active session (or a paused session) | Roster building / players joining. World exists; no session running. Characters are created only after the session starts (they require `session_id`), so they land in the ACTIVE row below (see §5). |
+| ACTIVE | `active` | A session is running; the roster is complete (characters created) and the first turn is underway. |
 | CLOSED | `completed` (or `archived`); room read-only | Session ended; room is a read-only archive. |
 
 - `paused` is a session-level sub-state within an ACTIVE room (a break). It does not change the room state; resuming returns the session to `active`.
@@ -110,7 +110,8 @@ Core mechanics:
 
 Concurrency model: the graph holds the per-room lock while it runs; the DM's only mid-turn lever
 besides resolving a pre-commit gate is CANCEL (CANCEL ABORTS the running graph and releases the
-per-room lock, fully rolling back every state change the LLM made during the turn - a re-trigger
+per-room lock, rolling back every GATED state change the LLM attempted (held in interrupt, so
+never committed) while notify-tier changes remain committed per the rule in section 8 - a re-trigger
 reprocesses the whole round from the last stable state, the buffered round is PRESERVED on cancel,
 and a canceled turn is NOT replayable/redriven). The DM's direct tool calls (`dm_tool_call`)
 happen ONLY between turns (the graph is idle), serialized against the per-room lock (wait for the
@@ -148,7 +149,7 @@ This payload is the harness's highest-leverage artifact. A good one makes a 3-4 
 The DM decides tiers; this doc presents a default. Tiers decide whether a state change needs a human gate.
 
 - Auto-execute: pure reads and simple rolls (e.g. `dice.roll`). No gate.
-- Auto-execute + notify: harmless updates (HP changes, notes). Engine applies; DM sees it narratively.
+- Auto-execute + notify: harmless updates (normal HP changes above the down threshold, notes). Engine applies; DM sees it narratively. (PC-down HP changes are gated, see the PC-down rule below.)
 - Gated: meaningful state changes (new NPC, item acquisition, a PC going down (HP <= 0, per character.list), encounter end). DM approves/declines before commit.
 
 Do NOT make the DM approve every change - that turns combat into an approval backlog against 3-4 async players.

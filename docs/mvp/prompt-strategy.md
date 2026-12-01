@@ -51,12 +51,12 @@ The envelope below is the **normalized internal shape** produced from the model'
 
 - Empty `tools` array = pure narration.
 - One or more entries = narration plus tool calls for the harness to execute.
-- LangGraph executes the emitted tool calls, feeds results back into state, and loops until `tools` is empty.
+- The harness `execute_tools` node executes the emitted tool calls (parsing done by LangGraph's native `tool_use`), tiers and gates them (harness.md section 8), feeds results back into state, and the bounded loop (`assemble_context -> llm_node -> execute_tools`) continues until the model emits only narration or `max_iterations` is reached.
 
 **Malformed-response handling.** Because tool calls are parsed natively (not from a string), the failure modes are narrow:
 - The model returns zero recognized tool calls and no text -> treated as a narration-only turn (no state change). The loop ends.
 - The model returns a tool call with an unknown or missing tool name -> treated as an error: recorded in `last_response.error` and surfaced to the DM as narration, then the loop continues.
-- A tool raises an unexpected exception -> recorded in `last_response.error`; the harness records it as a loop event, narrates the failure, and continues.
+- A tool returns a failure envelope `{error:{code,message,details}}` (the engine never raises from a tool body - it always returns success or the envelope) -> recorded in `last_response.error`; the harness records it as a loop event, narrates the failure, and continues. Transport/subprocess-level errors are handled by harness redrive (harness.md section 14).
 - The model returns a tool call but no narration text -> `narration` is empty; the turn still executes its tools.
 
 **Narration ownership.** Ownership is unambiguous: the rules-engine LLM owns CONSEQUENCE narration; the DM owns SCENE narration; the engine owns all game state. Engine tools return structured results only - never narration text. The LLM composes its consequence narration from (a) its own text blocks and (b) the structured tool results the harness feeds back into context. The engine returns structured results only (no narration text, no narration_hint). For lifecycle events the LLM may not narrate on the same pass (session start/end, encounter completed, world creation); it narrates those from the structured tool results the harness feeds back into context. The harness never fabricates story narration; the LLM composes narration from its own text blocks plus the fed-back structured results. The LLM's `narration` in the envelope is CONSEQUENCE narration (what the rules say happens); it stays out of SCENE narration (the DM's job). See langgraph-design.md (publish node), harness.md section 6, and prompt-strategy.md section 1.

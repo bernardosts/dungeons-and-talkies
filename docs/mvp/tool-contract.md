@@ -1,156 +1,162 @@
-# Tool Contract - Dungeons & Talkies
+# MCP Tool Contract - Dungeons & Talkies
 
 > Status: IN DESIGN
 > Date: 2025-09-17
-> Companion to harness.md, prompt-strategy.md, and scope.md / mcp-interface.md. Bridges the full MCP spec (mcp-interface.md) and LangGraph. This is the executable raw material the harness needs to choose which tool to call and when.
-
-## 1. Purpose
-
-For each tool, define:
-- **When to use** - guidance the prompt injects so the LLM picks the right tool.
-- **JSON schema** - the parameter contract LangGraph tool-calling consumes directly.
-- **Return shape** - what the harness gets back.
-- **Error handling** - structured error codes the harness surfaces.
-- **Approval tier** - auto / notify / gated (see section 2).
-
-This doc refines mcp-interface.md into what LangGraph needs: schemas + guidance + tiers, not just argument/response prose.
+> Companion to harness.md. Bridges the full MCP tool specification (scope.md) to the
+> executable tool-calling the harness (LangGraph) performs. Section 2 defines the tiers;
+> section 3 defines each tool's contract.
 
 ## 2. Approval tiers
 
 From harness.md section 8. The tier decides whether a change needs a DM gate before it commits.
 
-- **auto** - executes without DM approval (reads, simple rolls).
-- **notify** - executes; DM sees it narratively (harmless updates like HP changes, notes).
-- **gated** - waits for DM approval via LangGraph `interrupt()` before committing (new NPC, item acquisition, character death, encounter end).
+- **auto** - executes without DM approval (read-only and pure-compute tools only).
+- **gated** - waits for DM approval via LangGraph `interrupt()` before committing (any state-mutating CREATE/UPDATE).
+- **notify** - executes without a pre-commit gate; the DM sees it narratively (only the specific non-consequential UPDATE arguments carved out below).
 
-The tier is enforced by the `execute_tools` node using a **per-argument** registry (keyed by `(tool, argument-path)`), so only the tiered arguments of a tool are gated, not the whole tool. Notify results are delivered by the backend to the affected player channel(s) and carry a `message_id` + `session_id` for logging; full retraction (undo) is deferred to v2.
+**Baseline rule (by side-effect class).** Every state-mutating tool (the 9 CREATE/UPDATE tools) is `gated` by default. The 7 read-only / pure-compute tools are `auto`.
 
-## 3. Tool contracts
+- CREATE/UPDATE (all `gated`): `world.create`, `session.create`, `session.update`, `character.create`, `character.update`, `npc.create`, `npc.update`, `encounter.create`, `encounter.update`.
+- Read-only / pure-compute (all `auto`): `world.get`, `session.get`, `character.get`, `character.list`, `npc.get`, `encounter.get`, `dice.roll`.
 
-**Read-response envelope.** Reads return a single-object envelope so responses parse uniformly (see mcp-interface.md): single-entity reads wrap the entity (`{world: {...}}`, `{session: {...}}`, `{character: {...}}`, `{npc: {...}}`, `{encounter: {...}}`); list reads wrap a keyed array (`{worlds: [...]}`, `{sessions: [...]}`, `{characters: [...]}`, `{npcs: [...]}`). The bare entity names below (WorldState, CharacterSheet, ...) are the contents of the wrapped object, not the raw response.
+The tier is enforced by the `execute_tools` node using a **per-argument** registry (keyed by `(tool, argument-path)`), so only the tiered arguments of a tool are gated, not the whole tool. Per-argument carve-outs (the only `notify` tier in v1):
+
+- `character.update.updates.hp_current` and `encounter.update.participant_updates.<id>.hp_current` - `gated` when the resulting `hp_current <= down_threshold` (default 0, i.e. a PC/NPC going down or dead); a resulting `hp_current > down_threshold` stays `notify`. This makes the REFEREE rule "PC going down -> gated" implementable pre-execution, without a post-execution re-read.
+- `session.update.updates.title` and `session.update.updates.notes` - `notify` (non-consequential metadata).
+- All other fields of `character.update.updates`, `npc.update.updates`, `encounter.update.updates`, and `session.update.updates` - follow the `gated` baseline.
+
+Because every CREATE/UPDATE baseline is `gated`, no entity-creation or consequential UPDATE executes without a gate. `notify` only applies to the non-lethal HP changes and session metadata above. Notify results are delivered by the backend to the affected player channel(s) and carry a `message_id` + `session_id` for logging; full retraction (undo) is deferred to v2.
+
+## 3. Per-tool contracts
+
+> **Argument convention.** The engine tools take **flat, positional parameters** (FastMCP derives the schema from the Python type hints). The harness calls them with those flat parameters - not a nested `{ entity: {...} }` wrapper. Each entry lists the actual parameters, the return envelope, the error codes the tool can emit, and the approval tier. Every tool returns either a success dict or an `error_envelope` (`{error: {code, message, details}}`); no tool ever raises.
 
 ### world.create
-- When to use: at session start, before anything else. Establishes the chronicle.
-- Schema: `{ name: string (req), description: string (req), system?: string (default dnd5e), tags?: string[] }`
-- Returns: `{ world_id }`
-- Errors: INVALID_CHARACTER (blank name/description), INTERNAL_ERROR.
-- Tier: auto
+
+- **When to use:** Kickoff. Called once per world (one room = one world). The engine assigns the id.
+- **Arguments:** `name` (str, required, non-blank), `description` (str, required, non-blank), `system` (str, default `"dnd5e"`), `tags` (list[str] | None, optional).
+- **Return:** `{world_id, status: "created"}`. The stored entity (read via `world.get`) additionally carries `id, name, description, system, tags, created_at, updated_at`.
+- **Error handling:** returns `error_envelope` with `INVALID_CHARACTER` if `name`/`description` is blank.
+- **Approval tier:** `gated` (new world).
 
 ### world.get
-- When to use: when the DM needs full world state. Read-only.
-- Schema: `{ world_id: string (req) }`
-- Returns: `{ world: <WorldState> }`
-- Errors: WORLD_NOT_FOUND
-- Tier: auto
+
+- **When to use:** Read a world by id (context assembly, UI).
+- **Arguments:** `world_id` (str, required).
+- **Return:** `{world: {...entity...}}`.
+- **Error handling:** returns `error_envelope` with `WORLD_NOT_FOUND` if the id is missing.
+- **Approval tier:** `auto` (read).
 
 ### session.create
-- When to use: to start a session in a world (part of kickoff; section 5 of harness.md).
-- Schema: `{ world_id: string (req), title?: string }`
-- Returns: `{ session_id, world_id, status, started_at }` (no `title` in the return; the title is settable via session.update.)
-- Errors: WORLD_NOT_FOUND
-- Tier: auto
+
+- **When to use:** Kickoff. The DM starts a session in an existing world. Called once per session (a room may host several sessions over time, each in the same world).
+- **Arguments:** `world_id` (str, required - must reference an existing world, else `WORLD_NOT_FOUND`), `title` (str | None, optional).
+- **Return:** `{session_id, world_id, status: "active", started_at}`. The stored entity additionally carries `id, world_id, title, status, started_at, ended_at, characters[], events[], current_encounter_id, notes`.
+- **Error handling:** returns `error_envelope` (`WORLD_NOT_FOUND`, or `INTERNAL_ERROR`).
+- **Approval tier:** `gated` (new session; DM-initiated at kickoff).
 
 ### session.get
-- When to use: read session state + roster summary. Read-only. Feeds context every turn.
-- Schema: `{ session_id: string (req) }`
-- Returns: `{ session: <SessionState + roster summary> }`
-- Errors: SESSION_NOT_FOUND
-- Tier: auto
+
+- **When to use:** Read a session plus a roster summary (context assembly).
+- **Arguments:** `session_id` (str, required).
+- **Return:** `{session: {**entity, roster: [{id, name, class, level, hp}]}}`.
+- **Error handling:** returns `error_envelope` with `SESSION_NOT_FOUND` if the id is missing.
+- **Approval tier:** `auto` (read).
 
 ### session.update
-- When to use: change title/notes/status at closeout or mid-session.
-- Schema: `{ session_id: string (req), updates: { title?: string, notes?: string, status?: enum(active|paused|completed|archived)} }`
-- Returns: `{ session_id, status, updated_fields }`
-- Errors: SESSION_NOT_FOUND
-- Tier: notify
+
+- **When to use:** Mid-session. The DM updates session metadata (title, notes, status).
+- **Arguments:** `session_id` (str, required - must exist), `updates` (dict; accepted keys: `title`, `notes`, `status`; unknown keys ignored). `status` is a free-form advisory string (e.g. `active`, `paused`, `completed`, `archived`); the engine does NOT validate it against an enum.
+- **Return:** `{session_id, status: "updated", updated_fields: [...]}` (the fields that actually changed).
+- **Error handling:** returns `error_envelope` with `SESSION_NOT_FOUND` if the id is missing.
+- **Approval tier:** `gated` (consequential UPDATE). Per-argument: `updates.status` `gated` (session lifecycle change); `updates.title` / `updates.notes` `notify` (non-consequential metadata).
 
 ### character.create
-- When to use: a player creates a character (kickoff step 2). Picks class, generates stats, confirms.
-- Schema: `{ session_id: string (req), name: string (req), template?: string (optional; accepted but not resolved in v1), data?: { class?, race?, background?, ability_scores?, notes? } }`
-- Returns: `{ character_id }`
-- Errors: SESSION_NOT_FOUND, INVALID_CHARACTER
-- Tier: auto
+
+- **When to use:** Kickoff. A player creates a PC (see harness.md section 5).
+- **Arguments:** `session_id` (str, required - must exist), `name` (str, required, non-blank), `template` (str | None, optional; accepted but unused), `data` (dict | None, optional): `class`, `class_level`, `race`, `background`, `ability_scores`, `hp_current`, `hp_max`, `ac`, `initiative`, `speed`, `conditions`, `equipment`, `notes`.
+- **Return:** `{character_id, name, type: "player_character", status: "created"}`. The stored entity additionally carries the full frontmatter schema.
+- **Error handling:** returns `error_envelope` with `INVALID_CHARACTER` (blank name) or `SESSION_NOT_FOUND` (missing session).
+- **Approval tier:** `gated` (new PC).
 
 ### character.get
-- When to use: read a character sheet. Read-only.
-- Schema: `{ character_id: string (req) }`
-- Returns: `{ character: <CharacterSheet> }`
-- Errors: CHARACTER_NOT_FOUND
-- Tier: auto
+
+- **When to use:** Read a character sheet by id (context assembly).
+- **Arguments:** `character_id` (str, required).
+- **Return:** `{character: {...entity...}}`.
+- **Error handling:** returns `error_envelope` with `CHARACTER_NOT_FOUND` if the id is missing.
+- **Approval tier:** `auto` (read).
 
 ### character.update
-- When to use: change HP, ability scores, equipment, notes, experience. Handles rests/spells/equipment (no separate tools).
-- Schema: `{ character_id: string (req), updates: { hp_current?, hp_max?, ability_scores?, equipment?, notes? } }`
-  - `experience` is NOT a supported key. `character.update` is schema-closed (unknown keys are silently ignored), so an `experience` update is a no-op. XP / rest-experience is not tracked in v1.
-- Returns: `{ character_id, status, updated_fields }`
-- Errors: CHARACTER_NOT_FOUND, INVALID_CHARACTER
-- Tier: notify
+
+- **When to use:** Mid-session. The DM updates a PC (HP, notes, etc.).
+- **Arguments:** `character_id` (str, required - must exist), `updates` (dict; only keys already in the character schema are applied; unknown keys silently ignored). Writable keys: `hp_current`, `hp_max`, `ac`, `ability_scores`, `equipment`, `notes`, `class`, `class_level`, `race`, `background`, `initiative`, `speed`, `conditions`.
+- **Return:** `{character_id, status: "updated", updated_fields: [...]}`.
+- **Error handling:** returns `error_envelope` with `CHARACTER_NOT_FOUND` if the id is missing. (No name-blank check on update; `INVALID_CHARACTER` is raised by the create paths only.)
+- **Approval tier:** `gated` (consequential UPDATE). Per-argument: `updates.hp_current` `gated` when the resulting value is `<= down_threshold` (default 0, i.e. the PC going down/dead), `notify` otherwise; `hp_max`, `ac`, `ability_scores`, `equipment`, and the other fields `gated`; `notes` `notify`.
 
 ### character.list
-- When to use: compact roster (HP / status / level) at turn start. Read-only.
-- Schema: `{ session_id: string (req) }`
-- Returns: `{ characters: [ { id, name, class, level, hp } ] }`
-- Errors: SESSION_NOT_FOUND
-- Tier: auto
+
+- **When to use:** Any time the roster is needed (context assembly, UI).
+- **Arguments:** `session_id` (str | None, optional), `world_id` (str | None, optional), `type` (str | None, optional). All optional.
+- **Return:** `{characters: [{id, name, class, level, hp: "cur/max", status}]}` where `status` is `healthy` | `wounded` | `down`.
+- **Error handling:** returns `error_envelope` only on genuine engine failure (`INTERNAL_ERROR`); a failed sheet parse is skipped, not surfaced.
+- **Approval tier:** `auto` (read).
+
+**Scoping semantics (authoritative).** The engine always scans `characters/*.md` and, when `world_id` is provided, also `npcs/*.md`; it filters **only by `type`** - `session_id` and `world_id` select *directories*, not entity scopes. If both `session_id` and `world_id` are `None`, it returns an empty array (`{characters: []}`). So a bare call returns the full character directory, and `session_id` does NOT, by itself, scope the roster - document/consume this gap rather than relying on it.
 
 ### npc.create
-- When to use: a new NPC enters the scene. Every session has NPCs.
-- Schema: `{ world_id: string (req), session_id?: string, name: string (req), template?: string (optional; accepted but not resolved in v1), data?: { description?, role?, faction?, ability_scores?, notes? } }`
-- Returns: `{ npc_id }`
-- Errors: WORLD_NOT_FOUND, INVALID_CHARACTER (a blank/invalid NPC name raises INVALID_CHARACTER; there is no INVALID_NPC code.)
-- Tier: gated
+
+- **When to use:** Mid-session. The DM adds an NPC (see harness.md section 6).
+- **Arguments:** `world_id` (str, required - must exist), `session_id` (str | None, optional; if supplied must exist, else `SESSION_NOT_FOUND`), `name` (str, validated non-blank), `template` (str | None, optional; unused), `data` (dict | None, optional): `role`, `faction`, `description`, `hp_current`, `hp_max`, `ac`, `ability_scores`, `notes`.
+- **Return:** `{npc_id, name, status: "created"}`. The stored entity additionally carries the full frontmatter schema.
+- **Error handling:** returns `error_envelope` with `WORLD_NOT_FOUND` (missing world), `SESSION_NOT_FOUND` (supplied `session_id` missing), or `INVALID_CHARACTER` (blank name).
+- **Approval tier:** `gated` (new NPC).
 
 ### npc.get
-- When to use: read an NPC sheet. Read-only.
-- Schema: `{ npc_id: string (req) }`
-- Returns: `{ npc: <NPCSheet> }`
-- Errors: NPC_NOT_FOUND
-- Tier: auto
+
+- **When to use:** Read an NPC by id (context assembly).
+- **Arguments:** `npc_id` (str, required).
+- **Return:** `{npc: {...entity...}}`.
+- **Error handling:** returns `error_envelope` with `NPC_NOT_FOUND` if the id is missing.
+- **Approval tier:** `auto` (read).
 
 ### npc.update
-- When to use: change NPC HP/description/notes.
-- Schema: `{ npc_id: string (req), updates: { description?, hp_current?, notes? } }`
-- Returns: `{ npc_id, status, updated_fields }`
-- Errors: NPC_NOT_FOUND
-- Tier: notify
+
+- **When to use:** Mid-session. The DM updates an NPC (HP, notes, etc.).
+- **Arguments:** `npc_id` (str, required - must exist), `updates` (dict; only keys present in the loaded NPC entity are applied; unknown keys skipped).
+- **Return:** `{npc_id, status: "updated", updated_fields: [...]}`.
+- **Error handling:** returns `error_envelope` with `NPC_NOT_FOUND` if the id is missing.
+- **Approval tier:** `gated` (consequential UPDATE). Per-argument: `updates.hp_current` `gated` when the resulting value is `<= down_threshold` (default 0), `notify` otherwise; `hp_max`, `ac`, `ability_scores`, `equipment`, and the other fields `gated`; `notes` `notify`.
 
 ### encounter.create
-- When to use: start a combat/social/investigation/exploration encounter. Minimal wrapper (participants/type/location).
-- Schema: `{ session_id: string (req), name: string (req), type: enum(combat|social|investigation|exploration) (req), location: string (req), participants?: { player_characters?: string[], hostile?: string[], neutral?: string[] } }`
-- Returns: `{ encounter_id, name, type, status }`
-- Errors: SESSION_NOT_FOUND
-- Tier: gated
+
+- **When to use:** Mid-session. The DM starts an encounter.
+- **Arguments:** `session_id` (str, required - must exist), `name` (str, required, non-blank), `type` (str, required - one of `combat` | `social` | `investigation` | `exploration`), `location` (str, required), `participants` (dict | None, optional; normalized so `player_characters`, `hostile`, `neutral` arrays always exist).
+- **Return:** `{encounter_id, name, type, status: "active"}`. The stored entity additionally carries `id, session_id, name, type, status, location, participants, participant_state{}, rounds[], started_at, ended_at`.
+- **Error handling:** returns `error_envelope` with `SESSION_NOT_FOUND` (missing session), `INVALID_CHARACTER` (blank name), or `INVALID_ENCOUNTER_TYPE` (bad enum).
+- **Approval tier:** `gated` (new encounter).
 
 ### encounter.get
-- When to use: read participant HP/status + outcome (initiative is a participant field; turn order / round-by-round state deferred to v2). Read-only. Feeds context every turn.
-- Schema: `{ encounter_id: string (req) }`
-- Returns: `{ encounter: <EncounterState> }`
-- Errors: ENCOUNTER_NOT_FOUND
-- Tier: auto
+
+- **When to use:** Read an encounter plus its outcome snapshot (context assembly).
+- **Arguments:** `encounter_id` (str, required).
+- **Return:** `{encounter: {**entity, outcome}}`.
+- **Error handling:** returns `error_envelope` with `ENCOUNTER_NOT_FOUND` if the id is missing.
+- **Approval tier:** `auto` (read).
 
 ### encounter.update
-- When to use: update participant combat fields (HP/ac/speed/initiative/conditions) or end the encounter.
-- Schema: `{ encounter_id: string (req), participant_updates?: { [actor_id]: { hp_current?, hp_max?, ac?, speed?, initiative?, conditions? } }, status?: enum(active|completed|aborted) }`
-- Returns: `{ encounter_id, status }`. The engine also returns `current_round: 0` as a constant; round/turn-order tracking is NOT modeled in v1 (deferred to v2), so that field is not meaningful.
-- Errors: ENCOUNTER_NOT_FOUND
-- Tier: gated (encounter end) / notify (HP updates)
+
+- **When to use:** Mid-session. The DM updates an encounter's participant combat fields and/or status.
+- **Arguments:** `encounter_id` (str, required - must exist), `participant_updates` (dict | None, optional; flat `{actor_id: {fields}}` merged into `participant_state`), `status` (str | None, optional; `completed` / `aborted` closes the encounter and appends `encounter_ended`).
+- **Return:** `{encounter_id, status, current_round: 0}`.
+- **Error handling:** returns `error_envelope` with `ENCOUNTER_NOT_FOUND` if the id is missing.
+- **Approval tier:** `gated` (consequential UPDATE). Per-argument: `participant_updates.<id>.hp_current` `gated` when the resulting value is `<= down_threshold` (default 0), `notify` otherwise; `status` `gated` (encounter end); `participant_updates.hp_max` / `ac`, and the other fields `gated`.
 
 ### dice.roll
-- When to use: any check, save, attack, damage roll. The most frequent tool.
-- Schema: `{ expression: string (req), modifiers?: { flat?: int, advantage?: bool, disadvantage?: bool }, label?: string }`
-- Returns: `{ expression, rolls[], modifiers, total, breakdown }`
-- Supported: NdX +/- N, advantage/disadvantage. Crits (auto 20/1) are NOT implemented in v1 (the engine applies advantage/disadvantage to a single d20 only); 4d6dl1/dh1 deferred.
-- Label: `label?` is accepted for a uniform tool signature but is IGNORED by the engine (not recorded, not correlated in narration).
-- Determinism: stateless and NON-replayable. `dice.roll` takes no seed (it uses the engine's global RNG) and emits NO event, so the seed is never recorded and no dice event exists. A redriven roll after a crash therefore produces a DIFFERENT value and cannot be audited from the log. The engine is state-deterministic for state operations, but dice is neither seeded nor recorded (m3).
-- Errors: INVALID_DICE_EXPRESSION
-- Tier: auto
 
-## 4. Return & error convention
-
-All tools return structured JSON. Errors follow the codes in mcp-interface.md (WORLD_NOT_FOUND, SESSION_NOT_FOUND, CHARACTER_NOT_FOUND, NPC_NOT_FOUND, ENCOUNTER_NOT_FOUND, INVALID_DICE_EXPRESSION, INVALID_CHARACTER, TEMPLATE_NOT_FOUND, SESSION_REQUIRED, WORLD_REQUIRED, INTERNAL_ERROR). The harness treats a tool error as a loop event: record it, narrate the failure to the player, and continue.
-
-## 5. Open questions (for v1 design)
-
-- Which fields belong in the "public" read-only view for other players? Resolved. The canonical public-field list is defined in data-model.md (public: name, class, class_level, hp_current, hp_max, ac, speed, conditions, ability_scores; denylist: notes, secret equipment items, private flags; NPC: public name/stats/ac, denylist notes/faction secrets). This list is authoritative (m11).
-- Do we need batch tools (e.g. apply damage to all PCs at once)? Probably not for v1 single-room.
-- Should `dice.roll` carry a session-scoped label so results can be correlated in narration? Resolved. The label is accepted for signature uniformity but ignored by the engine (no narration correlation in v1).
+- **When to use:** Any time a roll is needed (context assembly, player actions). Pure-compute; no session argument.
+- **Arguments:** `expression` (str, required, e.g. `"2d6+3"`), `modifiers` (dict | None, optional; `flat`, `advantage`, `disadvantage`), `label` (str | None, optional; accepted for uniformity, unused).
+- **Return:** `{expression, rolls, modifiers, total, breakdown}`.
+- **Error handling:** returns `error_envelope` with `INVALID_DICE_EXPRESSION` (bad expression) or `INTERNAL_ERROR`.
+- **Approval tier:** `auto` (pure-compute).
