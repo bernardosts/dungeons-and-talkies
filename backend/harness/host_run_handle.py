@@ -11,9 +11,9 @@ primitives (abort, cancel, turn_graph, turn_bookkeeping). ASCII only. Modern typ
 
 from __future__ import annotations
 
-from typing import Awaitable
+from collections.abc import Awaitable
 
-import backend.harness.abort as abort
+from backend.harness import abort
 from backend.harness.cancel import RunHandle, RunState
 from backend.harness.turn_bookkeeping import TurnBookkeeping
 
@@ -29,8 +29,13 @@ class HostRunHandle(RunHandle):
         """Return the dispatcher-owned state of the in-flight run."""
         return self._dispatcher.run_state_for(self._room_id)
 
-    def request_cancel(self, control) -> None:
-        """Cooperative cancellation request: let the run drain, then stop."""
+    def request_cancel(self, control=None) -> None:
+        """Cooperative cancellation request: let the run drain, then stop.
+
+        Resolves the in-flight RunControl from the dispatcher when none is passed (the
+        cancel handler calls this with no control); the host owns the control."""
+        if control is None:
+            control = self._dispatcher.control_for(self._room_id)
         control.request_drain("cancel")
 
     def hard_cancel(self, task) -> None:

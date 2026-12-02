@@ -1,0 +1,215 @@
+"""HarnessDispatcher skeleton (Unit H2 - feature/unit-host-dispatcher): the per-room turn-graph host.
+
+Owns the per-room run state and exposes thin primitive accessors that HostRunHandle resolves.
+Imports stdlib + langgraph + harness primitives (abort, cancel, turn_graph, turn_bookkeeping)
++ ROOM_MANAGER. ASCII only. Modern type syntax. No emoji/arrows/box-drawing anywhere."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from langgraph.errors import GraphDrained, GraphRecursionError
+from langgraph.runtime import RunControl
+
+from backend.harness.cancel import ROOM_MANAGER, RunState, handle_cancel
+from backend.harness.host_run_handle import HostRunHandle
+from backend.harness.turn_bookkeeping import TurnBookkeeping, make_turn_bookkeeping
+from backend.harness.turn_graph import build_graph
+
+logger = logging.getLogger(__name__)
+
+
+class HarnessDispatcher:
+    """Turn-graph host for one room: owns run state and exposes primitive accessors."""
+
+    def __init__(
+        self,
+        engine: object,
+        adapter: object,
+        tiers: dict[str, object],
+        saver: object,
+    ) -> None:
+        self._engine = engine
+        self._adapter = adapter
+        self._tiers = tiers
+        self._saver = saver
+        # Build the graph ONCE and reuse it; one graph drives many turns per room.
+        deps: dict[str, object] = {
+            "engine": engine,
+            "adapter": adapter,
+            "tiers": tiers,
+            "tools": [],
+            "checkpoint": saver,
+        }
+        self._graph = build_graph(deps)
+        # Per-room state (all dicts keyed by room_id).
+        self._run_state: dict[str, RunState] = {}
+        # In-flight RunControl per room (cancel case-(b) cooperative-drain seam).
+        self._controls: dict[str, RunControl] = {}
+        self._configs: dict[str, dict[str, object]] = {}
+        self._turn_seqs: dict[str, int] = {}
+        self._books: dict[str, TurnBookkeeping] = {}
+        self._decision_waiters: dict[str, asyncio.Future[dict[str, object] | None]] = {}
+        # Reaper timeout (seconds): a gate held past this is abandoned (declined).
+        self._reaper_timeout = 30.0
+
+    # --------------------------------------------------------------------------- #
+    # Primitive accessors (HostRunHandle resolves these through the dispatcher)
+    # --------------------------------------------------------------------------- #
+    def run_state_for(self, room_id: str) -> RunState:
+        """Return the dispatcher-owned run state of one room."""
+        return self._run_state.get(room_id, RunState.IDLE)
+
+    def config_for(self, room_id: str) -> dict[str, object]:
+        """Return the langgraph-compatible graph config for a room
+        ({"configurable": {"thread_id": ...}}). Read-only accessor."""
+        return self._configs[room_id]
+
+    def control_for(self, room_id: str) -> RunControl:
+        """Return the in-flight RunControl for a room (cancel case-(b) drain seam)."""
+        return self._controls[room_id]
+
+    def turn_seq_for(self, room_id: str) -> int:
+        """Return the monotonic turn sequence for the in-flight run."""
+        return self._turn_seqs.get(room_id, 0)
+
+    def book_for(self, room_id: str) -> TurnBookkeeping:
+        """Return the turn bookkeeping for the run's turn."""
+        return self._books[room_id]
+
+    @property
+    def graph(self) -> object:
+        """Return the compiled turn graph."""
+        return self._graph
+
+
+    async def run_turn(self, room_id: str) -> None:
+        """Run one turn for a room, then any turns queued while it was running.
+
+        Single-invocation invariant via ROOM_MANAGER.begin_turn/end_turn: if the room is
+        busy when called, the trigger is queued and this call returns (no drop). Otherwise
+        the run holds the lock for the whole turn (including any interrupt/resume cycle),
+        then loops to drain the queue. The lock is ALWAYS released in the finally even on
+        failure or cancel, so a cancel from another coroutine observes the room released."""
+        while True:
+            if not ROOM_MANAGER.begin_turn(room_id):
+                # Room busy: do NOT drop the trigger; queue it for when the lock frees.
+                ROOM_MANAGER.enqueue_run_turn(room_id, room_id)
+                return
+            try:
+                state = self._fresh_state(room_id)
+                await self._run_until_complete(room_id, state)
+            finally:
+                # Reached after the run loop returns (normal, drain, or hard stop).
+                ROOM_MANAGER.end_turn(room_id)
+            token = ROOM_MANAGER.pop_queued_run_turn(room_id)
+            if token is None:
+                return
+
+    async def _run_until_complete(self, room_id: str, initial_state: dict[str, object]) -> RunState:
+        """Drive one turn through the compiled graph. Returns the dispatcher-owned run state."""
+        # Per-turn initialization: unique thread_id (checkpoint isolation), bookkeeping, control.
+        seq = self._turn_seqs.get(room_id, 0) + 1
+        self._turn_seqs[room_id] = seq
+        self._configs[room_id] = {"configurable": {"thread_id": f"room-{room_id}-turn-{seq}"}}
+        self._books[room_id] = make_turn_bookkeeping(seq)
+        control = RunControl()
+        self._controls[room_id] = control
+        self._run_state[room_id] = RunState.RUNNING
+        state: dict[str, object] | None = initial_state
+        while True:
+            task = asyncio.create_task(
+                self._graph.ainvoke(state, config=self._configs[room_id], control=control)
+            )
+            try:
+                state = await task
+            except GraphDrained:
+                # Cooperative drain (cancel case-b): run stops at a super-step boundary.
+                self._run_state[room_id] = RunState.IDLE
+                return
+            except GraphRecursionError:
+                # Hard stop: max_iterations exceeded (request-lifecycle.md section 12).
+                self._run_state[room_id] = RunState.IDLE
+                return  # published / done
+            interrupts = state.get("__interrupt__") or []  # interrupt-HELD pattern (no raise)
+            if not interrupts:
+                self._run_state[room_id] = RunState.IDLE
+                return  # published / done
+            # Gate open: interrupt is HELD; park and wait for the DM decision (reaped on timeout).
+            self._run_state[room_id] = RunState.PAUSED_AT_GATE
+            decision = await self._wait_for_decision(room_id)
+            await self._graph.aupdate_state(
+                self._configs[room_id],
+                {"__interrupt__": True, "dm_decision": decision},
+                as_node="await_dm_decision",
+            )
+            state = None
+            # Loop resumes: ainvoke(None, config, control=control) continues at apply_dm_decision.
+
+    def _fresh_state(self, room_id: str) -> dict[str, object]:
+        """Seed one turn's initial graph state from the room machine + flushed round lines."""
+        session = ROOM_MANAGER.get_room(room_id)
+        return {
+            "room_id": room_id,
+            "phase": session.phase.value,
+            "session_id": session.session_id,
+            "world_id": session.world_id,
+            "turn_actor": None,
+            "objective": "",
+            "context": {},
+            "last_response": {},
+            "response_tools": [],
+            "tool_results": [],
+            "pending_approvals": [],
+            "narration": [],
+            "roster": [],
+            "encounter": None,
+            "recent_chat": ROOM_MANAGER.flush_buffer(room_id),
+            "recent_events": [],
+            "dm_instruction": "",
+            "dm_decision": None,
+            "done": False,
+            "__canceled__": False,
+            "turn_count": 0,
+            "incremental_summary": "",
+        }
+
+    def set_room_decision(self, room_id: str, decision: dict[str, object]) -> None:
+        """Resolve a held DM decision (host-design.md section 3.6). No-op if no gate is open."""
+        waiter = self._decision_waiters.get(room_id)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(decision)
+            self._decision_waiters.pop(room_id, None)
+
+    async def _wait_for_decision(self, room_id: str) -> dict[str, object]:
+        """Park the turn at a gate; resolve via the DM decision or a reaper auto-decline."""
+        loop = asyncio.get_event_loop()
+        future = loop.create_future()
+        self._decision_waiters[room_id] = future
+        try:
+            return await asyncio.wait_for(future, timeout=self._reaper_timeout)
+        except TimeoutError:
+            # Reaper (host-design.md section 3.7): DM too slow; auto-decline so a dead turn
+            # cannot hold the room lock open forever.
+            return {"action": "decline", "approval_id": None}
+        finally:
+            self._decision_waiters.pop(room_id, None)
+
+    async def on_cancel(self, room_id: str) -> object:
+        """Cancel one room's in-flight turn via HostRunHandle + handle_cancel."""
+        # Ensure bookkeeping/seq exist defensively (set by _run_until_complete for a live run).
+        self._turn_seqs.setdefault(room_id, 0)
+        self._books.setdefault(room_id, make_turn_bookkeeping(self._turn_seqs[room_id]))
+        handle = HostRunHandle(self, room_id)
+        # Run the cancel FIRST: it writes __canceled__ (case-a) / drains (case-b) and releases
+        # the lock. Only after does resolving the parked waiter resume the loop with the marker
+        # already present in the checkpoint.
+        outcome = await handle_cancel(room_id, handle)
+        future = self._decision_waiters.get(room_id)
+        if future is not None and not future.done():
+            future.set_result({"action": "decline", "approval_id": None})
+        return outcome
+
+__all__ = ["HarnessDispatcher"]
+
