@@ -19,16 +19,30 @@ Folder `mvp/` holds the scoped deliverables for the first version. Each is a sel
 | File | Status | Purpose |
 |------|--------|---------|
 | [scope.md](mvp/scope.md) | LOCKED | Engine MVP: the 16-tool vertical slice (world/session/character/NPC + minimal encounter + dice), in/out of scope, and the model-discipline risk it mitigates. This is the deliverable the harness drives against. |
-| [harness.md](mvp/harness.md) | IN DESIGN | Interface MVP: the chat app (registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility). This is what drives the engine. |
-| [system-overview.md](mvp/system-overview.md) | IN DESIGN | High-level architecture of the whole MVP: the three pieces (engine, backend+harness, frontend), the harness/engine boundary, the bounded LLM loop, transport/process model, and safety constraints. Read this to see how all pieces fit together. |
+| [harness.md](mvp/harness.md) | LOCKED | Interface/harness MVP: the chat app contract (registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility) plus the frontend <-> backend wire contract. This is what drives the engine. |
+| [system-overview.md](mvp/system-overview.md) | LOCKED | High-level architecture of the whole MVP: the three pieces (engine, backend+harness, frontend), the harness/engine boundary, the bounded LLM loop, transport/process model, and safety constraints. Read this to see how all pieces fit together. |
 
 ### Harness Implementation Specs
 
+Design specs that provide raw material for coding the harness. Status reflects implementation progress against these specs.
+
 | File | Status | Purpose |
 |------|--------|---------|
-| [prompt-strategy.md](mvp/prompt-strategy.md) | IN DESIGN | The configurable system prompt (role, tool-vs-narration discipline, few-shot flow, output envelope). Prompt-as-data: approaches (strict/balanced/guided) selectable via config with hot-reload, so you can test driving strategies without code changes. |
-| [tool-contract.md](mvp/tool-contract.md) | IN DESIGN | Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges mcp-interface.md to executable tool calling. |
-| [langgraph-design.md](mvp/langgraph-design.md) | IN DESIGN | The graph itself: shared State schema (with reducers), nodes, conditional edges, the loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready. |
+| [prompt-strategy.md](mvp/prompt-strategy.md) | NOT IMPLEMENTED | The configurable system prompt (role, tool-vs-narration discipline, few-shot flow, output envelope). Prompt-as-data: approaches (strict/balanced/guided) selectable via config with hot-reload, so you can test driving strategies without code changes. System-prompt wiring lives in `backend/harness/turn_graph.py`; config-selectable approaches are pending per the doc's open v1 questions. |
+| [tool-contract.md](mvp/tool-contract.md) | PARTIAL | Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges mcp-interface.md to executable tool calling. Approval tiers are implemented in `backend/harness/tiers.py`; per-tool JSON schema and binding in the graph follow this spec. |
+| [langgraph-design.md](mvp/langgraph-design.md) | IMPLEMENTED | The graph itself: shared State schema (with reducers), nodes, conditional edges, the loop topology, and the DM-approval/interrupt flow. Implemented as `backend/harness/turn_graph.py`. Closes the harness design with all raw material ready. |
+
+## Implementation Status
+
+| Piece | Status | Where |
+|-------|--------|-------|
+| Engine (MCP server) | COMPLETE | branch `feature/mcp-engine-v1`, merged at `0f57b3a`; 16 v1 tools, state machine + persistence + event log, stdio transport. |
+| Backend state machine (Units 1-2) | COMPLETE | `backend/room_session.py`, `backend/turn_buffer.py`, ... |
+| Wire layer (Unit 3, WS/SSE) | COMPLETE | `backend/wire/` (`dispatch.py`, `ws_transport.py`, `sse_transport.py`, ...). |
+| Harness loop (Unit 4) | COMPLETE | `backend/harness/turn_graph.py` plus checkpoint store, LLM adapter, and tiers. |
+| Mid-turn CANCEL flow (Unit 5) | COMPLETE | `backend/harness/turn_bookkeeping.py`, `abort.py`, `cancel.py`, and the `__canceled__` terminal routing in `turn_graph.should_continue`. |
+| Host / dispatcher (Unit 6 / H2) | COMPLETE | `backend/harness/dispatcher.py` plus `host_run_handle.py`. Merged at `cf8a7ca`. |
+| Frontend (chat app) | PENDING | per `docs/mvp/harness.md`; only a stub README exists under `frontend/`. |
 
 ## Adversarial Review
 
@@ -38,7 +52,9 @@ Folder `mvp/` holds the scoped deliverables for the first version. Each is a sel
 
 ## Status
 
-- Design phase: complete. No code written yet.
-- Engine MVP scope: locked in `docs/mvp/scope.md`.
-- Harness (Telegram/local chat app): in design; see `docs/mvp/harness.md`.
-- System overview (engine + harness + frontend): in design; see `docs/mvp/system-overview.md`.
+- Design phase: complete.
+- Engine: implemented and merged (`0f57b3a`); 16 v1 tools, state machine + persistence + event log, stdio transport.
+- Harness: built from scratch in ordered Units (1-6), all merged to `master` at `cf8a7ca`. The LangGraph loop, mid-turn cancel flow, and host dispatcher are complete.
+- Wire layer (WebSocket/SSE): complete.
+- Frontend (chat app): pending -- comes last. See `docs/mvp/harness.md`.
+- Full suite green (319 passed), ruff clean, ASCII clean. See `CONTINUATION_PROMPT.md` for per-unit history and the next immediate step.

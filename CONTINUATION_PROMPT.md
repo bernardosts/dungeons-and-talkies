@@ -49,31 +49,35 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **scope.md** - LOCKED. Engine MVP: the 16-tool vertical slice (world/session/character/NPC + minimal encounter + dice). In/out of scope, and the model-discipline risk it mitigates. This is the deliverable the harness drives against.
 
 ### Harness / interface
-- **harness.md** - IN DESIGN. Interface MVP: the chat app (registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility). This is what drives the engine.
-- **system-overview.md** - IN DESIGN. High-level architecture of all three pieces, harness/engine boundary, bounded LLM loop, transport/process model, safety constraints. Read this to see how all pieces fit together.
+- **harness.md** - LOCKED. Interface/harness MVP: the chat app (registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility). This is what drives the engine.
+- **system-overview.md** - LOCKED. High-level architecture of all three pieces (architecture is LOCKED), harness/engine boundary, bounded LLM loop, transport/process model, safety constraints. Read this to see how all pieces fit together.
 
 ### Harness implementation specs (raw material for coding)
 - **prompt-strategy.md** - The configurable system prompt (role, tool-vs-narration discipline, few-shot flow, output envelope). Prompt-as-data: approaches (strict/balanced/guided) selectable via config with hot-reload, so driving strategies can be tested without code changes.
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Status: engine done; wire layer, harness, and mid-turn CANCEL flow all complete
+## Status: engine done; wire layer, harness loop, CANCEL flow, and host/dispatcher all complete
 
 The engine (MCP server) is complete (see above). The backend has been built from
-scratch in ordered Units (see `CONTINUATION_PROMPT.md` history):
+scratch in ordered Units, all merged to `master` (current HEAD `d94b022`):
 
 - **Unit 1 (shared helpers)** and **Unit 2 (state machine: room/session/turn-buffer)** - DONE, committed, reviewed.
 - **Unit 3 (wire layer - WebSocket/SSE)** - DONE, committed (U3-1..U3-6), reviewed PASS-WITH-FIXES. Wire layer complete.
 - **Unit 4 (LangGraph harness loop)** - DONE, merged to `master` at `77735ba`.
   - **U4-1..U4-4** (`backend/harness/turn_graph.py`, checkpoint store, LLM adapter, tiers) - implemented, reviewed, committed.
-- **Unit 5 (mid-turn CANCEL flow)** - DONE, on branch `feature/u5-4-routing` (unpushed), reviewed twice.
+- **Unit 5 (mid-turn CANCEL flow)** - DONE, merged to `master` at `cf8a7ca` (was on branch `feature/u5-4-routing`), reviewed twice.
   - **U5-1** TurnBookkeeping (`backend/harness/turn_bookkeeping.py`) - tracks canceled/non-replayable turn seqs per room.
   - **U5-2** abort seams (`backend/harness/abort.py`) - cooperative `request_drain` + gate-pause `async mark_canceled`.
   - **U5-3** cancel orchestration (`backend/harness/cancel.py` `handle_cancel`) - dispatches on the dispatcher-owned run_state enum (RUNNING / PAUSED_AT_GATE / IDLE); marks the turn non-replayable BEFORE releasing the room lock.
   - **U5-4** `__canceled__` terminal routing in `turn_graph.should_continue` - an abandoned graph routes to END and cannot be resurrected by a reaper/stray resume.
   - A BLOCKER found in adversarial review (cancel called `clear_completed` after `mark_aborted`, evicting the aborted seq and leaving the turn replayable) was fixed; a focused re-review confirmed RESOLVED with no regression.
 
-The remaining work is closing the CANCEL flow's **host integration** (dispatcher wiring, case-(b) real run handle, fresh_state re-seed anchor) -- which the design doc leaves as a documented contract rather than code -- first, then the **frontend** (per `docs/harness.md`) last.
+- **Unit 6 / Host dispatcher (H2)** - DONE, merged to `master` at `cf8a7ca`.
+  - **HarnessDispatcher** (`backend/harness/dispatcher.py`) - owns the host lifecycle over the compiled turn graph: room turn locks (begin/end in finally), per-turn bookkeeping + control, interrupt-resume via RunControl drain, reaper auto-decline on stuck gates, and cooperative cancel.
+  - **HostRunHandle** (`backend/harness/host_run_handle.py`) - maps the dispatcher-owned RunState (RUNNING / PAUSED_AT_GATE / IDLE) into the cancel contract: `request_cancel` drains an active graph, `hard_cancel` cancels the task, `mark_canceled` sets the `__canceled__` terminal marker.
+
+Only the **frontend** (per `docs/mvp/harness.md`) remains.
 
 ## What Was Done Just Now
 
@@ -86,27 +90,27 @@ Adversarially reviewed the complete Unit 5 mid-turn CANCEL flow and closed every
 
 ## Next Session Focus (NEXT SESSION)
 
-The decision is locked: **finish the CANCEL flow's host integration entirely before touching the frontend.** The frontend comes last -- only after host integration is complete.
+The decision is locked: **build the frontend last.** The frontend comes after every
+backend piece -- including the host dispatcher, which is now complete.
 
-**What "host" means here:** the not-yet-existent **host/dispatcher unit** in the backend -- it does NOT exist in code today. `backend/wire/dispatch.py` only routes a message to a `DispatchAction` (e.g. `CANCEL`, `RUN_TURN`) and returns a `RouteResult`; it has no consumer, and nothing runs the harness graph yet. Building this host/dispatcher unit *is* the host-integration step -- there is no pre-existing host to wire into. It implements the request lifecycle from `request-lifecycle.md` section 5 (`acquire_lock -> fresh_state -> run_until_complete -> release_lock`, plus resume/reaper) and owns the live run handle.
+Host integration is DONE (merged at `cf8a7ca`): `backend/harness/dispatcher.py`
+(`HarnessDispatcher`) implements the request lifecycle from `request-lifecycle.md`
+section 5 (`acquire_lock -> fresh_state -> run_until_complete -> release_lock`, plus
+resume/reaper), owns the live run handle, and wires `DispatchAction.CANCEL` to
+`handle_cancel(room_id, run_handle)`. `HostRunHandle` maps the dispatcher-owned
+`RunState` into the cancel contract (drain / task.cancel / `__canceled__`).
 
-Host integration (documented contract in `docs/mvp/cancel-flow.md` section 10) means:
+**Frontend** (per `docs/mvp/harness.md`) is next and is the only remaining work:
+registration/identity, room model, session-kickoff states, event loop, context
+payload, approval tiers, DM steer channel, narration layer, character visibility.
 
-- Wire `DispatchAction.CANCEL` -> `handle_cancel(room_id, run_handle)` in the real dispatcher, with a real `RunHandle` whose `run_state()` returns the dispatcher-owned `RunState`, whose `mark_canceled(config)` sets the `__canceled__` terminal marker (case a, gate-pause), and whose `request_cancel()` drains an actively-running graph (case b).
-- Seed a fresh checkpoint (`fresh_state`) as the anchor for a canceled run so a reaper never resurrects it.
+It follows the localdev pipeline (implement -> self-test -> independent read-only
+adversarial review -> commit). Before coding, run an **adversarial review** of
+`docs/mvp/harness.md` against the engine's actual 16-tool surface and real session
+needs, surfacing gaps, inconsistencies, and risks (one file/aspect at a time).
 
-Frontend (per `docs/harness.md`) is deferred until host integration is complete: registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility.
-
-Both follow the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit).
-
-### CANCEL flow host integration (documented contract, not yet coded)
-The Unit 5 implementation is a self-contained harness seam; the host dispatcher wiring is intentionally left as a documented contract in `docs/mvp/cancel-flow.md` (section 10). Closing it means:
-
-- Wiring `DispatchAction.CANCEL` -> `handle_cancel(room_id, run_handle)` in the real dispatcher, with a real `RunHandle` whose `run_state()` returns the dispatcher-owned `RunState`, whose `mark_canceled(config)` sets the `__canceled__` terminal marker (case a, gate-pause), and whose `request_cancel()` drains an actively-running graph (case b).
-- Seeding a fresh checkpoint (`fresh_state`) as the anchor for a canceled run so a reaper never resurrects it.
-
-### Frontend (pending)
-The chat app per `docs/harness.md`: registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility.
+### Frontend (the remaining work)
+The chat app per `docs/mvp/harness.md`: registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility. The host dispatcher that it will drive is already complete (see above).
 
 Before coding, run an **adversarial review** of the relevant design docs against the engine's actual 16-tool surface and real session needs, surfacing gaps, inconsistencies, and risks (one file/aspect at a time).
 
@@ -115,4 +119,4 @@ Before coding, run an **adversarial review** of the relevant design docs against
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `33aab9e` (Unit 5 mid-turn CANCEL flow complete: U5-1..U5-4 on branch `feature/u5-4-routing`, unpushed; B1 non-replayable BLOCKER fixed; full suite 305 passed). `master` at `77735ba` (Unit 4 harness merged).
+- Latest commit at time of handoff: `d94b022` (docs: AGENTS.md reviewer-source + MVP status). `master` at `cf8a7ca` (Unit 6 host/dispatcher H2 merged: HarnessDispatcher + HostRunHandle; full suite 319 passed).
