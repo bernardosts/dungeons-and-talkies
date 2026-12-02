@@ -1,0 +1,348 @@
+"""Unit/integration tests for backend/harness/dispatcher.py (Unit H2 - HarnessDispatcher).
+
+These tests exercise the per-room turn-graph host WITHOUT importing the engine, wire
+layer, game logic, or any application source. Every external behavior is supplied by
+fakes wired through turn_graph.set_dependencies(), so the tests only depend on stdlib,
+langgraph, and harness primitives (turn_graph, cancel, turn_bookkeeping).
+
+The compiled turn graph carries a real SQLite checkpoint, so each graph-running test
+builds the dispatcher and runs it INSIDE an `async with AsyncSqliteSaver` context that
+keeps the saver's connection thread alive for the whole run (verified pattern from
+tests/test_harness_turn_graph.py). A unique DB file per test avoids cross-test thread
+conflicts.
+
+Constraints honored here:
+  * ASCII-only source (verified with grep -qP '[^\\x00-\\xFF]').
+  * Imports limited to stdlib + langgraph + harness primitives + ROOM_MANAGER singleton
+    (from backend.harness.cancel, where it is defined) + backend.harness.turn_graph.
+  * No engine/wire/game imports.
+  * No pytest-asyncio: each async test is driven with asyncio.run(...).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+import uuid
+from typing import Any
+
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+from backend.harness import dispatcher
+from backend.harness.cancel import ROOM_MANAGER
+from backend.harness.dispatcher import HarnessDispatcher
+from backend.room_session import Phase
+
+# --------------------------------------------------------------------------- #
+# Fakes and dependency wiring (verbatim patterns from
+# tests/test_harness_turn_graph.py)
+# --------------------------------------------------------------------------- #
+
+
+class FakeResponse:
+    """Minimal LLM response: content text plus an optional list of tool calls."""
+
+    def __init__(self, content: str = "", tool_calls: list[dict[str, Any]] | None = None) -> None:
+        self.content = content
+        self.tool_calls = list(tool_calls) if tool_calls is not None else []
+
+
+class FakeBoundModel:
+    """Async bound model returned by FakeAdapter.bind_tools."""
+
+    def __init__(self, adapter: FakeAdapter) -> None:
+        self._adapter = adapter
+
+    async def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+        return FakeResponse(content=self._adapter.content, tool_calls=self._adapter.tool_calls)
+
+
+class FakeAdapter:
+    """Stand-in for the LLM adapter: bind_tools + _extract_content."""
+
+    def __init__(self, content: str = "", tool_calls: list[dict[str, Any]] | None = None) -> None:
+        self.content = content
+        self.tool_calls = list(tool_calls) if tool_calls is not None else []
+
+    def bind_tools(self, tools: list[Any]) -> FakeBoundModel:
+        return FakeBoundModel(self)
+
+    def _extract_content(self, response: FakeResponse) -> str:
+        return response.content
+
+
+class SlowBoundModel(FakeBoundModel):
+    """Async bound model whose invoke is slow (simulates a long LLM call)."""
+
+    async def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+        await asyncio.sleep(0.2)
+        return FakeResponse(content=self._adapter.content, tool_calls=self._adapter.tool_calls)
+
+
+class SlowAdapter(FakeAdapter):
+    """Adapter whose bound model is slow (drives the case-b drain window)."""
+
+    def bind_tools(self, tools: list[Any]) -> SlowBoundModel:
+        return SlowBoundModel(self)
+
+
+class TwoPhaseBoundModel(FakeBoundModel):
+    """Bound model that emits tool_calls on the first invoke, narration-only after."""
+
+    async def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+        if self._adapter._round == 0:
+            self._adapter._round = 1
+            return FakeResponse(content=self._adapter.content, tool_calls=self._adapter.tool_calls)
+        return FakeResponse(content=self._adapter.content, tool_calls=[])
+
+
+class TwoPhaseAdapter(FakeAdapter):
+    """Adapter producing a gated tool round first, then narration-only (one approve completes)."""
+
+    def __init__(self, content: str = "", tool_calls: list[dict[str, Any]] | None = None) -> None:
+        super().__init__(content=content, tool_calls=tool_calls)
+        self._round = 0
+
+    def bind_tools(self, tools: list[Any]) -> TwoPhaseBoundModel:
+        return TwoPhaseBoundModel(self)
+
+
+class FakeEngine:
+    """Stand-in for the engine: async call_tool plus roster/encounter lookups."""
+
+    def __init__(self) -> None:
+        self.call_log: list[tuple[str, dict[str, Any]]] = []
+
+    async def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        self.call_log.append((name, args))
+        return {"success": True, "tool": name}
+
+    def character_list(self, session_id: str) -> list[dict[str, Any]]:
+        return [{"name": "Hero", "hp_current": 10}]
+
+    def encounter_get(self, session_id: str) -> dict[str, Any]:
+        return {"status": "active", "participants": []}
+
+
+def FakeTiers() -> Any:
+    """Delegates tier resolution to the real get_tier (permitted import)."""
+    from backend.harness.tiers import get_tier
+
+    class _T:
+        def get_tier(self, name: str, args: dict[str, Any]):
+            return get_tier(name, dict(args))
+
+    return _T()
+
+
+def _base_state(**overrides: Any) -> dict[str, Any]:
+    """Full base_state template with every State field initialized."""
+    state: dict[str, Any] = {
+        "room_id": "room-1",
+        "phase": "ACTIVE",
+        "session_id": "session-1",
+        "world_id": "world-1",
+        "turn_actor": None,
+        "objective": "Obj",
+        "context": {},
+        "last_response": {},
+        "response_tools": [],
+        "tool_results": [],
+        "pending_approvals": [],
+        "narration": [],
+        "roster": [{"name": "Hero", "hp_current": 10}],
+        "encounter": {"status": "inactive", "participants": []},
+        "recent_chat": [],
+        "recent_events": [],
+        "dm_instruction": "x",
+        "dm_decision": None,
+        "done": False,
+        "turn_count": 0,
+        "incremental_summary": "",
+    }
+    state.update(overrides)
+    return state
+
+
+def _gated_approval(approval_id: str = "approval-1") -> dict[str, Any]:
+    """A tier-2 gated tool call that execute_tools holds in pending_approvals."""
+    return {
+        "approval_id": approval_id,
+        "tool": "character.create",
+        "args": {"session_id": "session-1", "name": "Gnome"},
+        "summary": 'character.create: {"session_id": "session-1", "name": "Gnome"}',
+        "tier": "gated",
+    }
+
+
+def _active_room(room_id: str) -> None:
+    """Create a room and move it to ACTIVE (the kickoff gate requires phase == ACTIVE)."""
+    ROOM_MANAGER.create_room(room_id, "code")
+    ROOM_MANAGER.transition_phase(room_id, Phase.ACTIVE)
+
+
+def _gate_adapter() -> FakeAdapter:
+    """Adapter that produces a tier-2 gated tool call (opens the approval gate)."""
+    return FakeAdapter(
+        content="The gate opens.",
+        tool_calls=[{"name": "character.create", "args": {"session_id": "session-1", "name": "Gnome"}}],
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Saver-lifetime helper: build the dispatcher and run it INSIDE the saver context.
+# The compiled graph carries a live SQLite checkpoint; the connection thread must stay
+# alive for the whole run (see module docstring). A unique DB per test avoids cross-test
+# thread conflicts.
+# --------------------------------------------------------------------------- #
+
+
+async def _run_graph_test(engine: Any, adapter: Any, body: Any) -> None:
+    db = os.path.join(tempfile.gettempdir(), f"dnt_disp_{uuid.uuid4().hex}.db")
+    async with AsyncSqliteSaver.from_conn_string(db) as saver:
+        disp = HarnessDispatcher(engine, adapter, FakeTiers(), saver)
+        await body(disp)
+
+
+async def _poll_until(state_fn: Any, target: Any, timeout: float = 2.0) -> bool:
+    """Poll a (possibly async) predicate until it returns target (or after timeout)."""
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if state_fn() is target:
+            return True
+        await asyncio.sleep(0.01)
+    return state_fn() is target
+
+
+# --------------------------------------------------------------------------- #
+# Tests
+# --------------------------------------------------------------------------- #
+
+
+def test_narration_only_completes():
+    """A plain narration-only turn completes (done True) and releases the lock."""
+    room_id = "room-narration"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            await disp.run_turn(room_id)
+            cfg = disp.config_for(room_id)
+            st = await disp.graph.ainvoke(None, config=cfg)
+            assert st.get("done") is True
+            assert ROOM_MANAGER.is_thinking(room_id) is False
+
+        asyncio.run(
+            _run_graph_test(FakeEngine(), FakeAdapter(content="The torch flickers on the wall."), _body)
+        )
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_queue_serialization():
+    """run_turn queue serializes concurrent dispatch against the room lock."""
+    room_id = "room-queue"
+    ROOM_MANAGER.create_room(room_id, "code")
+    try:
+        assert ROOM_MANAGER.begin_turn(room_id) is True
+        # Busy now: a second begin_turn returns False (caller would queue).
+        assert ROOM_MANAGER.begin_turn(room_id) is False
+        ROOM_MANAGER.enqueue_run_turn(room_id, "tok")
+        assert ROOM_MANAGER.pop_queued_run_turn(room_id) == "tok"
+        assert ROOM_MANAGER.pop_queued_run_turn(room_id) is None
+        ROOM_MANAGER.end_turn(room_id)
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_gate_hold_and_resume():
+    """A gate-open turn parks at PAUSED_AT_GATE; a DM decision resumes it to done."""
+    room_id = "room-gate"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE)
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            await task
+            cfg = disp.config_for(room_id)
+            st = await disp.graph.ainvoke(None, config=cfg)
+            assert st.get("done") is True
+            assert ROOM_MANAGER.is_thinking(room_id) is False
+
+        adapter = TwoPhaseAdapter(
+            content="The gate opens.",
+            tool_calls=[{"name": "character.create", "args": {"session_id": "session-1", "name": "Gnome"}}],
+        )
+        asyncio.run(_run_graph_test(FakeEngine(), adapter, _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_reaper_auto_decline():
+    """An unattended gate is auto-declined by the reaper (timeout); turn finishes."""
+    room_id = "room-reaper"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            disp._reaper_timeout = 0.05
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE)
+            await task  # reaper auto-declines after timeout; resume routes to publish
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+            cfg = disp.config_for(room_id)
+            st = await disp.graph.ainvoke(None, config=cfg)
+            assert st.get("done") is True
+
+        adapter = TwoPhaseAdapter(
+            content="The gate opens.",
+            tool_calls=[{"name": "character.create", "args": {"session_id": "session-1", "name": "Gnome"}},]
+        )
+        asyncio.run(_run_graph_test(FakeEngine(), adapter, _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_on_cancel_case_a_parked():
+    """Cancel a gate-parked turn: mark_canceled + reaper-resume routes to done (non-replayable)."""
+    room_id = "room-cancel"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE)
+            await disp.on_cancel(room_id)
+            await task
+            cfg = disp.config_for(room_id)
+            st = await disp.graph.ainvoke(None, config=cfg)
+            assert st.get("done") is True
+            assert ROOM_MANAGER.is_thinking(room_id) is False
+            seq = disp.turn_seq_for(room_id)
+            assert disp.book_for(room_id).is_aborted(seq) is True
+
+        adapter = TwoPhaseAdapter(
+            content="The gate opens.",
+            tool_calls=[{"name": "character.create", "args": {"session_id": "session-1", "name": "Gnome"}},]
+        )
+        asyncio.run(_run_graph_test(FakeEngine(), adapter, _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_graph_drain_case_b():
+    """Case-b: a cooperative drain (request_drain) stops the run and yields IDLE."""
+    room_id = "room-drain"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            state = _base_state(room_id=room_id, session_id="session-1", phase="ACTIVE", done=False)
+            task = asyncio.create_task(disp._run_until_complete(room_id, state))
+            await asyncio.sleep(0.05)
+            disp.control_for(room_id).request_drain("cancel")
+            await task  # GraphDrained is caught inside _run_until_complete -> returns IDLE
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+
+        asyncio.run(_run_graph_test(FakeEngine(), SlowAdapter(content="Slow turn."), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)

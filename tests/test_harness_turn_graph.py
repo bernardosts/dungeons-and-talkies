@@ -373,6 +373,48 @@ def test_should_continue_publish_when_phase_not_active() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# 22-25. should_continue __canceled__ routing (CANCEL flow)
+# --------------------------------------------------------------------------- #
+
+
+def test_should_continue_canceled_wins_over_everything() -> None:
+    """__canceled__=True routes to publish even with ACTIVE phase, done=False, and both pending_approvals/response_tools."""
+    state = _base_state(
+        __canceled__=True,
+        phase="ACTIVE",
+        done=False,
+        pending_approvals=[{"x": 1}],
+        response_tools=[{"x": 1}],
+    )
+    assert tg.should_continue(state) == "publish"
+
+
+def test_should_continue_canceled_with_inactive_phase() -> None:
+    """__canceled__=True routes to publish regardless of the phase (INACTIVE or otherwise)."""
+    state = _base_state(__canceled__=True, phase="INACTIVE", done=False, pending_approvals=[{"x": 1}])
+    assert tg.should_continue(state) == "publish"
+
+
+def test_should_continue_normal_routing_without_canceled() -> None:
+    """No __canceled__ marker: normal precedence routing (pending -> await_dm_decision, tools -> execute_tools, else publish)."""
+    # pending_approvals non-empty -> await_dm_decision
+    state = _base_state(phase="ACTIVE", done=False, response_tools=[{"x": 1}], pending_approvals=[{"x": 1}])
+    assert tg.should_continue(state) == "await_dm_decision"
+    # response_tools non-empty (no pending approvals) -> execute_tools
+    state = _base_state(phase="ACTIVE", done=False, response_tools=[{"x": 1}], pending_approvals=[])
+    assert tg.should_continue(state) == "execute_tools"
+    # otherwise -> publish
+    state = _base_state(phase="ACTIVE", done=False, response_tools=[], pending_approvals=[])
+    assert tg.should_continue(state) == "publish"
+
+
+def test_should_continue_false_done_keeps_existing_publish() -> None:
+    """__canceled__=False with done=True keeps the existing publish behavior."""
+    state = _base_state(__canceled__=False, done=True, response_tools=[{"x": 1}], pending_approvals=[{"x": 1}])
+    assert tg.should_continue(state) == "publish"
+
+
+# --------------------------------------------------------------------------- #
 # 14-15. await_dm_decision
 # --------------------------------------------------------------------------- #
 
