@@ -88,6 +88,8 @@ Adversarially reviewed the complete Unit 5 mid-turn CANCEL flow and closed every
 
 The decision is locked: **finish the CANCEL flow's host integration entirely before touching the frontend.** The frontend comes last -- only after host integration is complete.
 
+**What "host" means here:** the not-yet-existent **host/dispatcher unit** in the backend -- it does NOT exist in code today. `backend/wire/dispatch.py` only routes a message to a `DispatchAction` (e.g. `CANCEL`, `RUN_TURN`) and returns a `RouteResult`; it has no consumer, and nothing runs the harness graph yet. Building this host/dispatcher unit *is* the host-integration step -- there is no pre-existing host to wire into. It implements the request lifecycle from `request-lifecycle.md` section 5 (`acquire_lock -> fresh_state -> run_until_complete -> release_lock`, plus resume/reaper) and owns the live run handle.
+
 Host integration (documented contract in `docs/mvp/cancel-flow.md` section 10) means:
 
 - Wire `DispatchAction.CANCEL` -> `handle_cancel(room_id, run_handle)` in the real dispatcher, with a real `RunHandle` whose `run_state()` returns the dispatcher-owned `RunState`, whose `mark_canceled(config)` sets the `__canceled__` terminal marker (case a, gate-pause), and whose `request_cancel()` drains an actively-running graph (case b).
