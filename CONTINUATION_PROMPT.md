@@ -57,43 +57,42 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Status: engine done; backend wire layer in progress; harness + frontend pending
+## Status: engine done; wire layer, harness, and mid-turn CANCEL flow all complete
 
-The engine (MCP server) is complete (see above). The backend is being built from
-scratch in ordered Units (see `CONTINUATION_PROMPT.md` history + `/tmp/dnt_unit3_decomposition.md`):
+The engine (MCP server) is complete (see above). The backend has been built from
+scratch in ordered Units (see `CONTINUATION_PROMPT.md` history):
 
 - **Unit 1 (shared helpers)** and **Unit 2 (state machine: room/session/turn-buffer)** - DONE, committed, reviewed.
-- **Unit 3 (wire layer - WebSocket/SSE)** - IN PROGRESS.
-  - **U3-1** (pure wire message protocol, `backend/wire/messages.py`) - DONE, committed (`0a8fca6`), reviewed PASS-WITH-FIXES (fixes applied).
-  - **U3-2** (event sequencing + replay store, `backend/wire/seq.py` + `replay.py`) - DONE, committed (`b33afc0`), reviewed PASS-WITH-FIXES (findings #1/#2/#3/#4 applied).
-  - **U3-3** (connection registry, `backend/wire/session_registry.py`) - DONE, committed (`b38b0e1`), reviewed PASS-WITH-FIXES.
-  - **U3-4** (dispatch/routing core, `backend/wire/dispatch.py`) - DONE, committed (`5c32495`), reviewed PASS-WITH-FIXES (findings applied).
-  - **U3-5** (WebSocket transport, `backend/wire/ws_transport.py`) - DONE, committed (`9dc083e`), reviewed PASS-WITH-FIXES (findings applied).
-  - **U3-6** (SSE transport, `backend/wire/sse_transport.py`) - DONE, committed (`1b72a20`), reviewed PASS-WITH-FIXES (F1 live-stream + F2 subscription applied; F3 docstring nit applied). Wire layer complete.
-- **Unit 4 (LangGraph harness loop)** and **Unit 5 (snapshot/restore rollback F-01)** - PENDING.
+- **Unit 3 (wire layer - WebSocket/SSE)** - DONE, committed (U3-1..U3-6), reviewed PASS-WITH-FIXES. Wire layer complete.
+- **Unit 4 (LangGraph harness loop)** - DONE, merged to `master` at `77735ba`.
+  - **U4-1..U4-4** (`backend/harness/turn_graph.py`, checkpoint store, LLM adapter, tiers) - implemented, reviewed, committed.
+- **Unit 5 (mid-turn CANCEL flow)** - DONE, on branch `feature/u5-4-routing` (unpushed), reviewed twice.
+  - **U5-1** TurnBookkeeping (`backend/harness/turn_bookkeeping.py`) - tracks canceled/non-replayable turn seqs per room.
+  - **U5-2** abort seams (`backend/harness/abort.py`) - cooperative `request_drain` + gate-pause `async mark_canceled`.
+  - **U5-3** cancel orchestration (`backend/harness/cancel.py` `handle_cancel`) - dispatches on the dispatcher-owned run_state enum (RUNNING / PAUSED_AT_GATE / IDLE); marks the turn non-replayable BEFORE releasing the room lock.
+  - **U5-4** `__canceled__` terminal routing in `turn_graph.should_continue` - an abandoned graph routes to END and cannot be resurrected by a reaper/stray resume.
+  - A BLOCKER found in adversarial review (cancel called `clear_completed` after `mark_aborted`, evicting the aborted seq and leaving the turn replayable) was fixed; a focused re-review confirmed RESOLVED with no regression.
 
-The remaining work is the **harness** (per `docs/harness.md` + `docs/mvp/langgraph-design.md`) and the **frontend** (per `harness.md`).
+The remaining work is the **frontend** (per `docs/harness.md`) and closing the CANCEL flow's **host integration** (dispatcher wiring, case-(b) real run handle, fresh_state re-seed anchor), which the design doc leaves as a documented contract rather than code.
 
 ## Next Session Focus (NEXT SESSION)
 
-The **backend wire layer (Unit 3) is complete** (U3-1..U3-6). Build the **harness (Unit 4)** next, per the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit). The wire decomposition is in `/tmp/dnt_unit3_decomposition.md`; the harness design is in `docs/harness.md` + `docs/mvp/langgraph-design.md` + `docs/mvp/system-overview.md`.
+The **backend wire layer (Unit 3)**, the **harness (Unit 4)**, and the **mid-turn CANCEL flow (Unit 5)** are all complete. Build the **frontend** next (per `docs/harness.md`), OR close the CANCEL flow's remaining **host integration** gaps first -- whichever the stakeholder prioritizes. Both follow the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit).
 
-After the wire layer, the harness work (mechanisms of how the LLM interacts with the chat session), key threads:
+### CANCEL flow host integration (documented contract, not yet coded)
+The Unit 5 implementation is a self-contained harness seam; the host dispatcher wiring is intentionally left as a documented contract in `docs/mvp/cancel-flow.md` (section 10). Closing it means:
 
+- Wiring `DispatchAction.CANCEL` -> `handle_cancel(room_id, run_handle)` in the real dispatcher, with a real `RunHandle` whose `run_state()` returns the dispatcher-owned `RunState`, whose `mark_canceled(config)` sets the `__canceled__` terminal marker (case a, gate-pause), and whose `request_cancel()` drains an actively-running graph (case b).
+- Seeding a fresh checkpoint (`fresh_state`) as the anchor for a canceled run so a reaper never resurrects it.
 
-- **Harness = LangGraph state machine** over a shared State (nodes, edges, conditional branches, interrupts for DM approvals). How the chat loop is driven.
-- **LLM-chat interaction model**: chat text -> harness assembles context -> calls LLM -> LLM classifies intent and drives state via MCP tools -> engine executes/persists -> results narrated back. Players never call tools directly.
-- **Prompt strategy** (`prompt-strategy.md`): system prompt as data (role, tool-vs-narration discipline, few-shot flow, output envelope), configurable with hot-reload.
-- **Tool contract** (`tool-contract.md`): per-tool when-to-use guidance, JSON schema, return shape, error codes, approval tier.
-- **Graph topology** (`langgraph-design.md`): shared State schema with reducers, nodes, conditional edges, loop topology, DM-approval/interrupt flow.
-- **Context feeding**: sliding window + incremental summary (never raw full history).
-- **Safety**: bounded loop (max_iterations), one active harness run per room, gated DM-approval changes via LangGraph `interrupt()`.
+### Frontend (pending)
+The chat app per `docs/harness.md`: registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility.
 
-Before coding the harness, run an **adversarial review of the harness/interface design docs** (`harness.md`, `system-overview.md`, `prompt-strategy.md`, `tool-contract.md`, `langgraph-design.md`) -- one file/aspect at a time -- against the engine's actual 16-tool surface and against real-world 3-4 player session needs, surfacing gaps, inconsistencies, and risks.
+Before coding, run an **adversarial review** of the relevant design docs against the engine's actual 16-tool surface and real session needs, surfacing gaps, inconsistencies, and risks (one file/aspect at a time).
 
 ## Git Conventions
 
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
-- Use the trailer flag: `--trailer "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)"`
+- Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `1b72a20` (backend wire layer: U3-6 SSE transport DONE; wire layer complete; next Unit 4 harness). Branch `feature/u3-6-sse-transport` (unpushed); `feature/harness-v1` at `5c32495` (U3-4); `master` at `432a76f`.
+- Latest commit at time of handoff: `33aab9e` (Unit 5 mid-turn CANCEL flow complete: U5-1..U5-4 on branch `feature/u5-4-routing`, unpushed; B1 non-replayable BLOCKER fixed; full suite 305 passed). `master` at `77735ba` (Unit 4 harness merged).
