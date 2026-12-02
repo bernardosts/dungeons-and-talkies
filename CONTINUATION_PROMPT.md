@@ -75,9 +75,18 @@ scratch in ordered Units (see `CONTINUATION_PROMPT.md` history):
 
 The remaining work is the **frontend** (per `docs/harness.md`) and closing the CANCEL flow's **host integration** (dispatcher wiring, case-(b) real run handle, fresh_state re-seed anchor), which the design doc leaves as a documented contract rather than code.
 
+## What Was Done Just Now
+
+Adversarially reviewed the complete Unit 5 mid-turn CANCEL flow and closed every gap found:
+
+- **BLOCKER (fixed):** `cancel.py`'s common post-cancel step called `clear_completed(seq)` after `mark_aborted(seq)`, evicting the just-recorded seq and leaving the canceled turn replayable. Removed the call so `is_aborted(seq)` stays `True` after cancel (proven against the real `TurnBookkeeping`).
+- **HIGH (fixed):** added `async mark_canceled(config)` to the `RunHandle` base-class contract, matching what `handle_cancel` awaits.
+- **HIGH + MEDIUM (fixed):** rewired the test stub to a real `TurnBookkeeping`, asserted `is_aborted(seq)` after both cancel cases, and added an unknown dispatcher-state no-op test.
+- Committed the U5-4 routing (`33aab9e`) and the fix (`73a3b0e`) on branch `feature/u5-4-routing`; a focused independent re-review confirmed all findings RESOLVED with no regression. Full suite 305 passed, ruff clean, ASCII clean.
+
 ## Next Session Focus (NEXT SESSION)
 
-The **backend wire layer (Unit 3)**, the **harness (Unit 4)**, and the **mid-turn CANCEL flow (Unit 5)** are all complete. Build the **frontend** next (per `docs/harness.md`), OR close the CANCEL flow's remaining **host integration** gaps first -- whichever the stakeholder prioritizes. Both follow the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit).
+The immediate next step is to close the CANCEL flow's **host integration** (documented contract in `docs/mvp/cancel-flow.md` section 10): wire `DispatchAction.CANCEL` -> `handle_cancel(room_id, run_handle)` in the real dispatcher, with a real `RunHandle` whose `mark_canceled(config)` sets the `__canceled__` terminal marker (case a) and whose `request_cancel()` drains an actively-running graph (case b), plus seed a fresh checkpoint as the canceled-run anchor. If the stakeholder prefers, start with the **frontend** (per `docs/harness.md`) instead. Both follow the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit).
 
 ### CANCEL flow host integration (documented contract, not yet coded)
 The Unit 5 implementation is a self-contained harness seam; the host dispatcher wiring is intentionally left as a documented contract in `docs/mvp/cancel-flow.md` (section 10). Closing it means:
