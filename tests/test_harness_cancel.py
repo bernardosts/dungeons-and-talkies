@@ -31,6 +31,7 @@ from backend.harness.cancel import (
     RunState,
     handle_cancel,
 )
+from backend.harness.turn_bookkeeping import TurnBookkeeping
 
 
 class StubRunHandle(RunHandle):
@@ -73,23 +74,30 @@ class StubRunHandle(RunHandle):
 
 
 class _StubTurnBookkeeping:
-    """Turn bookkeeping stub that records mark_aborted / clear_completed order.
+    """Turn bookkeeping stub that records mark_aborted order and tracks a real aborted set.
 
     Records the room lock state at each bookkeeping call so the ordering
-    mark_aborted -> clear_completed -> room lock release can be verified: if either call
-    ran after the lock was released, its recorded lock state would be False.
+    mark_aborted -> room lock release can be verified: if the call ran after the lock was
+    released, its recorded lock state would be False. The aborted-set logic delegates to a
+    real TurnBookkeeping so is_aborted reflects the actual non-replayable guarantee.
     """
 
     def __init__(self, run_handle: StubRunHandle, room_id: str) -> None:
         self._run_handle = run_handle
         self._room_id = room_id
         self.observations: list[tuple[str, bool]] = []
+        self._bk = TurnBookkeeping(room_id)
 
     def mark_aborted(self, seq: int) -> None:
         self.observations.append(("mark_aborted", ROOM_MANAGER.is_locked(self._room_id)))
+        self._bk.mark_aborted(seq)
 
     def clear_completed(self, seq: int) -> None:
         self.observations.append(("clear_completed", ROOM_MANAGER.is_locked(self._room_id)))
+        self._bk.clear_completed(seq)
+
+    def is_aborted(self, seq: int) -> bool:
+        return self._bk.is_aborted(seq)
 
 
 
@@ -136,11 +144,13 @@ async def _test_gate_pause_cancel_case_a() -> None:
     assert outcome.lock_released is True
     assert outcome.aborted is True
 
-    # Post-cancel bookkeeping (mark_aborted then clear_completed) + shared-singleton release.
+    # Post-cancel bookkeeping: mark_aborted only (clear_completed is the successful-completion
+    # hook and must NOT run on a cancel), then shared-singleton release.
     assert handle._bookkeeping.observations == [
         ("mark_aborted", ROOM_MANAGER.is_locked("room-a")),
-        ("clear_completed", ROOM_MANAGER.is_locked("room-a")),
     ]
+    # The canceled turn is genuinely non-replayable: mark_aborted actually recorded it.
+    assert handle._bookkeeping.is_aborted(1) is True
     assert ROOM_MANAGER.is_locked("room-a") is False
 
 
@@ -164,11 +174,12 @@ async def _test_running_cancel_case_b() -> None:
     # The abort seam is NOT used for an active (RUNNING) run.
     assert handle.mark_canceled_calls == []
 
-    # Post-cancel bookkeeping (mark_aborted then clear_completed) + shared-singleton release.
+    # Post-cancel bookkeeping: mark_aborted only, then shared-singleton release.
     assert handle._bookkeeping.observations == [
         ("mark_aborted", ROOM_MANAGER.is_locked("room-a")),
-        ("clear_completed", ROOM_MANAGER.is_locked("room-a")),
     ]
+    # The canceled turn is genuinely non-replayable: mark_aborted actually recorded it.
+    assert handle._bookkeeping.is_aborted(1) is True
     assert ROOM_MANAGER.is_locked("room-a") is False
 
 
@@ -192,16 +203,40 @@ async def _test_mark_aborted_before_release_ordering() -> None:
 
     await handle_cancel(room_id, handle)
 
-    # Bookkeeping happened in order mark_aborted then clear_completed, and each ran while
-    # the lock was still held (observations record the lock state at each call).
+    # Bookkeeping: mark_aborted ran while the lock was still held (observation records the
+    # lock state at the call). clear_completed is NOT called on a cancel.
     assert handle._bookkeeping.observations == [
         ("mark_aborted", True),
-        ("clear_completed", True),
     ]
+    # The canceled turn is genuinely non-replayable: mark_aborted recorded it before release.
+    assert handle._bookkeeping.is_aborted(1) is True
 
     # The lock was released through the shared singleton, and the in-flight thinking cleared.
     assert ROOM_MANAGER.is_locked(room_id) is False
     assert ROOM_MANAGER.is_thinking(room_id) is False
+
+
+def test_unknown_state_noop() -> None:
+    asyncio.run(_test_unknown_state_noop())
+
+
+async def _test_unknown_state_noop() -> None:
+    """Unknown dispatcher state (out-of-enum): nothing released, nothing aborted.
+
+    Simulates a misbehaving dispatcher returning a value outside RunState; the handler keeps the
+    dispatcher authoritative and no-ops (lock_released=False, aborted=False).
+    """
+    handle = StubRunHandle()
+    handle.run_state_value = "bogus_state"  # out-of-enum: simulates a misbehaving dispatcher
+
+    outcome = await handle_cancel("room-a", handle)
+
+    assert outcome.case == "bogus_state"
+    assert outcome.lock_released is False
+    assert outcome.aborted is False
+    assert handle.mark_canceled_calls == []
+    assert handle.request_cancel_calls == []
+    assert handle.mark_aborted_calls == []
 
 
 def test_engine_not_touched() -> None:

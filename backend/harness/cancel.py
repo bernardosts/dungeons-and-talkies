@@ -39,6 +39,9 @@ class RunHandle:
     def turn_bookkeeping(self) -> TurnBookkeeping:
         """Return the bookkeeping for the run's turn."""
 
+    async def mark_canceled(self, config: dict) -> None:
+        """Set the terminal __canceled__ marker on the abandoned checkpoint (gate-pause cancel)."""
+
 
 # Terminal outcome returned by the handler.
 class CancelOutcome:
@@ -74,8 +77,8 @@ async def handle_cancel(room_id: str, run_handle: RunHandle) -> CancelOutcome:
     - IDLE: nothing is active - return a no-op outcome.
 
     On both aborted cases (PAUSED_AT_GATE and RUNNING) the in-flight room lock is released
-    through the shared singleton, and the run's bookkeeping is marked aborted / cleared as a
-    common post-cancel step. IDLE returns early with no lock release (nothing was locked).
+    through the shared singleton, and the run's bookkeeping is marked aborted (made non-replayable)
+    as a common post-cancel step. IDLE returns early with no lock release (nothing was locked).
     """
     run_state = run_handle.run_state()
     if run_state is RunState.IDLE:
@@ -101,7 +104,9 @@ async def handle_cancel(room_id: str, run_handle: RunHandle) -> CancelOutcome:
     # releasing so a reaper/stray resume that checks is_aborted cannot resurrect the turn.
     seq = run_handle.turn_seq()
     run_handle.turn_bookkeeping().mark_aborted(seq)
-    run_handle.turn_bookkeeping().clear_completed(seq)
+    # NOTE: clear_completed is deliberately NOT called here. It is the successful-completion
+    # eviction hook; cancel is the opposite of completion, so calling it would evict the very
+    # aborted seq just recorded and leave the canceled turn replayable.
 
     # Release the in-flight room lock through the shared singleton.
     ROOM_MANAGER.end_turn(room_id)
