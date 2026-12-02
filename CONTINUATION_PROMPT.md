@@ -73,7 +73,7 @@ scratch in ordered Units (see `CONTINUATION_PROMPT.md` history):
   - **U5-4** `__canceled__` terminal routing in `turn_graph.should_continue` - an abandoned graph routes to END and cannot be resurrected by a reaper/stray resume.
   - A BLOCKER found in adversarial review (cancel called `clear_completed` after `mark_aborted`, evicting the aborted seq and leaving the turn replayable) was fixed; a focused re-review confirmed RESOLVED with no regression.
 
-The remaining work is the **frontend** (per `docs/harness.md`) and closing the CANCEL flow's **host integration** (dispatcher wiring, case-(b) real run handle, fresh_state re-seed anchor), which the design doc leaves as a documented contract rather than code.
+The remaining work is closing the CANCEL flow's **host integration** (dispatcher wiring, case-(b) real run handle, fresh_state re-seed anchor) -- which the design doc leaves as a documented contract rather than code -- first, then the **frontend** (per `docs/harness.md`) last.
 
 ## What Was Done Just Now
 
@@ -86,7 +86,16 @@ Adversarially reviewed the complete Unit 5 mid-turn CANCEL flow and closed every
 
 ## Next Session Focus (NEXT SESSION)
 
-The immediate next step is to close the CANCEL flow's **host integration** (documented contract in `docs/mvp/cancel-flow.md` section 10): wire `DispatchAction.CANCEL` -> `handle_cancel(room_id, run_handle)` in the real dispatcher, with a real `RunHandle` whose `mark_canceled(config)` sets the `__canceled__` terminal marker (case a) and whose `request_cancel()` drains an actively-running graph (case b), plus seed a fresh checkpoint as the canceled-run anchor. If the stakeholder prefers, start with the **frontend** (per `docs/harness.md`) instead. Both follow the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit).
+The decision is locked: **finish the CANCEL flow's host integration entirely before touching the frontend.** The frontend comes last -- only after host integration is complete.
+
+Host integration (documented contract in `docs/mvp/cancel-flow.md` section 10) means:
+
+- Wire `DispatchAction.CANCEL` -> `handle_cancel(room_id, run_handle)` in the real dispatcher, with a real `RunHandle` whose `run_state()` returns the dispatcher-owned `RunState`, whose `mark_canceled(config)` sets the `__canceled__` terminal marker (case a, gate-pause), and whose `request_cancel()` drains an actively-running graph (case b).
+- Seed a fresh checkpoint (`fresh_state`) as the anchor for a canceled run so a reaper never resurrects it.
+
+Frontend (per `docs/harness.md`) is deferred until host integration is complete: registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility.
+
+Both follow the localdev pipeline (implement -> self-test -> independent read-only adversarial review -> commit).
 
 ### CANCEL flow host integration (documented contract, not yet coded)
 The Unit 5 implementation is a self-contained harness seam; the host dispatcher wiring is intentionally left as a documented contract in `docs/mvp/cancel-flow.md` (section 10). Closing it means:
