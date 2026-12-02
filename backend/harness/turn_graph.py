@@ -40,6 +40,10 @@ def should_continue(state: State) -> str:
 
     Pure and idempotent: reads only state and returns a plain str for LangGraph edge selection.
     Precedence, exactly in order:
+    0. __canceled__ truthy -> "publish" (rule 0, highest precedence: once the abandoned turn's
+       checkpoint carries __canceled__ (set by handle_cancel), every later resume routes to
+       publish so the dead turn cannot be resurrected by a later reaper resume). This wins over
+       every other rule - phase, done, pending_approvals, response_tools.
     1. phase != "ACTIVE" -> "publish" (kickoff gate: while the room is not ACTIVE, no game-state
        tools run; every pass routes straight to publish).
     2. done truthy -> "publish" (turn complete).
@@ -47,6 +51,9 @@ def should_continue(state: State) -> str:
     4. response_tools is a non-empty list -> "execute_tools" (the LLM produced tool calls to run).
     5. otherwise -> "publish" (no pending work -> finish).
     """
+    if state.get("__canceled__"):
+        return "publish"
+
     phase = state.get("phase")
     if phase != "ACTIVE":
         return "publish"
@@ -412,6 +419,7 @@ class State(TypedDict):
     dm_instruction: str
     dm_decision: dict[str, Any] | None
     done: bool
+    __canceled__: bool
     turn_count: Annotated[int, increment]
     incremental_summary: str
 
