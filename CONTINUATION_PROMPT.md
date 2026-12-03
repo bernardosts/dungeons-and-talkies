@@ -107,13 +107,21 @@ Host integration has TWO layers, both now merged:
    CANCEL schedules on_cancel; CHAT_APPEND buffers; UNKNOWN emits an error). Handlers are
    synchronous, so async dispatcher primitives are scheduled as tasks.
 
-**Still OPEN before the frontend can receive live events: the graph-output emission seam
-(HB1).** The turn graph nodes (turn_graph.py) currently emit narration/events into graph
-state only -- `turn_graph.publish()` states it "emits to no wire". No node writes server
-events to the transport. HB1 must inject an emitter into the harness so graph-produced
-narration, per-tool events, pending_approval, room_status and history reach the wire. This
-touches harness code (turn_graph.py / dispatcher.py) and needs its own design decision +
-independent review before the frontend is wired up.
+**DONE: graph-output emission seam (HB1, `0105dbf`).** The turn graph now pushes produced
+output to the transport through a wire-free emitter sink injected via
+`dispatcher.register_emitter()`. `turn_graph.llm_node` emits narration incrementally
+(`(room_id, "narration", {"text": ...})`); the dispatcher emits one `(pending_approval, ...)`
+per held approval on gate-open before parking; `turn_graph.publish()` emits
+`(event, {"kind": "turn_complete"})`. `HostBridge.emit()` owns all `event_type -> WireMessage`
+mapping and seq assignment (the generic `Event` carries a monotonic seq; the typed events
+Narration/PendingApproval/RoomStatus carry none). Harness code never imports `backend.wire`;
+all wire-schema knowledge lives in the host bridge. Merged at `0105dbf`, independently reviewed.
+
+**Still OPEN before the frontend is wired up:** there is no bootstrap/entrypoint yet -- nothing
+instantiates `HostBridge` or calls `dispatcher.register_emitter()`. That wiring (host bridge
+construction, room session manager, transport, emitter registration) is a separate unit needing
+its own design decision + independent review. **Frontend** (per `docs/mvp/harness.md`) is the
+final piece after that.
 
 **Frontend** (per `docs/mvp/harness.md`) is the final piece, after HB1 closes the emission
 seam so live events actually flow:
