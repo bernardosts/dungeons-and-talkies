@@ -47,6 +47,7 @@ class DispatchAction(Enum):
     CANCEL = "cancel"
     DM_TOOL_CALL = "dm_tool_call"
     APPROVAL = "approval"
+    RESUME = "resume"
     UNKNOWN = "unknown"
 
 
@@ -131,6 +132,10 @@ def route(input: RouteInput) -> RouteResult:
     if mtype == "room.join":
         return RouteResult(
             action=DispatchAction.ROOM_JOIN, room_id=room_id, detail=None
+        )
+    if mtype == "resume":
+        return RouteResult(
+            action=DispatchAction.RESUME, room_id=room_id, detail=None
         )
     if mtype == "room.leave":
         return RouteResult(

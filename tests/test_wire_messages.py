@@ -20,6 +20,7 @@ from backend.wire import (
     History,
     Narration,
     PendingApproval,
+    Resume,
     RoomCreate,
     RoomJoin,
     RoomLeave,
@@ -31,10 +32,11 @@ from backend.wire import (
     from_json,
 )
 
-# The 15 message types: 9 client + 6 server.
+# The 16 message types: 10 client + 6 server.
 TYPES = [
     ("room.create", RoomCreate),
     ("room.join", RoomJoin),
+    ("resume", Resume),
     ("chat", Chat),
     ("steer", Steer),
     ("run_turn", RunTurn),
@@ -67,6 +69,7 @@ TYPE_FIELDS = {
         "room_id": "r1",
     },
     "room.leave": {"room_id": "r1"},
+    "resume": {"seq": 42, "room_id": "r1"},
     "narration": {"text": "hi"},
     "event": {"seq": 1, "kind": "state", "payload": {"x": 1}},
     "room_status": {"status": "open"},
@@ -76,8 +79,8 @@ TYPE_FIELDS = {
 }
 
 
-def test_round_trip_for_all_15_types():
-    """from_json(msg.to_json()) == msg for every one of the 15 types."""
+def test_round_trip_for_all_16_types():
+    """from_json(msg.to_json()) == msg for every one of the 16 types."""
     for type_, cls in TYPES:
         msg = cls(**TYPE_FIELDS[type_])
         assert from_json(msg.to_json()) == msg
@@ -114,8 +117,8 @@ def test_approval_omits_and_includes_edits():
     assert data_with_edits["edits"] == {"e": 1}
 
 
-def test_from_json_maps_each_of_15_types_to_correct_dataclass():
-    """15 assertions: each known type string maps to its dataclass."""
+def test_from_json_maps_each_of_16_types_to_correct_dataclass():
+    """16 assertions: each known type string maps to its dataclass."""
     for type_, cls in TYPES:
         raw = {"type": type_, "room_id": "r1", **TYPE_FIELDS[type_]}
         # room.create is the bootstrap message and must NOT carry a room_id.
@@ -169,9 +172,9 @@ def test_deterministic_room_create_string():
 
 def test_all_types_cover_and_disjoint():
     assert ALL_TYPES == WIRE_CLIENT_TYPES | WIRE_SERVER_TYPES
-    assert len(WIRE_CLIENT_TYPES) == 9
+    assert len(WIRE_CLIENT_TYPES) == 10
     assert len(WIRE_SERVER_TYPES) == 6
-    assert len(ALL_TYPES) == 15
+    assert len(ALL_TYPES) == 16
     assert WIRE_CLIENT_TYPES.isdisjoint(WIRE_SERVER_TYPES)
 
 
@@ -245,3 +248,29 @@ def test_from_json_room_join_with_empty_room_id_raises():
     """A present-but-empty room_id on room.join is rejected."""
     with pytest.raises(WireValidationError):
         from_json('{"type":"room.join","room_id":"","name":"n","invite_code":"i"}')
+
+
+def test_resume_requires_room_id_and_seq():
+    """resume needs both a non-empty room_id (envelope) and an integer seq."""
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"resume","room_id":"r1"}')
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"resume","seq":1}')
+
+
+def test_resume_rejects_non_integer_seq():
+    """A non-integer (or boolean) seq on resume is rejected."""
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"resume","room_id":"r1","seq":"x"}')
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"resume","room_id":"r1","seq":true}')
+
+
+def test_resume_round_trip():
+    """resume with a seq round-trips and emits seq + room_id."""
+    msg = Resume(room_id="r1", seq=42)
+    data = json.loads(msg.to_json())
+    assert data["type"] == "resume"
+    assert data["seq"] == 42
+    assert data["room_id"] == "r1"
+    assert from_json(msg.to_json()) == msg

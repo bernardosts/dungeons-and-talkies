@@ -19,6 +19,7 @@ from backend.wire import (
     DispatchAction,
     DispatchError,
     DmToolCall,
+    Resume,
     Role,
     RoomCreate,
     RoomJoin,
@@ -61,6 +62,16 @@ def test_room_join_routes_to_room_join_with_room_id() -> None:
     )
 
     assert result.action == DispatchAction.ROOM_JOIN
+    assert result.room_id == "room-1"
+    assert result.detail is None
+
+
+def test_resume_routes_to_resume_with_room_id() -> None:
+    """resume routes to RESUME and echoes the room_id (seq is a payload field)."""
+    registry = _registry()
+    result = route(_input(Resume(room_id="room-1", seq=42), registry))
+
+    assert result.action == DispatchAction.RESUME
     assert result.room_id == "room-1"
     assert result.detail is None
 
