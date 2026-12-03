@@ -118,6 +118,9 @@ def test_from_json_maps_each_of_15_types_to_correct_dataclass():
     """15 assertions: each known type string maps to its dataclass."""
     for type_, cls in TYPES:
         raw = {"type": type_, "room_id": "r1", **TYPE_FIELDS[type_]}
+        # room.create is the bootstrap message and must NOT carry a room_id.
+        if type_ == "room.create":
+            raw.pop("room_id")
         result = from_json(json.dumps(raw))
         assert isinstance(result, cls)
 
@@ -211,3 +214,34 @@ def test_valid_required_payload_fields_pass():
     for type_, cls in TYPES:
         msg = cls(**TYPE_FIELDS[type_])
         assert from_json(msg.to_json()) == msg
+
+
+def test_from_json_room_join_without_room_id_succeeds():
+    """Design 2: room.join carries only name + invite_code; room_id is absent."""
+    msg = from_json('{"type":"room.join","name":"n","invite_code":"i"}')
+    assert isinstance(msg, RoomJoin)
+    assert msg.name == "n"
+    assert msg.invite_code == "i"
+    assert msg.room_id is None
+
+
+def test_from_json_room_join_with_null_room_id_succeeds():
+    """room.join with an explicit null room_id parses to room_id=None."""
+    msg = from_json('{"type":"room.join","room_id":null,"name":"n","invite_code":"i"}')
+    assert isinstance(msg, RoomJoin)
+    assert msg.room_id is None
+
+
+def test_room_join_without_room_id_round_trips():
+    """RoomJoin with no room_id round-trips and emits room_id:null."""
+    msg = RoomJoin(name="n", invite_code="i")
+    data = json.loads(msg.to_json())
+    assert data["type"] == "room.join"
+    assert data["room_id"] is None
+    assert from_json(msg.to_json()) == msg
+
+
+def test_from_json_room_join_with_empty_room_id_raises():
+    """A present-but-empty room_id on room.join is rejected."""
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"room.join","room_id":"","name":"n","invite_code":"i"}')

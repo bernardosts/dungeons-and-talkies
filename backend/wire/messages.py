@@ -9,8 +9,10 @@ protocol shape.
 Framing rules:
 
 * Every message is one JSON object carrying ``type`` (always present) and
-  ``room_id`` (always present; ``null`` only for ``room.create``, the
-  bootstrap message in which no room exists yet).
+  ``room_id`` (always present; ``null`` only for ``room.create`` (the
+  bootstrap message in which no room exists yet) and ``room.join`` when the
+  client joins by invite code with no room_id to send -- the backend resolves
+  ``invite_code`` -> ``room_id``).
 * Optional fields (``speaker``, ``edits``) are omitted from ``to_json`` when
   they are ``None`` and included when set.
 * ``to_json`` emits ``json.dumps(..., sort_keys=True, separators=(",", ":"))``
@@ -84,12 +86,17 @@ class RoomCreate(_WireMessageBase):
 
 @dataclass
 class RoomJoin(_WireMessageBase):
-    """room.join: join a room by invite code."""
+    """room.join: join a room by invite code.
+
+    ``room_id`` is optional (absent on an initial invite-code join, where the
+    backend resolves ``invite_code`` -> ``room_id``); it may be present for a
+    reconnect/share-link join that already knows its room.
+    """
 
     _TYPE = "room.join"
     name: str
     invite_code: str
-    room_id: str
+    room_id: str | None = None
 
 
 @dataclass
@@ -311,7 +318,19 @@ def from_json(raw: str) -> WireMessage:
     # envelope and therefore accept null.
     room_id = parsed.get("room_id", None)
     has_room_id = "room_id" in cls.__dataclass_fields__
-    if has_room_id and message_type != "room.create":
+    if message_type == "room.create":
+        # Bootstrap: no room exists yet; the client must NOT carry a room_id.
+        if room_id is not None:
+            raise WireValidationError("room.create must not carry a non-null room_id")
+    elif message_type == "room.join":
+        # Design 2: join by invite_code. room_id is optional -- absent/null on
+        # an initial invite-code join (backend resolves invite_code -> room_id),
+        # present for a reconnect/share-link join that already knows its room.
+        if room_id is not None and (not isinstance(room_id, str) or room_id == ""):
+            raise WireValidationError(
+                "room.join room_id must be a non-empty string when present"
+            )
+    elif has_room_id:
         if not isinstance(room_id, str) or room_id == "":
             raise WireValidationError("room_id must be a non-empty string")
     else:
