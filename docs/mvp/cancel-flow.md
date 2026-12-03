@@ -1,18 +1,18 @@
 # Cancel Flow Design (Unit 5) - Mid-turn abort + gated-only rollback
 
-**Status:** DESIGN (ready for adversarial review). Implementation pending.
-**Scope:** Unit 5 = cancel orchestration primitives + cancel handler + harness-side non-replayable bookkeeping. Full wiring into the host dispatcher is NOT in scope (the dispatcher does not exist yet; see section 10).
+**Status:** DONE. Unit 5 merged at `cf8a7ca`; host wiring (Unit 6 / H2) also merged at `cf8a7ca`.
+**Scope:** Unit 5 = cancel orchestration primitives + cancel handler + harness-side non-replayable bookkeeping. Full wiring into the host dispatcher is done (Unit 6 / H2, `dispatcher.on_cancel` -> `handle_cancel`; see section 10).
 
 This doc reconciles three inputs:
-- The corrected design docs (harness.md, request-lifecycle.md, langgraph-design.md) - all mark CANCEL PENDING (Unit 5); behavior is described as intent.
-- Adversarial review (/tmp/dnt_u5_cancel_adversarial_review.md) - docs consistent; real blockers are the missing host layer and an undesignated case-(b) abort mechanism.
+- The corrected design docs (harness.md, request-lifecycle.md, langgraph-design.md) - all mark CANCEL DONE (Unit 5, `cf8a7ca`); this doc describes the implemented behavior.
+- Adversarial review (/tmp/dnt_u5_cancel_adversarial_review.md) - docs consistent; the previously-blocked items are resolved: the host layer now exists (Unit 6 / H2) and case-(b) abort is implemented via cooperative drain + Task.cancel fallback.
 - Graph-abort research (/tmp/dnt_u5_graph_abort_research.md) - experiment-backed: Task.cancel() is checkpoint-safe (integrity ok, clean resumable boundary); RunControl cooperative drain is the native clean-stop mechanism; interrupt-resume-to-cancel works at gate boundaries.
 
 The adversarial review of this design (see /tmp/dnt_u5_design_adversarial_review.md) closed these gaps in this revision: G1/G2 case-selection single-point-of-failure and idle state -> dispatcher-owned `run_state()` enum (RUNNING/PAUSED_AT_GATE/IDLE); G3/G4 dead primitive + no-op signature -> fold into one `mark_canceled` action; G5 turn-seq/event-seq mapping -> clarified cancel bookkeeping is DISTINCT from wire replay (does not map to event seqs); G6 scope/eviction -> per-room set + eviction policy; G7 reaper precedence -> mark-aborted-before-release + terminal marker (defense-in-depth); G8 done=False terminal marker -> terminal marker added to abandoned checkpoint AND U5-4 routes should_continue __canceled__->END so the marker is functional; G9/G10 host seams -> documented known test gaps; G11 sync-worker guard -> carried into design; G12 unused thread_id -> removed from contract.
 
 ## 1. Why Unit 5 exists
 
-The harness loop (Unit 4) adjudicates a round and gates gated tool calls on DM approval via LangGraph Interrupts. The DM's only mid-turn lever besides resolving a pre-commit gate is CANCEL. `backend/wire/dispatch.py` routes `cancel` to `DispatchAction.CANCEL` (DM-only), but NO consumer aborts the graph or releases the per-room lock yet - cancel is currently a no-op. Unit 5 implements the cancel behavior the docs describe (abort + gated rollback), in the pieces that are implementable without the host layer.
+The harness loop (Unit 4) adjudicates a round and gates gated tool calls on DM approval via LangGraph Interrupts. The DM's only mid-turn lever besides resolving a pre-commit gate is CANCEL. `backend/wire/dispatch.py` routes `cancel` to `DispatchAction.CANCEL` (DM-only); the host dispatcher (`backend/harness/dispatcher.py`, Unit 6 / H2) now consumes it and aborts the graph + releases the per-room lock. Unit 5 implements the cancel behavior the docs describe (abort + gated rollback), in the primitives and handler below; the host wiring is in Unit 6.
 
 ## 2. Two cases - structurally distinct, must not be conflated
 
@@ -109,26 +109,26 @@ The reaper auto-declines a hung interrupt; cancel during a gate-pause targets th
 
 Together these close adversarial gap 5 (an abandoned checkpoint with done=False must not be resumed later by any path).
 
-## 10. Integration contract with the dispatcher (NOT coded - host layer absent)
+## 10. Integration with the dispatcher (DONE - Unit 6 / H2, `cf8a7ca`)
 
-request-lifecycle.md section 5 specifies the dispatcher: `acquire_lock -> fresh_state -> run_until_complete -> release_lock`, plus resume/reaper. NONE of it exists in code. Cancel cannot be FULLY wired until the dispatcher exists. Unit 5 defines the contract the dispatcher will honor on DispatchAction.CANCEL:
+request-lifecycle.md section 5 specifies the dispatcher: `acquire_lock -> fresh_state -> run_until_complete -> release_lock`, plus resume/reaper. This now exists in `backend/harness/dispatcher.py` (`HarnessDispatcher`). Cancel is fully wired: `dispatcher.on_cancel(room_id, run_handle)` calls `cancel.handle_cancel(room_id, run_handle)` (section 7), owns the real run handle + the GraphDrained catch/resume loop, and releases the lock in `finally`. Unit 5 provides the handler + primitives; Unit 6 provides the host wiring.
 
     dispatcher.on_cancel(room_id, run_handle):
         outcome = cancel.handle_cancel(room_id, run_handle)   # section 7
-        # (the dispatcher owns the real run handle + the GraphDrained catch/resume loop; unit 5 provides the handler + primitives)
+        # the dispatcher owns the real run handle + the GraphDrained catch/resume loop; unit 5 provides the handler + primitives
 
-This is a documented seam, not a call site. Full wiring belongs to the future host/dispatcher unit. Known host seams (adversarial G9/G10): the dispatcher's `ainvoke` GraphDrained catch/resume; the reaper's `is_aborted` check; the hard_cancel escalation when drain fails.
+Known host seams (adversarial G9/G10), now implemented and verified by the dispatcher: the `ainvoke` GraphDrained catch/resume; the reaper's `is_aborted` check; the hard_cancel escalation when drain fails.
 
-## 11. What Unit 5 implements vs blocks
+## 11. What Unit 5 implements (all merged, `cf8a7ca`)
 
-IMPLEMENTS (testable now, no host required):
+IMPLEMENTS:
 - `turn_bookkeeping.py` - aborted-turn set (per-room) + eviction (U5-1).
 - `abort.py` - request_drain / mark_canceled (U5-2), tested against a compiled graph.
 - `cancel.py` - handle_cancel decision tree + CancelOutcome, tested with a stubbed RunHandle + RoomSessionManager (U5-3).
 - `turn_graph.py` routing (U5-4) - add `__canceled__: bool` to State (replace reducer) and short-circuit `should_continue` (`if state.get("__canceled__"): return "publish"`) so the terminal marker set by mark_canceled actually stops a stray resume cleanly at END. This is the focused, additive change that makes the section-4 terminal marker functional (adversarial G8, closed).
 
-BLOCKS-on-host (defined as contract, not coded):
-- Full dispatcher wiring (run_until_complete / resume / reaper), case-(b) real run handle, fresh_state re-seed anchor.
+Host wiring (Unit 6 / H2, `cf8a7ca`, no longer a block):
+- Full dispatcher wiring (`HarnessDispatcher.run_until_complete` / resume / reaper), case-(b) real run handle (drain + Task.cancel fallback), fresh_state re-seed anchor.
 
 ## 12. Verification plan
 

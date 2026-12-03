@@ -276,14 +276,15 @@ See langgraph-design.md (execute_tools error handling, checkpoint store) and pro
 - MCP transport: stdio vs SSE.
 - LLM hosting: which model, API key, cost, latency.
 - Multi-world per instance?
-- CANCEL (mid-turn abort + gated-state rollback): PENDING (Unit 5). The DM's only mid-turn lever besides
+- CANCEL (mid-turn abort + gated-state rollback): DONE (Unit 5, merged at `cf8a7ca`). The DM's only mid-turn lever besides
   resolving a pre-commit gate is CANCEL; CANCEL ABORTS the running graph and releases the per-room
   lock, rolls back every GATED state change the turn attempted (held in interrupt, so never committed)
   while notify-tier changes stay committed per the rule in section 8, the buffered round is PRESERVED
   on cancel, and a canceled turn is NOT replayable.
-  IMPLEMENTATION PENDING (Unit 5): dispatch routes `cancel` to DispatchAction.CANCEL but no consumer
-  aborts the graph or releases the per-room lock yet; gated rollback is not wired into the harness loop.
-  See request-lifecycle.md (cancel mid-turn, sections 3.3 / 3.4 / 7 / 11).
+  IMPLEMENTATION DONE (Unit 5, merged at `cf8a7ca`): `backend/harness/cancel.py` provides `handle_cancel(room_id, run_handle)`;
+  the dispatcher routes `DispatchAction.CANCEL` to it and owns the per-room lock release in `finally`;
+  gated rollback is wired into the harness loop (`turn_graph.should_continue` routes canceled turns to
+  publish and marks them `__canceled__`, non-replayable). See request-lifecycle.md (cancel mid-turn, sections 3.3 / 3.4 / 7 / 11).
 - DM direct tool calls concurrency model: RESOLVED (v1 MVP). The DM may issue tool calls DIRECTLY,
   between turns only, serialized against the per-room lock, attributed `role: "dm"`, committed
   directly with no self-gate, delivered via the `dm_tool_call` wire type (tool name + args); only
