@@ -9,7 +9,7 @@
 Every wire message is exactly one JSON object with a fixed envelope plus type-specific payload fields:
 
 - `type` - always present, a string identifying the message kind (e.g. `chat`, `narration`).
-- `room_id` - always present. `null` only for `room.create` (bootstrap, no room exists yet) and for all server events (they carry no room). Every other message requires a non-empty string.
+- `room_id` - always present. `null` only for `room.create` (bootstrap, no room exists yet), for `room.join` when the client joins by invite code with no `room_id` to send, and for all server events (they carry no room). Every other message requires a non-empty string; `room.join` accepts an absent/null `room_id` (the backend resolves `invite_code` -> `room_id`).
 - Optional payload fields (`speaker`, `edits`) are **omitted** from the JSON when their value is `None`, and included when set.
 - Serialization is deterministic: `json.dumps(obj, sort_keys=True, separators=(",", ":"))`. Frames are byte-stable across runs.
 - Inbound parsing (`from_json`) rejects an unknown `type` (raises `UnknownMessageType`), enforces the `type` + `room_id` envelope per type, and validates each type's mandatory payload fields.
@@ -28,7 +28,7 @@ All travel over WebSocket and route through `dispatch.route()` to a `DispatchAct
 | wire `type` | on-wire fields | DispatchAction | Handler status |
 |---|---|---|---|
 | `room.create` | `name`; `room_id: null` | `ROOM_CREATE` | stub (not wired) |
-| `room.join` | `name`, `invite_code`, `room_id` | `ROOM_JOIN` | stub (not wired) |
+| `room.join` | `name`, `invite_code`, `room_id?` | `ROOM_JOIN` | stub (not wired) |
 | `chat` | `text`; `room_id` | `CHAT_APPEND` | stub (not wired) |
 | `steer` | `text`; `room_id` | `STEER` | stub (not wired) |
 | `run_turn` | `room_id` only | `RUN_TURN` | stub (not wired) |
@@ -40,7 +40,7 @@ All travel over WebSocket and route through `dispatch.route()` to a `DispatchAct
 Field notes:
 
 - `room.create` - bootstrap message; `room_id` is `null`. Carries the creator's `name`.
-- `room.join` - carries `name`, `invite_code`, and `room_id`. See open item O1.
+- `room.join` - carries `name` and `invite_code`; `room_id` is optional. On an initial invite-code join the client omits `room_id` (the backend resolves `invite_code` -> `room_id` and returns it); on a reconnect/share-link join it may send the known `room_id`. Resolution is the host bridge's job (pending), not `dispatch.route()`.
 - `chat` / `steer` - plain text line for the room chat channel / a DM steer line.
 - `run_turn` / `cancel` / `room.leave` - carry only `room_id` (no payload).
 - `dm_tool_call` - `tool` is the MCP tool name; `args` is an object of arguments.
@@ -93,7 +93,7 @@ Field notes:
 
 ## 7. Open protocol items
 
-- **O1 - `room.join` requires `room_id` on the wire.** `messages.py` makes `room_id` mandatory on `room.join`, but the join flow (harness.md section 3 / request-lifecycle.md) describes a player joining by `name` + `invite_code` with the backend *returning* `room_id`. Either the client already knows `room_id` (then sections 3/13 must say so), or `RoomJoin` must not require `room_id`. Resolve before wiring join.
+- ~~O1 - `room.join` requires `room_id` on the wire.~~ **RESOLVED (commit `a67188d`, Design 2).** `RoomJoin.room_id` is now optional (`str | None = None`); `from_json` accepts a join by `name` + `invite_code` with an absent/null `room_id`, matching harness.md section 13. The backend resolves `invite_code` -> `room_id` in the host bridge (pending) and returns it on join. `dispatch.route()` is unchanged (it echoes `room_id`, which is `null` on an invite-code join).
 - **O2 - `event.seq` vs engine event id.** The wire `seq` is described as "backend-assigned monotonic," but `replay.py`'s `StateEvent(seq, ...)` takes the engine log id. The mapping between the two is unspecified.
 - **O3 - `event.kind` is unconstrained.** No enum maps engine event-log kinds (`session_started`, `encounter_started`, ...) to wire `Event.kind`. Works but is free-form.
 - **O4 - approval decision vocabulary.** Wire uses `approve | reject | edit`; the harness graph/reaper use `approve | decline | edit`. `apply_dm_decision` now treats `reject` as `decline` (commit `3f65db2`), so a rejected approval resolves deterministically once wired. No separate intake layer is required.
