@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import operator
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Annotated, Any, TypedDict
 
 from langgraph.errors import GraphInterrupt
@@ -33,6 +33,21 @@ def set_dependencies(deps: dict[str, object]) -> None:
     """Register shared dependencies (engine, adapter, tiers, checkpoint). Called by build_graph and tests."""
     global _DEPS
     _DEPS = deps
+
+
+# Emitter (room_id, event_type, payload): a wire-free sink provided by the host bridge. Nodes call it to push
+# graph-produced output to the transport. Injected via set_emitter() and read live from _DEPS at call time (never
+# stored in state, so LangGraph never checkpoints it). Payloads are plain dicts/lists/strings -- harness code must
+# never import backend.wire here.
+Emitter = Callable[[str, str, Any], None]
+
+
+def set_emitter(emitter: Emitter | None) -> None:
+    """Register the output emitter used by nodes to push produced events to the transport."""
+    global _DEPS
+    if _DEPS is None:
+        _DEPS = {}
+    _DEPS["emitter"] = emitter
 
 
 def should_continue(state: State) -> str:
@@ -175,6 +190,11 @@ async def llm_node(state: State) -> State:
         narration_list.append(narration)
     else:
         narration_list = list(state.get("narration") or [])
+
+    # Push the produced narration line to the transport (wire-free emitter via _DEPS). This is the live, per-line
+    # emission publish() promised: narration reaches the wire incrementally here, not batched at the terminal node.
+    if _DEPS is not None and _DEPS.get("emitter"):
+        _DEPS["emitter"](state["room_id"], "narration", {"text": narration})
 
     return {
         "last_response": last_response,
@@ -397,6 +417,9 @@ def publish(state: State) -> State:
     """
     done = True
     # Emit turn_count once so the increment reducer advances it (one per turn).
+    # Signal turn completion on the wire so the frontend can advance its UI.
+    if _DEPS is not None and _DEPS.get("emitter"):
+        _DEPS["emitter"](state["room_id"], "event", {"kind": "turn_complete"})
     return {"done": done, "turn_count": 1}
 
 

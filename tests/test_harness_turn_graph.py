@@ -638,3 +638,50 @@ def test_end_to_end_no_tools() -> None:
     assert result["tool_results"] == []
     assert engine.call_log == []
     assert result["turn_count"] == 1  # increment reducer advanced by publish
+
+
+# --------------------------------------------------------------------------- #
+# Emitter output (Unit HB1): nodes push produced output through an emitter sink
+# --------------------------------------------------------------------------- #
+
+
+def _deps_with_emitter(engine: Any, adapter: Any, events: list[tuple[str, str, object]]) -> dict[str, object]:
+    """Like _deps() but injects a capturing emitter into the shared-dependency registry."""
+    deps = _deps(engine, adapter)
+    deps["emitter"] = lambda room_id, event_type, payload: events.append((room_id, event_type, payload))
+    return deps
+
+
+def test_llm_node_emits_narration_through_emitter() -> None:
+    """A narration-producing turn emits exactly one (narration, {text}) event via the emitter."""
+    events: list[tuple[str, str, object]] = []
+    engine = FakeEngine()
+    deps = _deps_with_emitter(engine, FakeAdapter(content="the dragon appears"), events)
+    graph = _build_graph(deps)
+    asyncio.run(graph.ainvoke(_base_state()))
+
+    narrations = [ev for ev in events if ev[1] == "narration"]
+    assert len(narrations) == 1
+    room_id, event_type, payload = narrations[0]
+    assert room_id == "room-1"
+    assert event_type == "narration"
+    assert payload == {"text": "the dragon appears"}
+
+
+def test_publish_emits_turn_complete_event() -> None:
+    """A completed turn emits one (event, {kind: turn_complete}) event at the terminal node."""
+    events: list[tuple[str, str, object]] = []
+    deps = _deps_with_emitter(FakeEngine(), FakeAdapter(content="done"), events)
+    graph = _build_graph(deps)
+    asyncio.run(graph.ainvoke(_base_state()))
+
+    turn_complete = [ev for ev in events if ev[1] == "event" and ev[2] == {"kind": "turn_complete"}]
+    assert len(turn_complete) == 1
+
+
+def test_no_emitter_registered_is_noop() -> None:
+    """Without a registered emitter, a producing turn emits nothing (no crash)."""
+    tg.set_dependencies(_deps(FakeEngine(), FakeAdapter(content="silent")))
+    graph = _build_graph(_deps(FakeEngine(), FakeAdapter(content="silent")))
+    result = asyncio.run(graph.ainvoke(_base_state()))
+    assert result.get("done") is True
