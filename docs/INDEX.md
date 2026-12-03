@@ -39,10 +39,11 @@ Design specs that provide raw material for coding the harness. Status reflects i
 | Engine (MCP server) | COMPLETE | branch `feature/mcp-engine-v1`, merged at `0f57b3a`; 16 v1 tools, state machine + persistence + event log, stdio transport. |
 | Backend state machine (Units 1-2) | COMPLETE | `backend/room_session.py`, `backend/turn_buffer.py`, ... |
 | Wire layer (Unit 3, WS/SSE) | COMPLETE | `backend/wire/` (`dispatch.py`, `ws_transport.py`, `sse_transport.py`, ...). |
-| [wire-endpoints.md](mvp/wire-endpoints.md) | IMPLEMENTED | Authoritative endpoint reference for every wire message/event as implemented in `backend/wire/` (schemas, routing, gate/role guards, transport framing). Code-derived; the producer layer (host bridge + server-event emission) is pending. Read this to build a client against the protocol.
+| [wire-endpoints.md](mvp/wire-endpoints.md) | IMPLEMENTED | Authoritative endpoint reference for every wire message/event as implemented in `backend/wire/` (schemas, routing, gate/role guards, transport framing). Code-derived; the producer layer (host bridge control path merged at `a68b0f6`, server-event emission still pending). Read this to build a client against the protocol.
 | Harness loop (Unit 4) | COMPLETE | `backend/harness/turn_graph.py` plus checkpoint store, LLM adapter, and tiers. |
 | Mid-turn CANCEL flow (Unit 5) | COMPLETE | `backend/harness/turn_bookkeeping.py`, `abort.py`, `cancel.py`, and the `__canceled__` terminal routing in `turn_graph.should_continue`. |
 | Host / dispatcher (Unit 6 / H2) | COMPLETE | `backend/harness/dispatcher.py` plus `host_run_handle.py`. Merged at `cf8a7ca`. |
+| Host bridge control path (HB0) | COMPLETE | `backend/host_bridge.py` - registers a real handler per DispatchAction on each WebSocketSession (RUN_TURN, APPROVAL, CANCEL, CHAT_APPEND, UNKNOWN); sync handlers schedule async dispatcher primitives as tasks. Merged at `a68b0f6`. Server-event emission seam (graph narration/events) is the NEXT unit and touches harness code. |
 | Frontend (chat app) | PENDING | per `docs/mvp/harness.md`; only a stub README exists under `frontend/`. |
 
 ## Adversarial Review
@@ -55,7 +56,7 @@ Design specs that provide raw material for coding the harness. Status reflects i
 
 - Design phase: complete.
 - Engine: implemented and merged (`0f57b3a`); 16 v1 tools, state machine + persistence + event log, stdio transport.
-- Harness: built from scratch in ordered Units (1-6), all merged to `master` at `cf8a7ca`. The LangGraph loop, mid-turn cancel flow, and host dispatcher are complete.
+- Harness: built from scratch in ordered Units (1-6), all merged to `master` at `cf8a7ca`. The LangGraph loop, mid-turn cancel flow, and host dispatcher are complete. The host bridge control path (HB0) is merged at `a68b0f6`; the graph-output emission seam (HB1) is next.
 - Wire layer (WebSocket/SSE): complete.
 - Frontend (chat app): pending -- comes last. See `docs/mvp/harness.md`.
 - Full suite green (328 passed), ruff clean, ASCII clean. See `CONTINUATION_PROMPT.md` for per-unit history and the next immediate step.

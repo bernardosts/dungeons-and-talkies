@@ -93,14 +93,30 @@ Adversarially reviewed the complete Unit 5 mid-turn CANCEL flow and closed every
 The decision is locked: **build the frontend last.** The frontend comes after every
 backend piece -- including the host dispatcher, which is now complete.
 
-Host integration is DONE (merged at `cf8a7ca`): `backend/harness/dispatcher.py`
-(`HarnessDispatcher`) implements the request lifecycle from `request-lifecycle.md`
-section 5 (`acquire_lock -> fresh_state -> run_until_complete -> release_lock`, plus
-resume/reaper), owns the live run handle, and wires `DispatchAction.CANCEL` to
-`handle_cancel(room_id, run_handle)`. `HostRunHandle` maps the dispatcher-owned
-`RunState` into the cancel contract (drain / task.cancel / `__canceled__`).
+Host integration has TWO layers, both now merged:
 
-**Frontend** (per `docs/mvp/harness.md`) is next and is the only remaining work:
+1. Dispatcher (Unit 6 / H2, `cf8a7ca`): `backend/harness/dispatcher.py`
+   (`HarnessDispatcher`) implements the request lifecycle from `request-lifecycle.md`
+   section 5 (`acquire_lock -> fresh_state -> run_until_complete -> release_lock`, plus
+   resume/reaper), owns the live run handle, and wires `DispatchAction.CANCEL` to
+   `handle_cancel(room_id, run_handle)`. `HostRunHandle` maps the dispatcher-owned
+   `RunState` into the cancel contract (drain / task.cancel / `__canceled__`).
+2. Host bridge control path (HB0, `a68b0f6`): `backend/host_bridge.py` registers a real
+   handler per DispatchAction on each WebSocketSession (RUN_TURN transitions OPEN->ACTIVE
+   and schedules run_turn as a task; APPROVAL maps approve/reject/edit to set_room_decision;
+   CANCEL schedules on_cancel; CHAT_APPEND buffers; UNKNOWN emits an error). Handlers are
+   synchronous, so async dispatcher primitives are scheduled as tasks.
+
+**Still OPEN before the frontend can receive live events: the graph-output emission seam
+(HB1).** The turn graph nodes (turn_graph.py) currently emit narration/events into graph
+state only -- `turn_graph.publish()` states it "emits to no wire". No node writes server
+events to the transport. HB1 must inject an emitter into the harness so graph-produced
+narration, per-tool events, pending_approval, room_status and history reach the wire. This
+touches harness code (turn_graph.py / dispatcher.py) and needs its own design decision +
+independent review before the frontend is wired up.
+
+**Frontend** (per `docs/mvp/harness.md`) is the final piece, after HB1 closes the emission
+seam so live events actually flow:
 registration/identity, room model, session-kickoff states, event loop, context
 payload, approval tiers, DM steer channel, narration layer, character visibility.
 
