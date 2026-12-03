@@ -75,8 +75,8 @@ All stream over SSE (and WS). Schemas are implemented and validated in `messages
 Field notes:
 
 - `narration.speaker` - optional speaker label; omitted when unset.
-- `event.seq` - monotonic, backend-assigned sequence number. The mapping between this wire `seq` and the engine event-log id is unspecified (open item O2).
-- `event.kind` - a free-form string with no enum constraint (open item O3).
+- `event.seq` - monotonic, backend-assigned sequence number, authoritative end-to-end in the wire layer (see O2). The wire-`seq` to engine-event-id mapping is a host-bridge concern (pending).
+- `event.kind` - a free-form string carrying the engine's own event-log kind; mapping to wire semantics is a host-bridge concern (pending, see O3).
 - `history.narration` - a list of narration strings; `roster` and `encounter` are opaque objects.
 
 ## 6. Status matrix
@@ -94,8 +94,8 @@ Field notes:
 ## 7. Open protocol items
 
 - ~~O1 - `room.join` requires `room_id` on the wire.~~ **RESOLVED (commit `a67188d`, Design 2).** `RoomJoin.room_id` is now optional (`str | None = None`); `from_json` accepts a join by `name` + `invite_code` with an absent/null `room_id`, matching harness.md section 13. The backend resolves `invite_code` -> `room_id` in the host bridge (pending) and returns it on join. `dispatch.route()` is unchanged (it echoes `room_id`, which is `null` on an invite-code join).
-- **O2 - `event.seq` vs engine event id.** The wire `seq` is described as "backend-assigned monotonic," but `replay.py`'s `StateEvent(seq, ...)` takes the engine log id. The mapping between the two is unspecified.
-- **O3 - `event.kind` is unconstrained.** No enum maps engine event-log kinds (`session_started`, `encounter_started`, ...) to wire `Event.kind`. Works but is free-form.
+- **O2 - `event.seq` vs engine event id.** RESOLVED (doc). The wire layer is engine-agnostic by design: `seq` is a backend-assigned monotonic number owned end-to-end by the wire layer (`replay.py` / `EventLog`), so it already matches the `seq` carried by `event` and `history`. No mismatch exists within the wire contract. The mapping between the wire `seq` and the engine event-log id is a host-bridge concern (pending) where engine events are ingested and assigned a wire `seq`.
+- **O3 - `event.kind` is unconstrained.** RESOLVED (doc). The wire layer is engine-agnostic by design, so `kind` is intentionally a free-form string that carries the engine's own event-log kind (`session_started`, `encounter_started`, ...). No enum belongs in the wire layer; mapping engine kinds to wire semantics is a host-bridge concern (pending). Free-form is correct here, not a gap.
 - **O4 - approval decision vocabulary.** Wire uses `approve | reject | edit`; the harness graph/reaper use `approve | decline | edit`. `apply_dm_decision` now treats `reject` as `decline` (commit `3f65db2`), so a rejected approval resolves deterministically once wired. No separate intake layer is required.
-- **O5 - reconnect / `resume` message.** harness.md section 13 references a `resume` message (room_id + last-seen seq) for reconnect replay, but no such wire type or handler exists. Add it or cut it from the spec.
-- **O6 - multi-identity future-proofing.** harness.md notes multi-identity rooms "would carry an `identity_id` on `chat`," but `Chat` has no such field; adding it later needs a schema change.
+- **O5 - reconnect / `resume` message.** RESOLVED (commit `dc31d62`). The `resume` client message (`room_id` + last-seen `seq`) is now implemented in `messages.py`, routed by `dispatch.route()` (DispatchAction.RESUME), and validated. On reconnect the frontend sends `resume`; the backend re-sends `history` and replays events with `seq > last-seen`. The handler itself is a host-bridge stub (pending), consistent with every other client message.
+- **O6 - multi-identity future-proofing.** TRACKED (not needed now). harness.md notes multi-identity rooms "would carry an `identity_id` on `chat`," but `Chat` has no such field; adding it later needs a schema change. Deferred until multi-identity is required.
