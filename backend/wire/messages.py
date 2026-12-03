@@ -162,6 +162,21 @@ class RoomLeave(_WireMessageBase):
     room_id: str
 
 
+@dataclass
+class Resume(_WireMessageBase):
+    """resume: reconnect and replay state events after last-seen seq.
+
+    ``room_id`` identifies the room; ``seq`` is the last-seen wire ``seq``
+    (exclusive) -- the backend replays every event whose ``seq`` is greater.
+    The wire ``seq`` is authoritative end-to-end, so this value matches the
+    ``seq`` carried by ``event`` / ``history`` messages.
+    """
+
+    _TYPE = "resume"
+    room_id: str
+    seq: int
+
+
 # ---------------------------------------------------------------------------
 # Server event dataclasses (backend -> frontend)
 # ---------------------------------------------------------------------------
@@ -230,6 +245,7 @@ WIRE_CLIENT_TYPES = frozenset(
     {
         "room.create",
         "room.join",
+        "resume",
         "chat",
         "steer",
         "run_turn",
@@ -262,6 +278,7 @@ ALL_TYPES = WIRE_CLIENT_TYPES | WIRE_SERVER_TYPES
 _DISPATCH: dict[str, type[WireMessage]] = {
     "room.create": RoomCreate,
     "room.join": RoomJoin,
+    "resume": Resume,
     "chat": Chat,
     "steer": Steer,
     "run_turn": RunTurn,
@@ -409,5 +426,11 @@ def from_json(raw: str) -> WireMessage:
         raise WireValidationError(
             "history requires non-null 'narration', 'roster' and 'encounter'"
         )
+    if cls is Resume and (
+        parsed.get("seq") is None
+        or not isinstance(parsed.get("seq"), int)
+        or isinstance(parsed.get("seq"), bool)
+    ):
+        raise WireValidationError("resume requires a non-null integer 'seq'")
 
     return cls(**kwargs)
