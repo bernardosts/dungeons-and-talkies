@@ -58,4 +58,4 @@ Design specs that provide raw material for coding the harness. Status reflects i
 - Harness: built from scratch in ordered Units (1-6), all merged to `master` at `cf8a7ca`. The LangGraph loop, mid-turn cancel flow, and host dispatcher are complete.
 - Wire layer (WebSocket/SSE): complete.
 - Frontend (chat app): pending -- comes last. See `docs/mvp/harness.md`.
-- Full suite green (319 passed), ruff clean, ASCII clean. See `CONTINUATION_PROMPT.md` for per-unit history and the next immediate step.
+- Full suite green (328 passed), ruff clean, ASCII clean. See `CONTINUATION_PROMPT.md` for per-unit history and the next immediate step.

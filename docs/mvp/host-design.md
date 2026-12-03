@@ -195,7 +195,7 @@ gate hangs one of 3-4 async players. The reaper resolves the waiter with a decli
         self._decision_waiters[room_id] = future
         try:
             return await asyncio.wait_for(future, timeout=self._reaper_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:   # asyncio.TimeoutError is TimeoutError in Python 3.11+
             return {"action": "decline", "approval_id": None}   # reaper auto-decline
         finally:
             self._decision_waiters.pop(room_id, None)
@@ -211,8 +211,18 @@ The dispatcher owns on_cancel(room_id), which supplies the real RunHandle to can
 handle_cancel:
 
     async def on_cancel(room_id):
-        handle = self._run_handle_for(room_id)     # HostRunHandle for the in-flight run
-        return await handle_cancel(room_id, handle)
+        handle = HostRunHandle(self, room_id)      # HostRunHandle for the in-flight run
+        outcome = await handle_cancel(room_id, handle)   # case (a) marks __canceled__ / case (b) drains
+        future = self._decision_waiters.get(room_id)     # ALSO resolve a parked gate waiter below
+        if future is not None and not future.done():
+            future.set_result({"action": "decline", "approval_id": None})
+        return outcome
+
+NOTE: resolving the parked waiter here (after handle_cancel) is what frees a PAUSED_AT_GATE
+cancel immediately instead of waiting for the reaper's ~30s timeout. set_room_decision(room_id,
+decision) resolves the same `_decision_waiters` future and is a SYNC def (unlike on_cancel/
+run_turn); it only touches an asyncio Future, so calling it from the event loop is safe, but a
+host that calls it from another thread must use asyncio.to_thread to avoid a RuntimeError.
 
 handle_cancel dispatches on handle.run_state() (cancel-flow.md section 6, cancel.py):
 - PAUSED_AT_GATE: await handle.mark_canceled(handle.checkpoint_config())  # case (a) sets __canceled__

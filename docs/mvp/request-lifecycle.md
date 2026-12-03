@@ -325,19 +325,30 @@ run_until_complete is the loop that drives the graph to a finished state:
 
     run_until_complete(room_id, state):
         loop:
+            task = create_task(graph.ainvoke(state, config=config, control=control))
             try:
-                state = graph.invoke(state)          # runs until end/publish OR interrupt
-            except GraphInterrupt:
-                decision = wait_for_resume(room_id)  # blocks on the gate; lock still held
-                state = graph.resume(resume_input(decision))   # resume same checkpoint
-                continue
-            return state                             # published; done
+                state = await task
+            except GraphDrained:          # cancel case (b): cooperative drain at a super-step
+                return                     # published; loop exits
+            except GraphRecursionError:   # hard stop: max_iterations exceeded
+                return                     # published; loop exits
+            interrupts = state.get("__interrupt__") or []   # interrupt-HELD pattern (no raise)
+            if not interrupts:
+                return                     # published / done
+            decision = wait_for_resume(room_id)  # blocks on the gate; lock still held
+            aupdate_state(config, {"__interrupt__": True, "dm_decision": decision},
+                          as_node="await_dm_decision")
+            state = None                   # loop resumes via ainvoke(None, config) at same checkpoint
 
-graph.interrupt() (await_dm_decision) raises GraphInterrupt; run_until_complete catches it,
-waits for the DM's decision (approval or steer-as-decision), and resumes the SAME checkpoint.
-The lock acquired in the dispatcher stays held across this entire loop - it is released only
-when run_until_complete returns after publish (the dispatcher's finally). So a gate never frees
-the room for another turn.
+With langgraph 1.2.24 the gate does NOT raise. await_dm_decision HELDs the interrupt in the
+returned state as `__interrupt__`; run_until_complete inspects it instead of catching an
+exception. It waits for the DM's decision (approval or steer-as-decision), then aupdate_state
+injects the decision at the SAME node and the loop resumes the SAME checkpoint via
+ainvoke(None). The lock acquired in the dispatcher stays held across this entire loop - it is
+released only when run_until_complete returns after publish (the dispatcher's finally). So a
+gate never frees the room for another turn. Two extra termination paths exist: GraphDrained
+(cancel case-b cooperative drain) and GraphRecursionError (max-iterations hard stop); both exit
+the loop and return.
 
 The loop terminates when the LLM emits only narration (empty response_tools, no
 pending approvals) or when max_iterations is reached (langgraph-design.md section 10).
