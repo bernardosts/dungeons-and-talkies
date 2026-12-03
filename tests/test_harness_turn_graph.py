@@ -470,6 +470,16 @@ def test_apply_dm_decision_decline_discards() -> None:
     assert engine.call_log == []
 
 
+def test_apply_dm_decision_reject_discards() -> None:
+    """The wire decision 'reject' maps to decline: the engine is never called and the approval is cleared."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = asyncio.run(tg.apply_dm_decision(_base_state(pending_approvals=[_gated_approval()], dm_decision={"action": "reject", "approval_id": "approval-1"})))
+    assert result["tool_results"] == []
+    assert result["pending_approvals"] == []
+    assert engine.call_log == []
+
+
 def test_apply_dm_decision_edit_merges_args() -> None:
     """An edit decision re-runs the tool with edits merged into the args, flagged edited:True."""
     engine = FakeEngine()

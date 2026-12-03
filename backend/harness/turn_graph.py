@@ -340,8 +340,9 @@ async def apply_dm_decision(state: State) -> State:
                 }
             )
 
-        elif action == "decline":
-            # Discard: the gated tool never commits; nothing is appended.
+        elif action == "decline" or action == "reject":
+            # Discard: the gated tool never commits; nothing is appended. Both the graph's
+            # native "decline" and the wire's "reject" (approval round-trip) map here.
             continue
 
         elif action == "edit":
