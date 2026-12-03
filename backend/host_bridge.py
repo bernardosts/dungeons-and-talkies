@@ -1,10 +1,11 @@
-"""Host bridge (Unit HB0 - producer-layer bootstrap): inbound wire message -> dispatcher/room-machine primitive.
+"""Host bridge (Units HB0 + HB1): inbound wire message -> dispatcher/room-machine control path (HB0), plus the
+output emitter sink that pushes graph-produced narration/events to the transport (HB1).
 
 This is the first unit of the host bridge. It wires the transport handler seam to the harness
 dispatcher primitives and the room session machine so an inbound wire message reaches real logic
-instead of a stub. It does NOT yet touch harness graph/dispatcher code and does NOT emit the
-graph's produced narration/events (that output-emission seam is a follow-up unit that injects an
-emitter into the turn graph - see docs/mvp/host-bridge-design.md).
+instead of a stub. It also owns the output emitter sink (Unit HB1) wired into the harness
+dispatcher, so graph-produced narration/events reach the transport through this class; the emitter
+is registered via dispatcher.register_emitter() - see docs/mvp/host-bridge-design.md.
 
 What this unit covers (control path, harness-independent):
 
@@ -32,7 +33,14 @@ from backend.harness.dispatcher import HarnessDispatcher
 from backend.room_session import RoomNotFoundError, RoomSessionManager
 from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction
-from backend.wire.messages import Error, WireMessage
+from backend.wire.messages import (
+    Error,
+    Event,
+    Narration,
+    PendingApproval,
+    RoomStatus,
+    WireMessage,
+)
 from backend.wire.session_registry import ConnectionRegistry
 from backend.wire.ws_transport import WirePushSink
 
@@ -51,8 +59,8 @@ class HostBridge:
 
     Holds the harness dispatcher, the room session manager, and the connection registry. Async
     dispatcher primitives are scheduled as tasks (the transport handler is synchronous); the sync
-    set_room_decision primitive is called directly. Output emission of graph-produced narration/
-    events is deferred to the emitter-seam unit.
+    set_room_decision primitive is called directly. It also implements the emitter sink (HB1) that
+    graph nodes call; dispatcher.register_emitter() wires it in.
     """
 
     def __init__(
@@ -106,6 +114,46 @@ class HostBridge:
             return
         for conn in self._registry.lookup_by_room(room_id):
             self._sink.push(conn.conn_id, event)
+
+    # --------------------------------------------------------------------------- #
+    # output emitter sink (HB1)
+    # --------------------------------------------------------------------------- #
+    def emit(self, room_id: str | None, event_type: str, payload: object) -> None:
+        """HostBridge emitter sink wired into the dispatcher via register_emitter().
+
+        Graph nodes call this to push produced output to the transport. All wire-schema knowledge lives in
+        the host bridge; harness code only passes (event_type, payload). Unknown room_id is a no-op.
+        """
+        if room_id is None:
+            return
+        self._emit_to_room(room_id, self._build_event(event_type, payload))
+
+    def _build_event(self, event_type: str, payload: object) -> WireMessage:
+        """Map (event_type, payload) to a typed server event. seq is assigned only on the generic Event type.
+
+        The other typed events (Narration/PendingApproval/RoomStatus) carry no seq field -- this matches the
+        existing Error pattern and the wire schema; see backend/wire/messages.py.
+        """
+        data = payload if isinstance(payload, dict) else {}
+        if event_type == "narration":
+            return Narration(text=str(data.get("text", "")), speaker=data.get("speaker"))
+        if event_type == "pending_approval":
+            return PendingApproval(
+                approval_id=str(data.get("approval_id", "")),
+                tool=str(data.get("tool", "")),
+                summary=str(data.get("summary", "")),
+            )
+        if event_type == "room_status":
+            return RoomStatus(status=str(data.get("status", "")))
+        if event_type == "event":
+            # The wire contract mandates a non-null 'payload' on Event (from_json validates it), so an
+            # event emitted without a nested payload must still carry one. Default to an empty object;
+            # this keeps turn_complete (and any future generic event) able to round-trip through from_json.
+            payload = data.get("payload")
+            if payload is None:
+                payload = {}
+            return Event(seq=self._next_seq(), kind=str(data.get("kind", "")), payload=payload)
+        raise ValueError(f"unknown event_type: {event_type!r}")
 
     # ------------------------------------------------------------------
     # control-path handlers

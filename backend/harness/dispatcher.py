@@ -15,7 +15,7 @@ from langgraph.runtime import RunControl
 from backend.harness.cancel import ROOM_MANAGER, RunState, handle_cancel
 from backend.harness.host_run_handle import HostRunHandle
 from backend.harness.turn_bookkeeping import TurnBookkeeping, make_turn_bookkeeping
-from backend.harness.turn_graph import build_graph
+from backend.harness.turn_graph import Emitter, build_graph, set_emitter
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +41,8 @@ class HarnessDispatcher:
             "tiers": tiers,
             "tools": [],
             "checkpoint": saver,
+            # Emitter sink (set via register_emitter); None until the host bridge wires it. Read live by nodes.
+            "emitter": None,
         }
         self._graph = build_graph(deps)
         # Per-room state (all dicts keyed by room_id).
@@ -53,6 +55,20 @@ class HarnessDispatcher:
         self._decision_waiters: dict[str, asyncio.Future[dict[str, object] | None]] = {}
         # Reaper timeout (seconds): a gate held past this is abandoned (declined).
         self._reaper_timeout = 30.0
+        # Output emitter sink (set via register_emitter); None until the host bridge wires it.
+        self._emitter: Emitter | None = None
+
+    # --------------------------------------------------------------------------- #
+    # Output emitter wiring (HB1)
+    # --------------------------------------------------------------------------- #
+    def register_emitter(self, emitter: Emitter) -> None:
+        """Wire the output sink used by graph nodes to push produced events to the transport.
+
+        Called once by the host bridge bootstrap. Nodes read _DEPS["emitter"] live at call time, so this can
+        run after __init__; runs started before registration simply emit nothing.
+        """
+        self._emitter = emitter
+        set_emitter(emitter)
 
     # --------------------------------------------------------------------------- #
     # Primitive accessors (HostRunHandle resolves these through the dispatcher)
@@ -136,6 +152,23 @@ class HarnessDispatcher:
             if not interrupts:
                 self._run_state[room_id] = RunState.IDLE
                 return  # published / done
+            # Gate open: the DM must decide. Emit one pending_approval per held approval so the DM sees the
+            # request promptly, before we park and wait for the decision (interrupt stays HELD).
+            if self._emitter is not None:
+                for _intr in interrupts:
+                    payload = getattr(_intr, "value", _intr)
+                    approvals = payload.get("approvals") if isinstance(payload, dict) else None
+                    if approvals:
+                        for approval in approvals:
+                            self._emitter(
+                                room_id,
+                                "pending_approval",
+                                {
+                                    "approval_id": approval.get("approval_id"),
+                                    "tool": approval.get("tool"),
+                                    "summary": approval.get("summary"),
+                                },
+                            )
             # Gate open: interrupt is HELD; park and wait for the DM decision (reaped on timeout).
             self._run_state[room_id] = RunState.PAUSED_AT_GATE
             decision = await self._wait_for_decision(room_id)

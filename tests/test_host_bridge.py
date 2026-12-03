@@ -11,11 +11,23 @@ ASCII only.
 import asyncio
 import uuid
 
+import pytest
+
 from backend.harness.cancel import ROOM_MANAGER
 from backend.host_bridge import HostBridge
 from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction
-from backend.wire.messages import Approval, Cancel, Chat, Error, RunTurn
+from backend.wire.messages import (
+    Approval,
+    Cancel,
+    Chat,
+    Error,
+    Event,
+    Narration,
+    PendingApproval,
+    RoomStatus,
+    RunTurn,
+)
 from backend.wire.session_registry import ConnectionRegistry, Role
 from backend.wire.ws_transport import WirePushSink
 
@@ -252,3 +264,93 @@ def test_emit_to_unknown_room_is_noop() -> None:
         assert sink.all_frames() == []
 
     asyncio.run(step())
+
+
+# --------------------------------------------------------------------------- #
+# Output emitter sink (Unit HB1): emit() + _build_event() mapping
+# --------------------------------------------------------------------------- #
+
+
+def test_build_event_narration():
+    """_build_event maps (narration, {text}) to a Narration carrying the text."""
+    bridge, _, _ = _bridge()
+    msg = bridge._build_event("narration", {"text": "the dragon roars"})
+    assert isinstance(msg, Narration)
+    assert msg.text == "the dragon roars"
+    assert msg.speaker is None
+
+
+def test_build_event_pending_approval():
+    """_build_event maps (pending_approval, {...}) to a PendingApproval with the approval fields."""
+    bridge, _, _ = _bridge()
+    msg = bridge._build_event(
+        "pending_approval",
+        {"approval_id": "a1", "tool": "character.create", "summary": "char create"},
+    )
+    assert isinstance(msg, PendingApproval)
+    assert msg.approval_id == "a1"
+    assert msg.tool == "character.create"
+    assert msg.summary == "char create"
+
+
+def test_build_event_room_status():
+    """_build_event maps (room_status, {status}) to a RoomStatus carrying the status."""
+    bridge, _, _ = _bridge()
+    msg = bridge._build_event("room_status", {"status": "ACTIVE"})
+    assert isinstance(msg, RoomStatus)
+    assert msg.status == "ACTIVE"
+
+
+def test_build_event_event_assigns_monotonic_seq():
+    """The generic Event type carries a monotonically increasing wire seq."""
+    bridge, _, _ = _bridge()
+    e1 = bridge._build_event("event", {"kind": "turn_complete"})
+    e2 = bridge._build_event("event", {"kind": "turn_complete"})
+    assert isinstance(e1, Event) and isinstance(e2, Event)
+    assert e1.seq != e2.seq
+
+
+def test_build_event_unknown_type_raises():
+    """An unknown event_type raises ValueError (fail loud, not silently)."""
+    bridge, _, _ = _bridge()
+    with pytest.raises(ValueError):
+        bridge._build_event("bogus", {})
+
+
+def test_emit_narration_fans_out_to_room():
+    """emit() builds the message and fans it out to every connection bound to the room."""
+    async def step() -> None:
+        bridge, registry, sink = _bridge()
+        rid = _room()
+        registry.register("c1", None, Role.PLAYER)
+        registry.bind_connection("c1", rid)
+        sink.subscribe("c1")
+        bridge.emit(rid, "narration", {"text": "hi"})
+        assert len(sink.drain("c1")) == 1
+
+    asyncio.run(step())
+
+
+def test_emit_null_room_is_noop():
+    """emit() with a None room_id pushes nothing to the wire."""
+    async def step() -> None:
+        bridge, _registry, sink = _bridge()
+        sink.subscribe("c1")
+        bridge.emit(None, "narration", {"text": "hi"})
+        assert sink.all_frames() == []
+
+
+def test_build_event_generic_event_roundtrips_without_payload():
+    """A generic event emitted without a nested payload still round-trips through from_json.
+
+    The wire contract mandates a non-null 'payload' on Event; an empty object satisfies it. This
+    guards the turn_complete crash where to_json() would drop a None payload and from_json() would
+    reject the frame (WireValidationError).
+    """
+    from backend.wire.messages import from_json
+
+    bridge, _, _ = _bridge()
+    msg = bridge._build_event("event", {"kind": "turn_complete"})
+    assert isinstance(msg, Event)
+    reparsed = from_json(msg.to_json())  # must not raise WireValidationError
+    assert reparsed.kind == "turn_complete"

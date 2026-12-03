@@ -346,3 +346,33 @@ def test_graph_drain_case_b():
         asyncio.run(_run_graph_test(FakeEngine(), SlowAdapter(content="Slow turn."), _body))
     finally:
         ROOM_MANAGER.close_room(room_id)
+
+
+def test_gate_open_emits_pending_approval():
+    """A gate-open turn emits one pending_approval per held approval before parking at PAUSED_AT_GATE."""
+    room_id = "room-gate-emitter"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE)
+
+            approvals = [e for e in events if e[1] == "pending_approval"]
+            assert len(approvals) == 1
+            rid, _et, payload = approvals[0]
+            assert rid == room_id
+            assert payload["approval_id"] == "approval-1"
+            assert payload["tool"] == "character.create"
+
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            await task
+
+        adapter = TwoPhaseAdapter(
+            content="The gate opens.",
+            tool_calls=[{"name": "character.create", "args": {"session_id": "session-1", "name": "Gnome"}}],
+        )
+        asyncio.run(_run_graph_test(FakeEngine(), adapter, _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
