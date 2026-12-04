@@ -7,6 +7,8 @@ the ASGI lifespan (not in ``create_app``) so injectable components can be suppli
 Outbound server events stream over SSE (``text/event-stream``) and inbound client messages arrive over
 a separate HTTP endpoint that shares the same sink + dispatch core as the WebSocket transport -- this is
 the SSE deployment. The WS transport has no outbound path, so it is not used here.
+The inbound endpoint resolves connections through the connection registry (register-if-absent),
+and an SSE disconnect removes the connection record from the registry.
 
 Imports: stdlib + Starlette + backend.wire.* + backend.engine_client + harness + host_bridge + room_session.
 ASCII only. Modern type syntax. No emoji/arrows/box-drawing anywhere."""
@@ -108,7 +110,7 @@ class _HttpInboundSession:
             self._sink.push(self._conn.conn_id, event)
 
 
-async def _sse_gen(sink: WirePushSink, conn_id: str) -> AsyncIterator[str]:
+async def _sse_gen(sink: WirePushSink, conn_id: str, registry: ConnectionRegistry) -> AsyncIterator[str]:
     """SSE body iterator for one connection.
 
     The generator wrapper is REQUIRED so Starlette's response teardown propagates to
@@ -116,36 +118,48 @@ async def _sse_gen(sink: WirePushSink, conn_id: str) -> AsyncIterator[str]:
     formats each frame as ``data: ...\\n\\n`` (see ``sse_transport.py``), so the frame is yielded as-is
     -- yielding it again (as a naive ``data: {frame}\\n\\n``) would double-wrap and produce malformed
     SSE, which breaks the SSE-deployment end-to-end goal. The wrapper's only purpose is lifecycle.
+    It also drops the connection record from the registry on teardown (OBS-2), so a disconnect does
+    not leak the record for the process lifetime.
     """
-    async with SSESession(sink, conn_id) as session:
-        async for frame in session:
-            yield frame
+    try:
+        async with SSESession(sink, conn_id) as session:
+            async for frame in session:
+                yield frame
+    finally:
+        # OBS-2: on client disconnect, drop the connection record so it does not leak for
+        # the process lifetime. The response teardown closes this generator, so this runs
+        # exactly when the SSE stream ends (same hook that stops SSESession's pump).
+        registry.remove(conn_id)
 
 
 def _sse_endpoint(request: Request) -> Response:
     """GET /sse/{conn_id}: register the connection (Role.PLAYER) and open the SSE stream for it."""
     conn_id = request.path_params["conn_id"]
     app = request.app
-    conn = app.state.registry.register(conn_id, identity=None, role=Role.PLAYER)
-    app.state.conns[conn_id] = conn
+    app.state.registry.register(conn_id, identity=None, role=Role.PLAYER)
     return StreamingResponse(
-        _sse_gen(app.state.sink, conn_id), media_type="text/event-stream"
+        _sse_gen(app.state.sink, conn_id, app.state.registry), media_type="text/event-stream"
     )
 
 
 async def _inbound_endpoint(request: Request) -> Response:
     """POST /inbound: share the sink + dispatch core with the WS transport (one iteration of run()).
 
-    Reads the X-Conn-Id header, resolves the registered connection, then parses the frame (reporting a
-    framing error as an ``error`` event when ``from_json`` rejects it) and runs the bridge session's
-    registered handlers for the routed action.
+    Reads the X-Conn-Id header, resolves the connection through the registry (register-if-absent),
+    then parses the frame (reporting a framing error as an ``error`` event when ``from_json`` rejects
+    it) and runs the bridge session's registered handlers for the routed action.
     """
     app = request.app
     conn_id = request.headers.get("x-conn-id")
-    if conn_id is None or conn_id not in app.state.conns:
+    if conn_id is None:
         return JSONResponse({"error": "missing or unknown connection id (X-Conn-Id)"}, status_code=400)
 
-    conn = app.state.conns[conn_id]
+    # OBS-1 reconciliation (host-bootstrap.md section 4.2 step 3): the registry is the
+    # single source of truth. register() is idempotent - it returns the existing Connection
+    # when the conn_id is known, and creates one (room_id=None) when it is not. A present-but-
+    # unknown conn_id is therefore registered and processed, never rejected with a 400; if its
+    # SSE stream is not open, sink.push is simply a no-op and the client receives nothing.
+    conn = app.state.registry.register(conn_id, identity=None, role=Role.PLAYER)
     session = _HttpInboundSession(conn=conn, registry=app.state.registry, sink=app.state.sink)
     bridge = app.state.bridge
     bridge.register(session)
@@ -234,7 +248,6 @@ def create_app(
         app.state.room_mgr = room_manager
         app.state.registry = registry
         app.state.bridge = bridge
-        app.state.conns = {}  # {conn_id: Connection}; registry has no lookup(conn_id) lookup.
 
         try:
             yield
