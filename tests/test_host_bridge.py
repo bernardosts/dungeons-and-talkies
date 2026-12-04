@@ -13,7 +13,7 @@ import uuid
 
 import pytest
 
-from backend.harness.cancel import ROOM_MANAGER
+from backend.harness.cancel import ROOM_MANAGER, RunState
 from backend.host_bridge import HostBridge
 from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction
@@ -30,6 +30,7 @@ from backend.wire.messages import (
     RoomLeave,
     RoomStatus,
     RunTurn,
+    Steer,
 )
 from backend.wire.session_registry import ConnectionRegistry, Role
 from backend.wire.ws_transport import WirePushSink
@@ -42,6 +43,10 @@ class FakeDispatcher:
         self.run_turn_calls: list[str] = []
         self.cancel_calls: list[str] = []
         self.decisions: list[tuple[str, dict]] = []
+        self.run_state: RunState = RunState.IDLE
+
+    def run_state_for(self, room_id: str) -> RunState:
+        return self.run_state
 
     async def run_turn(self, room_id: str) -> None:
         self.run_turn_calls.append(room_id)
@@ -87,6 +92,7 @@ def test_register_wires_all_control_actions() -> None:
         DispatchAction.ROOM_CREATE,
         DispatchAction.ROOM_JOIN,
         DispatchAction.ROOM_LEAVE,
+        DispatchAction.STEER,
     }
 
 
@@ -684,3 +690,96 @@ def test_room_leave_event_roundtrips() -> None:
     reparsed = from_json(event.to_json())  # must not raise WireValidationError
     assert reparsed.kind == "room_left"
     assert reparsed.payload == event.payload
+
+
+# --------------------------------------------------------------------------- #
+# STEER handler (Unit HB3-6): sync handler -> plain sync tests
+# --------------------------------------------------------------------------- #
+
+
+def test_steer_appends_dm_steer_to_buffer() -> None:
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_steer(Steer(text="go faster", room_id=rid), registry, conn)
+    assert events == []
+    flushed = ROOM_MANAGER.flush_buffer(rid)
+    assert flushed == [{"role": "dm_steer", "text": "go faster"}]
+
+
+def test_steer_unknown_room_emits_error() -> None:
+    bridge, registry, _ = _bridge()
+    other = _room()
+    ROOM_MANAGER.create_room(other, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_steer(Steer(text="x", room_id="no-such-room"), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    # The other room's buffer is untouched.
+    assert ROOM_MANAGER.flush_buffer(other) == []
+
+
+def test_steer_closed_room_emits_error() -> None:
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    ROOM_MANAGER.close_room(rid)
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_steer(Steer(text="x", room_id=rid), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+
+
+def test_steer_returns_no_events() -> None:
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_steer(Steer(text="hush", room_id=rid), registry, conn)
+    assert events == []
+
+
+def test_steer_paused_at_gate_refuses_and_does_not_append() -> None:
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    dispatcher = FakeDispatcher()
+    dispatcher.run_state = RunState.PAUSED_AT_GATE
+    bridge = HostBridge(dispatcher, ROOM_MANAGER, registry, sink)
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_steer(Steer(text="veto it", room_id=rid), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert ROOM_MANAGER.flush_buffer(rid) == []
+
+
+def test_steer_idle_room_appends() -> None:
+    bridge, registry, _ = _bridge()
+    assert bridge._dispatcher.run_state == RunState.IDLE
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_steer(Steer(text="quiet", room_id=rid), registry, conn)
+    assert events == []
+    assert ROOM_MANAGER.flush_buffer(rid) == [{"role": "dm_steer", "text": "quiet"}]
+
+
+def test_steer_seq_not_consumed() -> None:
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    assert bridge._seq == 0
+    bridge._on_steer(Steer(text="ack?", room_id=rid), registry, conn)
+    assert bridge._seq == 0
+
+
+def test_register_wires_steer() -> None:
+    bridge, _, _ = _bridge()
+    session = FakeSession()
+    bridge.register(session)
+    assert DispatchAction.STEER in session.handlers
+    assert session.handlers[DispatchAction.STEER] == bridge._on_steer
+    assert len(session.handlers) == 9

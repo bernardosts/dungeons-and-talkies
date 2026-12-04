@@ -34,8 +34,9 @@ import uuid
 from collections.abc import Callable
 from typing import Protocol
 
+from backend.harness.cancel import RunState
 from backend.harness.dispatcher import HarnessDispatcher
-from backend.room_session import RoomNotFoundError, RoomSessionManager
+from backend.room_session import RoomClosedError, RoomNotFoundError, RoomSessionManager
 from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction
 from backend.wire.messages import (
@@ -47,6 +48,7 @@ from backend.wire.messages import (
     RoomJoin,
     RoomLeave,
     RoomStatus,
+    Steer,
     WireMessage,
 )
 from backend.wire.session_registry import Connection, ConnectionRegistry, Role
@@ -103,6 +105,7 @@ class HostBridge:
         self._register(session, DispatchAction.ROOM_CREATE, self._on_room_create)
         self._register(session, DispatchAction.ROOM_JOIN, self._on_room_join)
         self._register(session, DispatchAction.ROOM_LEAVE, self._on_room_leave)
+        self._register(session, DispatchAction.STEER, self._on_steer)
         self._register(session, DispatchAction.RUN_TURN, self._on_run_turn)
         self._register(session, DispatchAction.APPROVAL, self._on_approval)
         self._register(session, DispatchAction.CANCEL, self._on_cancel)
@@ -280,6 +283,33 @@ class HostBridge:
             self._room_manager.add_chat(msg.room_id, {"role": "player", "text": msg.text})
         except RoomNotFoundError:
             return [Error(message=f"unknown room_id: {room_id}")]
+        return []
+
+    def _on_steer(self, msg: Steer, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+        # Minimal v1 (request-lifecycle.md section 3.2, "Gate CLOSED" branch): a steer is a
+        # turn_request tagged {role: "dm_steer"} appended to the room buffer. It reaches the
+        # model as recent_chat on the NEXT run_turn; folding it into the dm_instruction channel
+        # is a separate dispatcher change (deferred, flagged).
+        # Gate-OPEN steers are NOT interpreted as approvals: Steer carries no approval_id
+        # (messages.py) so any decision would hit ALL pending approvals, and veto-vs-edit
+        # intent is unspecified. Refuse loudly instead of silently vetoing.
+        room_id = msg.room_id
+        try:
+            if self._dispatcher.run_state_for(room_id) == RunState.PAUSED_AT_GATE:
+                return [
+                    Error(
+                        message=(
+                            f"room {room_id} is paused at an approval gate: send an 'approval' "
+                            "message, not a steer"
+                        )
+                    )
+                ]
+            self._room_manager.add_chat(room_id, {"role": "dm_steer", "text": msg.text})
+        except RoomNotFoundError:
+            return [Error(message=f"unknown room_id: {room_id}")]
+        except RoomClosedError:
+            return [Error(message=f"room is closed: {room_id}")]
+        # Invisible to players, not logged as a game event (request-lifecycle.md section 3.2).
         return []
 
     def _on_unknown(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
