@@ -45,6 +45,7 @@ from backend.wire.messages import (
     PendingApproval,
     RoomCreate,
     RoomJoin,
+    RoomLeave,
     RoomStatus,
     WireMessage,
 )
@@ -101,6 +102,7 @@ class HostBridge:
         """
         self._register(session, DispatchAction.ROOM_CREATE, self._on_room_create)
         self._register(session, DispatchAction.ROOM_JOIN, self._on_room_join)
+        self._register(session, DispatchAction.ROOM_LEAVE, self._on_room_leave)
         self._register(session, DispatchAction.RUN_TURN, self._on_run_turn)
         self._register(session, DispatchAction.APPROVAL, self._on_approval)
         self._register(session, DispatchAction.CANCEL, self._on_cancel)
@@ -211,6 +213,29 @@ class HostBridge:
                 seq=self._next_seq(),
                 kind="room_joined",
                 payload={"room_id": room.room_id},
+            )
+        ]
+
+    def _on_room_leave(
+        self, msg: RoomLeave, registry: ConnectionRegistry, conn: Connection
+    ) -> list[WireMessage]:
+        # room.leave is a room-machine message: it does NOT enter the harness
+        # (request-lifecycle.md section 1). Minimal v1 = unbind THIS connection from the
+        # room. Deliberately does NOT touch phase and does NOT remove membership:
+        # membership is an identity->character_id roster binding (roster is
+        # engine-derived, request-lifecycle.md section 3.1 step 3), and the specs never
+        # say leave drops it. Flagged as an assumption.
+        room_id = msg.room_id
+        if not self._room_manager.has_room(room_id):
+            return [Error(message=f"unknown room_id: {room_id}")]
+        registry.unbind_connection(conn.conn_id)
+        # Idempotent: a conn that was never bound still gets the ack (leaving twice is
+        # not an error), so the frontend can treat room_left as "I am out".
+        return [
+            Event(
+                seq=self._next_seq(),
+                kind="room_left",
+                payload={"room_id": room_id},
             )
         ]
 

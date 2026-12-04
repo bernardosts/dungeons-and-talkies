@@ -109,6 +109,21 @@ class ConnectionRegistry:
             if conn is not None:
                 conn.room_id = room_id
 
+    def unbind_connection(self, conn_id: str) -> bool:
+        """Clear the room binding of ``conn_id`` without deleting the record.
+
+        Returns True when a binding was cleared, False when the conn_id is
+        unknown or already unbound (idempotent, no raise). The connection stays
+        in the registry so later ``register``/inbound frames resolve to the same
+        object; delivery to the room simply stops.
+        """
+        with self._lock:
+            conn = self._connections.get(conn_id)
+            if conn is None or conn.room_id is None:
+                return False
+            conn.room_id = None
+            return True
+
     def lookup_by_room(self, room_id: str) -> list[Connection]:
         """Return all connections whose ``room_id`` matches ``room_id``.
 

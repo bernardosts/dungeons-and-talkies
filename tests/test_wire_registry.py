@@ -217,3 +217,50 @@ def test_concurrent_access_does_not_raise_and_stays_consistent() -> None:
     assert not errors, errors
     # All 8 * 500 registrations were removed by their own worker.
     assert len(registry.lookup_by_room("room-x")) == 0
+
+
+def test_unbind_connection_clears_room_binding() -> None:
+    """unbind_connection clears room_id and drops the conn from lookup_by_room,
+    returning True when a binding was actually cleared."""
+    registry = ConnectionRegistry()
+    registry.register("c1", "alice", Role.PLAYER)
+    registry.bind_connection("c1", "room-x")
+
+    cleared = registry.unbind_connection("c1")
+
+    assert cleared is True
+    assert registry.role("c1") is not None
+    conn = registry.lookup_by_identity("alice")
+    assert conn is not None and conn.room_id is None
+    assert registry.lookup_by_room("room-x") == []
+
+
+def test_unbind_unknown_conn_returns_false() -> None:
+    """Unbinding an unknown conn_id is idempotent: returns False, no raise."""
+    registry = ConnectionRegistry()
+
+    assert registry.unbind_connection("missing-conn") is False
+
+
+def test_unbind_twice_returns_false() -> None:
+    """The second unbind of an already-unbound conn returns False (no binding to clear)."""
+    registry = ConnectionRegistry()
+    registry.register("c1", "alice", Role.PLAYER)
+    registry.bind_connection("c1", "room-x")
+
+    assert registry.unbind_connection("c1") is True
+    assert registry.unbind_connection("c1") is False
+
+
+def test_unbind_keeps_identity_and_role() -> None:
+    """Unbind only clears room_id: identity, role, and the record itself survive."""
+    registry = ConnectionRegistry()
+    first = registry.register("c1", "alice", Role.DM)
+    registry.bind_connection("c1", "room-x")
+
+    registry.unbind_connection("c1")
+
+    assert registry.role("c1") == Role.DM
+    same = registry.lookup_by_identity("alice")
+    assert same is first
+    assert same.room_id is None
