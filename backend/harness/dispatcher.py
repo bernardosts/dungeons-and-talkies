@@ -182,6 +182,11 @@ class HarnessDispatcher:
             # The pause is resolved (DM approval, cancel, or reaper auto-decline). Close the gate
             # BEFORE resuming so a following run_turn routes instead of being rejected.
             self._emit_gate(room_id, "gate_resolved")
+            # The decision just resolved: the run is RESUMING and is RUNNING again. Without
+            # this reset run_state stays stale at PAUSED_AT_GATE for the whole resumed run,
+            # which makes _on_steer wrongly refuse steers and handle_cancel take the wrong
+            # (mark_canceled instead of drain) branch.
+            self._run_state[room_id] = RunState.RUNNING
             await self._graph.aupdate_state(
                 self._configs[room_id],
                 {"__interrupt__": True, "dm_decision": decision},

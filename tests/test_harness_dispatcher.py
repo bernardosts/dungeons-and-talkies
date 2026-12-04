@@ -108,6 +108,25 @@ class TwoPhaseAdapter(FakeAdapter):
         return TwoPhaseBoundModel(self)
 
 
+class SlowResumeBoundModel(TwoPhaseBoundModel):
+    """Two-phase model whose post-gate (narration) invoke is slow, widening the
+    RUNNING window of a resumed run so tests can poll it mid-resume."""
+
+    async def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+        first_round = self._adapter._round == 0
+        response = await super().invoke(messages)
+        if not first_round:
+            await asyncio.sleep(0.3)
+        return response
+
+
+class SlowResumeTwoPhaseAdapter(TwoPhaseAdapter):
+    """Two-phase adapter with a slow resumed phase (see SlowResumeBoundModel)."""
+
+    def bind_tools(self, tools: list[Any]) -> SlowResumeBoundModel:
+        return SlowResumeBoundModel(self)
+
+
 class FakeEngine:
     """Stand-in for the engine: async call_tool plus roster/encounter lookups."""
 
@@ -272,6 +291,35 @@ def test_gate_hold_and_resume():
             assert ROOM_MANAGER.is_thinking(room_id) is False
 
         adapter = TwoPhaseAdapter(
+            content="The gate opens.",
+            tool_calls=[{"name": "character.create", "args": {"session_id": "session-1", "name": "Gnome"}}],
+        )
+        asyncio.run(_run_graph_test(FakeEngine(), adapter, _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_run_state_is_running_during_resumed_run():
+    """S1 regression: once the DM decision resolves the gate, run_state must go back to
+    RUNNING for the whole resumed run -- it must NOT stay stale at PAUSED_AT_GATE. Without
+    the reset at the resume choke point, _on_steer would wrongly refuse steers and
+    handle_cancel would take the mark_canceled branch instead of the drain branch."""
+    room_id = "room-resume-running"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE)
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            # The resumed phase is deliberately slow, so RUNNING is observable mid-resume.
+            assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.RUNNING)
+            await task  # the run must still complete normally
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+            cfg = disp.config_for(room_id)
+            st = await disp.graph.ainvoke(None, config=cfg)
+            assert st.get("done") is True
+
+        adapter = SlowResumeTwoPhaseAdapter(
             content="The gate opens.",
             tool_calls=[{"name": "character.create", "args": {"session_id": "session-1", "name": "Gnome"}}],
         )
