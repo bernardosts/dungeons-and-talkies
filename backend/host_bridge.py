@@ -9,6 +9,7 @@ is registered via dispatcher.register_emitter() - see docs/mvp/host-bridge-desig
 
 What this unit covers (control path, harness-independent):
 
+- ROOM_CREATE-> create an OPEN room and return room_id + invite_code to the creator.
 - RUN_TURN   -> transition the room to ACTIVE and schedule HarnessDispatcher.run_turn as a task.
 - APPROVAL   -> resolve a held gate via HarnessDispatcher.set_room_decision (SYNC primitive).
 - CANCEL     -> schedule HarnessDispatcher.on_cancel as a task.
@@ -26,6 +27,8 @@ Modern type syntax. No emoji/arrows/box-drawing anywhere."""
 from __future__ import annotations
 
 import asyncio
+import secrets
+import uuid
 from collections.abc import Callable
 from typing import Protocol
 
@@ -38,6 +41,7 @@ from backend.wire.messages import (
     Event,
     Narration,
     PendingApproval,
+    RoomCreate,
     RoomStatus,
     WireMessage,
 )
@@ -92,6 +96,7 @@ class HostBridge:
         unit implements are registered here. Untreated actions stay unregistered and the transport
         loop skips them (its prior stub behaviour).
         """
+        self._register(session, DispatchAction.ROOM_CREATE, self._on_room_create)
         self._register(session, DispatchAction.RUN_TURN, self._on_run_turn)
         self._register(session, DispatchAction.APPROVAL, self._on_approval)
         self._register(session, DispatchAction.CANCEL, self._on_cancel)
@@ -158,6 +163,29 @@ class HostBridge:
     # ------------------------------------------------------------------
     # control-path handlers
     # ------------------------------------------------------------------
+    def _on_room_create(self, msg: RoomCreate, registry: ConnectionRegistry) -> list[WireMessage]:
+        # room.create is the bootstrap message: no room exists yet (room_id is null on the wire).
+        # The bridge generates both ids (harness.md section 3: the creator "gets an invite code";
+        # the generator itself is unspecified -- uuid4 for the id, secrets for the secret).
+        # Minimal behavior (request-lifecycle.md section 1: lifecycle messages do NOT enter the
+        # harness): create the room in OPEN and return room_id + invite_code to the creator.
+        # The response rides the handler return path, which both transports push to the SENDER's
+        # conn only (host_server.py _HttpInboundSession.process / ws_transport.py run()).
+        # world.create / DM binding / kickoff are NOT done here: deferred by THIS unit's scope.
+        # Tension flagged: harness.md:36 ties world.create to room creation, but this bridge has
+        # no engine access and RoomSession cannot store world_id while OPEN; a spec decision or a
+        # follow-up unit must reconcile it.
+        room_id = f"room-{uuid.uuid4().hex[:12]}"
+        invite_code = secrets.token_hex(8)
+        self._room_manager.create_room(room_id, invite_code)
+        return [
+            Event(
+                seq=self._next_seq(),
+                kind="room_created",
+                payload={"room_id": room_id, "invite_code": invite_code},
+            )
+        ]
+
     def _on_run_turn(self, msg: WireMessage, registry: ConnectionRegistry) -> list[WireMessage]:
         room_id = msg.room_id
         try:
