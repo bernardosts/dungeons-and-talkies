@@ -145,3 +145,27 @@ def test_membership_unknown_room_raises():
     manager = RoomSessionManager()
     with pytest.raises(RoomNotFoundError):
         manager.get_character("nope", "identity-1")
+
+
+def test_find_by_invite_code_hit():
+    manager = RoomSessionManager()
+    manager.create_room("room-a", "code-1")
+    assert manager.find_by_invite_code("code-1") is manager.get_room("room-a")
+
+
+def test_find_by_invite_code_miss():
+    manager = RoomSessionManager()
+    manager.create_room("room-a", "code-1")
+    assert manager.find_by_invite_code("nope") is None
+
+
+def test_find_by_invite_code_empty_manager():
+    manager = RoomSessionManager()
+    assert manager.find_by_invite_code("code-1") is None
+
+
+def test_find_by_invite_code_first_match_wins_on_collision():
+    manager = RoomSessionManager()
+    first = manager.create_room("room-1", "dup-code")
+    manager.create_room("room-2", "dup-code")
+    assert manager.find_by_invite_code("dup-code") is first

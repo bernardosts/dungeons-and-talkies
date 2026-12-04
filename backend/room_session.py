@@ -63,6 +63,17 @@ class RoomSessionManager:
     def has_room(self, room_id: str) -> bool:
         return room_id in self._sessions
 
+    def find_by_invite_code(self, invite_code: str) -> RoomSession | None:
+        """Return the RoomSession whose invite_code matches, or None if no
+        room has that code. Linear scan: room counts are small in v1 (one
+        controlled test room at a time). Invite codes are 16 hex chars from
+        secrets.token_hex (see HostBridge ROOM_CREATE); the first match wins
+        if codes ever collide."""
+        for session in self._sessions.values():
+            if session.invite_code == invite_code:
+                return session
+        return None
+
     def transition_phase(self, room_id: str, phase: Phase) -> RoomSession:
         """Move the room's phase via RoomSession.transition. Raise
         RoomNotFoundError if unknown."""
