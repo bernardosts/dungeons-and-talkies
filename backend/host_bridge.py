@@ -137,9 +137,19 @@ class HostBridge:
 
         Graph nodes call this to push produced output to the transport. All wire-schema knowledge lives in
         the host bridge; harness code only passes (event_type, payload). Unknown room_id is a no-op.
+        Gate lifecycle: "pending_approval" OPENS the room gate (idempotent, one call per held
+        approval); "gate_resolved" CLOSES it and pushes nothing (host-internal control plane).
         """
         if room_id is None:
             return
+        # Control-plane gate signals: handled before _build_event, which rejects unknown types.
+        # "gate_resolved" is host-internal and is NEVER pushed to clients; "pending_approval" is the
+        # wire prompt itself and ALSO opens the room gate (idempotent -- one call per held approval).
+        if event_type == "gate_resolved":
+            self._registry.close_gate(room_id)
+            return
+        if event_type == "pending_approval":
+            self._registry.open_gate(room_id)
         self._emit_to_room(room_id, self._build_event(event_type, payload))
 
     def _build_event(self, event_type: str, payload: object) -> WireMessage:

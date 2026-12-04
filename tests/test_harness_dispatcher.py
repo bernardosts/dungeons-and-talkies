@@ -376,3 +376,95 @@ def test_gate_open_emits_pending_approval():
         asyncio.run(_run_graph_test(FakeEngine(), adapter, _body))
     finally:
         ROOM_MANAGER.close_room(room_id)
+
+
+# --------------------------------------------------------------------------- #
+# HB3-10: approval-gate wiring (control-plane gate_resolved signals)
+# --------------------------------------------------------------------------- #
+
+
+def _gate_adapter_two_phase() -> TwoPhaseAdapter:
+    """Adapter producing one gated tool round, then narration-only (one approve completes)."""
+    return TwoPhaseAdapter(
+        content="The gate opens.",
+        tool_calls=[{"name": "character.create", "args": {"session_id": "session-1", "name": "Gnome"}}],
+    )
+
+
+def test_gate_resume_emits_gate_resolved_after_pending_approval():
+    """(HB3-10 dispatcher test 1) On the approval-resume path the emitter records a
+    gate_resolved AFTER the pending_approval, before run_turn returns."""
+    room_id = "room-gate-resolved"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE)
+            assert [e for e in events if e[1] == "pending_approval"]  # gate prompt went out
+
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            await task  # run has fully returned; both close points must have fired
+
+            kinds = [e[1] for e in events]
+            assert "pending_approval" in kinds
+            # The pause choke point closes the gate BEFORE the run resumes, i.e. strictly after
+            # the prompt and before run_turn returned. The run_turn finally adds a defensive
+            # second close; either way at least one gate_resolved follows the pending_approval.
+            first_pending = kinds.index("pending_approval")
+            closes = [i for i, k in enumerate(kinds) if k == "gate_resolved"]
+            assert closes and all(i > first_pending for i in closes)
+            assert all(e[0] == room_id for e in events if e[1] == "gate_resolved")
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_cancel_at_gate_emits_gate_resolved():
+    """(HB3-10 dispatcher test 2) Cancelling a gate-parked turn resolves the waiter; the
+    choke point records a gate_resolved after the pending_approval."""
+    room_id = "room-cancel-gate"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE)
+            await disp.on_cancel(room_id)
+            await task
+
+            kinds = [e[1] for e in events]
+            first_pending = kinds.index("pending_approval")
+            closes = [i for i, k in enumerate(kinds) if k == "gate_resolved"]
+            assert closes and all(i > first_pending for i in closes)
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_run_turn_finally_emits_gate_resolved_without_gate():
+    """(HB3-10 dispatcher test 3, defensive) A gate-free narration-only run still emits
+    exactly one gate_resolved from run_turn's finally (harmless idempotent close; no stuck
+    gate can survive any exit path)."""
+    room_id = "room-no-gate-close"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            await disp.run_turn(room_id)
+
+            kinds = [e[1] for e in events]
+            assert "pending_approval" not in kinds
+            assert kinds.count("gate_resolved") == 1
+            assert events[-1] == (room_id, "gate_resolved", {})
+
+        asyncio.run(
+            _run_graph_test(FakeEngine(), FakeAdapter(content="The torch flickers on the wall."), _body)
+        )
+    finally:
+        ROOM_MANAGER.close_room(room_id)
