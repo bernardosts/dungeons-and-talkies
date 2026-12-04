@@ -1,0 +1,251 @@
+"""Host bootstrap/entrypoint (Unit HB2): assemble the D&T backend stack, wire the HostBridge to the SSE
+deployment, and expose the SSE-deployment routes (/sse, /inbound, /health).
+
+This is the host bootstrap/entrypoint unit. It is transport-agnostic composition + routes: the stack
+(engine, saver, adapter, dispatcher, sink, room manager, connection registry, bridge) is assembled inside
+the ASGI lifespan (not in ``create_app``) so injectable components can be supplied by the caller/tests.
+Outbound server events stream over SSE (``text/event-stream``) and inbound client messages arrive over
+a separate HTTP endpoint that shares the same sink + dispatch core as the WebSocket transport -- this is
+the SSE deployment. The WS transport has no outbound path, so it is not used here.
+
+Imports: stdlib + Starlette + backend.wire.* + backend.engine_client + harness + host_bridge + room_session.
+ASCII only. Modern type syntax. No emoji/arrows/box-drawing anywhere."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from backend.engine_client import EngineClient
+from backend.harness.dispatcher import HarnessDispatcher
+from backend.harness.llm_adapter import LLMAdapter, LLMError, default_adapter
+from backend.harness.tiers import HARNESS_TIERS
+from backend.host_bridge import HostBridge
+from backend.room_session import RoomSessionManager
+from backend.wire.dispatch import DispatchAction, DispatchError, RouteInput, route
+from backend.wire.messages import (
+    Error,
+    UnknownMessageType,
+    WireMessage,
+    WireValidationError,
+    from_json,
+)
+from backend.wire.session_registry import Connection, ConnectionRegistry, Role
+from backend.wire.sse_transport import SSESession
+from backend.wire.ws_transport import WirePushSink
+
+__all__ = ["HostServer", "create_app"]
+
+
+# A handler maps (message, registry) -> server events to push. Matches the wire transport seam.
+Handler = Callable[[WireMessage, ConnectionRegistry], list[WireMessage]]
+
+
+def _build_adapter(injected_adapter: object | None) -> Any:
+    """Build the LLM adapter: prefer the injected one; otherwise try ``default_adapter()`` and fall
+    back to an env-less :class:`LLMAdapter` on ``LLMError`` so boot still starts (graceful fallback)."""
+    if injected_adapter is not None:
+        return injected_adapter
+    try:
+        return default_adapter()
+    except LLMError:
+        # Env-less fallback so the server still boots (spec section 3): a placeholder model + api_key lets
+        # ChatOpenAI construct without env vars or network. A turn that calls complete() then fails
+        # gracefully at call time (LLMError -> error event in graph state) instead of crashing boot.
+        # Both args are required -- ChatOpenAI rejects model=None AND a missing api_key at construction.
+        return LLMAdapter(model="env-less-fallback", api_key="env-less-fallback")
+
+
+class _HttpInboundSession:
+    """Inbound HTTP equivalent of one :class:`WebSocketSession.run()` iteration.
+
+    Stores the (action, handler) registrations made by :meth:`HostBridge.register` and processes one
+    parsed message: route -> handler lookup -> push handler events. The error-emission path mirrors
+    ``WebSocketSession.run()``: route/handler failures become an ``error`` event pushed to the connection.
+    """
+
+    def __init__(
+        self,
+        conn: Connection,
+        registry: ConnectionRegistry,
+        sink: WirePushSink,
+    ) -> None:
+        self._conn = conn
+        self._registry = registry
+        self._sink = sink
+        self._handlers: dict[DispatchAction, Handler] = {}
+
+    def register_handler(self, action: DispatchAction, fn: Handler) -> None:
+        self._handlers[action] = fn
+
+    def process(self, msg: WireMessage) -> None:
+        try:
+            result = route(RouteInput(msg, self._conn, self._registry))
+        except DispatchError as exc:
+            # route() raises DispatchError on role/gate violations; deliver as an error event (like run()).
+            self._emit_error(str(exc))
+            return
+        handler = self._handlers.get(result.action)
+        if handler is None:
+            return
+        try:
+            events = handler(msg, self._registry)
+            for event in events:
+                self._sink.push(self._conn.conn_id, event)
+        except Exception as exc:  # noqa: BLE001 - per-inbound-HTTP worker, fail loud via error event
+            self._emit_error(str(exc))
+
+    def _emit_error(self, message: str) -> None:
+        for event in [Error(message=message)]:
+            self._sink.push(self._conn.conn_id, event)
+
+
+async def _sse_gen(sink: WirePushSink, conn_id: str) -> AsyncIterator[str]:
+    """SSE body iterator for one connection.
+
+    The generator wrapper is REQUIRED so Starlette's response teardown propagates to
+    ``SSESession.__aexit__`` on client disconnect and stops the outbound pump. ``SSESession`` already
+    formats each frame as ``data: ...\\n\\n`` (see ``sse_transport.py``), so the frame is yielded as-is
+    -- yielding it again (as a naive ``data: {frame}\\n\\n``) would double-wrap and produce malformed
+    SSE, which breaks the SSE-deployment end-to-end goal. The wrapper's only purpose is lifecycle.
+    """
+    async with SSESession(sink, conn_id) as session:
+        async for frame in session:
+            yield frame
+
+
+def _sse_endpoint(request: Request) -> Response:
+    """GET /sse/{conn_id}: register the connection (Role.PLAYER) and open the SSE stream for it."""
+    conn_id = request.path_params["conn_id"]
+    app = request.app
+    conn = app.state.registry.register(conn_id, identity=None, role=Role.PLAYER)
+    app.state.conns[conn_id] = conn
+    return StreamingResponse(
+        _sse_gen(app.state.sink, conn_id), media_type="text/event-stream"
+    )
+
+
+async def _inbound_endpoint(request: Request) -> Response:
+    """POST /inbound: share the sink + dispatch core with the WS transport (one iteration of run()).
+
+    Reads the X-Conn-Id header, resolves the registered connection, then parses the frame (reporting a
+    framing error as an ``error`` event when ``from_json`` rejects it) and runs the bridge session's
+    registered handlers for the routed action.
+    """
+    app = request.app
+    conn_id = request.headers.get("x-conn-id")
+    if conn_id is None or conn_id not in app.state.conns:
+        return JSONResponse({"error": "missing or unknown connection id (X-Conn-Id)"}, status_code=400)
+
+    conn = app.state.conns[conn_id]
+    session = _HttpInboundSession(conn=conn, registry=app.state.registry, sink=app.state.sink)
+    bridge = app.state.bridge
+    bridge.register(session)
+
+    try:
+        msg = from_json(await request.body())
+    except (WireValidationError, UnknownMessageType) as exc:
+        # Replicate run(): a parsing failure is reported to the client as an error event.
+        session._emit_error(str(exc))
+        return Response(status_code=200, content=b"", media_type="application/json")
+
+    session.process(msg)
+    return Response(status_code=200, content=b"", media_type="application/json")
+
+
+def _health_endpoint(request: Request) -> Response:
+    return JSONResponse({"status": "ok"})
+
+
+class HostServer:
+    """Convenience facade holding the assembled host-server stack and routes."""
+
+    def __init__(self, app: Starlette) -> None:
+        self.app = app
+
+
+def create_app(
+    *,
+    engine: object | None = None,
+    adapter: object | None = None,
+    saver: object | None = None,
+    db: str | None = None,
+    tiers: Any = HARNESS_TIERS,
+) -> Starlette:
+    """Build the D&T host-server app.
+
+    The stack is assembled in the ASGI lifespan (not here) so injectable components (``engine``,
+    ``adapter``, ``saver``) can be supplied by the caller/tests. Every component is stored on ``app.state``.
+    """
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        stack = contextlib.AsyncExitStack()
+        app.state.stack = stack
+
+        # Engine: injected (tests) or spawned MCP subprocess client; enter only when built.
+        engine_client = engine if engine is not None else EngineClient()
+        if engine is not None:
+            app.state.engine = engine_client
+        else:
+            # EngineClient is an async context manager; enter it with enter_async_context (enter_context
+            # only handles sync __enter__). This built path is not exercised by tests, which inject the
+            # engine, so it must use the async-enter API to actually boot.
+            await stack.enter_async_context(engine_client)
+            app.state.engine = engine_client
+
+        # Checkpoint saver: injected saver needs no entering; otherwise enter the asynccontextmanager
+        # from_conn_string(db). db defaults to env DNT_CHECKPOINT_DB or ./dnt-checkpoints.db.
+        if saver is not None:
+            app.state.saver = saver
+        else:
+            checkpoint_db = db if db is not None else os.environ.get(
+                "DNT_CHECKPOINT_DB", "./dnt-checkpoints.db"
+            )
+            # from_conn_string() returns an async context manager; enter_async_context awaits its
+            # __aenter__ (enter_context would raise TypeError on the sync __enter__).
+            app.state.saver = await stack.enter_async_context(
+                AsyncSqliteSaver.from_conn_string(checkpoint_db)
+            )
+
+        # Adapter: injected or default with graceful LLMError fallback.
+        app.state.adapter = adapter if adapter is not None else _build_adapter(None)
+
+        # Composition (dispatcher needs the engine, adapter, tiers, and entered saver; bridge needs the
+        # dispatcher, room manager, registry, and sink).
+        dispatcher = HarnessDispatcher(engine_client, app.state.adapter, tiers, app.state.saver)
+        sink = WirePushSink()
+        room_manager = RoomSessionManager()
+        registry = ConnectionRegistry()
+        bridge = HostBridge(dispatcher, room_manager, registry, sink)
+        # HB1: graph-produced output flows host -> sink -> transport through the registered emitter.
+        dispatcher.register_emitter(bridge.emit)
+
+        app.state.dispatcher = dispatcher
+        app.state.sink = sink
+        app.state.room_mgr = room_manager
+        app.state.registry = registry
+        app.state.bridge = bridge
+        app.state.conns = {}  # {conn_id: Connection}; registry has no lookup(conn_id) lookup.
+
+        try:
+            yield
+        finally:
+            await stack.aclose()
+
+    return Starlette(
+        lifespan=lifespan,
+        routes=[
+            Route("/health", _health_endpoint, methods=["GET"]),
+            Route("/sse/{conn_id}", _sse_endpoint, methods=["GET"]),
+            Route("/inbound", _inbound_endpoint, methods=["POST"]),
+        ],
+    )

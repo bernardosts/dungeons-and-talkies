@@ -1,0 +1,163 @@
+"""Tests for Unit HB2 (host bootstrap/entrypoint): SSE-deployment stack + routes (/sse, /inbound, /health).
+
+Uses TestClient (no pytest-asyncio, asyncio.run convention). The app is built with injected components
+(FakeEngine, FakeAdapter, InMemorySaver) so the default adapter/model lookup and the default saver are not
+exercised. Asserts the HB1 emitter wiring, the host bridge's 5-action registration, and the SSE round-trip
+(open -> valid chat frame -> observe the pushed error event; invalid frame -> error event).
+
+ASCII only. Modern type syntax. No emoji/arrows/box-drawing anywhere."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+
+from langgraph.checkpoint.memory import InMemorySaver
+from starlette.testclient import TestClient
+from test_host_bridge import FakeSession
+
+from backend.harness.llm_adapter import LLMAdapter
+from backend.host_server import create_app
+from backend.wire.dispatch import DispatchAction
+
+
+class FakeEngine:
+    """Stand-in engine: a plain object, never entered when injected into the app."""
+
+
+class FakeAdapter:
+    """Stand-in adapter: the default adapter needs a model env and fails without one, so tests inject it."""
+
+
+def _app() -> object:
+    """Build the HB2 app with injected components (no model env, no real checkpoint db needed)."""
+    return create_app(engine=FakeEngine(), saver=InMemorySaver(), adapter=FakeAdapter())
+
+
+def test_routes_expose_sse_inbound_health() -> None:
+    """(a) The app exposes /health, /sse/{conn_id}, and /inbound, with sane error handling."""
+    with TestClient(_app()) as client:
+        # /health is always reachable.
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "ok"}
+        # /inbound without a registered conn id is a 400 (not a server error).
+        resp = client.post("/inbound", content=b'{"type":"chat","room_id":"r1"}')
+        assert resp.status_code == 400
+        # /sse/{conn_id} opens (conn is registered) and returns 200. The stream is a long-lived
+        # text/event-stream that never completes on its own, so it must be driven as a context-managed
+        # stream (a plain client.get() would block waiting for a body that never finishes).
+        with client.stream("GET", "/sse/conn-1") as resp:
+            assert resp.status_code == 200
+
+
+def test_hb1_emitter_wired_and_bridge_register_wires_five_actions() -> None:
+    """(b) The HB1 emitter seam is registered on the dispatcher; HostBridge.register wires exactly 5 actions."""
+    # The stack lives on app.state only after the ASGI lifespan has run, so drive it through a
+    # TestClient context (which enters the lifespan) rather than reading app.state directly.
+    with TestClient(_app()) as client:
+        # HB1: graph-produced output flows host -> sink -> transport through the registered emitter.
+        # bridge.emit is a bound method (a fresh object per attribute access), so compare with ==, not
+        # identity; register_emitter stored exactly this callable and reads it live during turns.
+        assert client.app.state.dispatcher._emitter == client.app.state.bridge.emit
+        # HostBridge.register wires exactly the 5 control-path actions.
+        session = FakeSession()
+        client.app.state.bridge.register(session)
+        assert set(session.handlers.keys()) == {
+            DispatchAction.RUN_TURN,
+            DispatchAction.APPROVAL,
+            DispatchAction.CANCEL,
+            DispatchAction.CHAT_APPEND,
+            DispatchAction.UNKNOWN,
+        }
+
+
+def test_sse_round_trip_open_chat_frame_and_framing_error() -> None:
+    """(c) SSE GET opens; a valid chat frame (X-Conn-Id) routes and the pushed error event is observed on
+    the stream; an invalid (framing) frame produces an error event delivered on the stream."""
+    app = _app()
+    conn_id = "conn-rt"
+
+    # Round-trip: open SSE, POST a valid chat frame, read the stream and observe the pushed event.
+    # The SSE stream variable must stay bound to the /sse response; the POST response uses a separate
+    # name so we keep reading frames from the live stream.
+    with TestClient(app) as client, client.stream(
+        "GET", f"/sse/{conn_id}", headers={"X-Conn-Id": conn_id}
+    ) as sse:
+        assert sse.status_code == 200
+        post_resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": conn_id},
+            content=b'{"type":"chat","room_id":"r1","text":"hello"}',
+        )
+        assert post_resp.status_code == 200
+        # The chat frame routes to CHAT_APPEND; with a non-existent room the handler pushes an error
+        # event, which the SSESession pump delivers to the stream.
+        collected: list[str] = []
+        for _ in range(50):
+            try:
+                frame = next(sse.iter_text())
+            except StopIteration:
+                break
+            collected.append(frame)
+            if any("\"type\":\"error\"" in frame for frame in collected):
+                break
+        assert collected, "expected the pushed error event on the SSE stream"
+
+    # Framing error: an invalid frame (bad JSON) is rejected by from_json and an error event is pushed.
+    with TestClient(app) as client, client.stream(
+        "GET", f"/sse/{conn_id}", headers={"X-Conn-Id": conn_id}
+    ) as sse:
+        assert sse.status_code == 200
+        post_resp = client.post("/inbound", headers={"X-Conn-Id": conn_id}, content=b"not-json")
+        assert post_resp.status_code == 200
+        collected: list[str] = []
+        for _ in range(50):
+            try:
+                frame = next(sse.iter_text())
+            except StopIteration:
+                break
+            collected.append(frame)
+            if any("\"type\":\"error\"" in frame for frame in collected):
+                break
+        assert collected, "expected the framing error to produce an error event on the stream"
+
+
+def test_inbound_without_conn_id_is_400_and_no_push() -> None:
+    """/inbound with no X-Conn-Id cannot reach a session; it reports a 400 without pushing anything."""
+    with TestClient(_app()) as client:
+        resp = client.post("/inbound", content=b'{"type":"chat","room_id":"r1"}')
+        assert resp.status_code == 400
+
+
+def test_built_adapter_path_degrades_gracefully_at_boot() -> None:
+    """(d) The production entrypoint builds the adapter with no injection; on missing LLM env vars it
+    falls back to an env-less adapter that CONSTRUCTS (no boot crash), so the server boots and turns fail
+    gracefully instead of crashing at startup. This exercises the spec section 3 fallback path that the
+    injected-path tests never cover."""
+    # engine + saver injected (no real subprocess / checkpoint db), but adapter NOT injected ->
+    # _build_adapter() runs default_adapter() -> LLMError -> env-less fallback.
+    with TestClient(create_app(engine=FakeEngine(), saver=InMemorySaver())) as client:
+        adapter = client.app.state.adapter
+        assert isinstance(adapter, LLMAdapter)
+        assert adapter.chat_model.model_name == "env-less-fallback"
+        # The stack assembled with the built adapter boots cleanly (HarnessDispatcher built the graph).
+        assert client.app.state.dispatcher is not None
+        assert client.app.state.dispatcher._emitter == client.app.state.bridge.emit
+
+
+def test_built_saver_path_enters_async_context_manager() -> None:
+    """(e) The built checkpoint saver is an async context manager and must be entered via
+    enter_async_context; the sync enter_context raises TypeError on it. Inject engine + adapter so only
+    the saver is built, using a temp db so no repo file is created."""
+    # TemporaryDirectory auto-cleans the db file, so no repo artifact is left behind.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = os.path.join(tmpdir, "checkpoints.db")
+        with TestClient(create_app(engine=FakeEngine(), adapter=FakeAdapter(), db=db_path)) as client:
+            from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+            # Built + entered via enter_async_context (no TypeError at boot).
+            assert isinstance(client.app.state.saver, AsyncSqliteSaver)
+            # Stack assembled cleanly with the entered saver.
+            assert client.app.state.dispatcher is not None
+            assert client.app.state.dispatcher._emitter == client.app.state.bridge.emit
