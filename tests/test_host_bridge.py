@@ -27,6 +27,7 @@ from backend.wire.messages import (
     PendingApproval,
     RoomCreate,
     RoomJoin,
+    RoomLeave,
     RoomStatus,
     RunTurn,
 )
@@ -85,6 +86,7 @@ def test_register_wires_all_control_actions() -> None:
         DispatchAction.UNKNOWN,
         DispatchAction.ROOM_CREATE,
         DispatchAction.ROOM_JOIN,
+        DispatchAction.ROOM_LEAVE,
     }
 
 
@@ -558,3 +560,127 @@ def test_room_join_seq_shared_monotonic() -> None:
     assert isinstance(second, Event)
     assert second.seq > first.seq
     assert second.seq == bridge._seq
+
+
+# --------------------------------------------------------------------------- #
+# ROOM_LEAVE handler (Unit HB3-5): sync handler -> plain sync tests
+# --------------------------------------------------------------------------- #
+
+
+def test_room_leave_unbinds_connection() -> None:
+    """Leave clears the conn's room binding but keeps the registry record
+    (role/identity intact; lookup_by_room no longer returns the conn)."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    bridge._on_room_join(RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn)
+    assert any(c.conn_id == "c-test" for c in registry.lookup_by_room(rid))
+
+    bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn)
+
+    assert not any(c.conn_id == "c-test" for c in registry.lookup_by_room(rid))
+    assert registry.role("c-test") == Role.PLAYER  # record still exists
+
+
+def test_room_leave_returns_room_left_event() -> None:
+    """Leave returns exactly one Event with kind room_left, payload {room_id}, seq > 0."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    bridge._on_room_join(RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn)
+    events = bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn)
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, Event)
+    assert event.kind == "room_left"
+    assert event.payload == {"room_id": rid}
+    assert event.seq > 0
+
+
+def test_room_leave_unknown_room_emits_error() -> None:
+    """Leave with an unknown room_id fails fast with one error and does NOT clear the binding."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    bridge._on_room_join(RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn)
+    events = bridge._on_room_leave(RoomLeave(room_id="no-such-room"), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert conn.room_id == rid  # binding NOT cleared before the fail-fast check
+
+
+def test_room_leave_does_not_change_phase() -> None:
+    """Leaving never writes phase (decision 1): an ACTIVE room stays ACTIVE after leave."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    ROOM_MANAGER.transition_phase(rid, Phase.ACTIVE)
+    conn = registry.register("c-test", None, Role.PLAYER)
+    bridge._on_room_join(RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn)
+    bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn)
+    assert ROOM_MANAGER.get_room(rid).phase == Phase.ACTIVE
+
+
+def test_room_leave_preserves_membership() -> None:
+    """Leaving does NOT remove the identity->character_id roster binding (decision 2 guard)."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    ROOM_MANAGER.set_character(rid, "P1", "char-1")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    bridge._on_room_join(RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn)
+    bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn)
+    members = ROOM_MANAGER.get_room(rid).members()
+    assert "P1" in members
+    assert members["P1"] == "char-1"
+
+
+def test_room_leave_is_idempotent() -> None:
+    """A second leave returns the same-shaped ack and does not raise (leaving twice is not an error)."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    bridge._on_room_join(RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn)
+    first = bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn)
+    second = bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn)
+    assert len(second) == 1 and isinstance(second[0], Event)
+    assert second[0].kind == first[0].kind == "room_left"
+    assert second[0].payload == first[0].payload == {"room_id": rid}
+
+
+def test_room_leave_seq_shared_monotonic() -> None:
+    """The leave handler's Event seq comes from the same counter as the other handler/emit paths."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    bridge._on_room_join(RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn)
+    first = bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn)[0]
+    assert isinstance(first, Event)
+    assert first.seq == bridge._seq
+    # The emit path draws from the same counter (a generic event with no room bound still consumes seq).
+    bridge._build_event("event", {"kind": "turn_complete"})
+    second = bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn)[0]
+    assert isinstance(second, Event)
+    assert second.seq > first.seq
+    assert second.seq == bridge._seq
+
+
+def test_room_leave_event_roundtrips() -> None:
+    """The room_left event survives to_json/from_json (guards non-null seq/kind/payload validation)."""
+    from backend.wire.messages import from_json
+
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    bridge._on_room_join(RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn)
+    event = bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn)[0]
+    assert isinstance(event, Event)
+    reparsed = from_json(event.to_json())  # must not raise WireValidationError
+    assert reparsed.kind == "room_left"
+    assert reparsed.payload == event.payload
