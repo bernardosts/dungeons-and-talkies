@@ -57,10 +57,10 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Status: engine, wire layer, harness loop, CANCEL flow, host/dispatcher, and HB2 bootstrap all DONE and merged
+## Status: engine, wire layer, harness loop, CANCEL flow, host/dispatcher, HB2 bootstrap, and HB3 room handlers (partial) all DONE and merged
 
 The engine (MCP server) is complete (see above). The backend has been built from
-scratch in ordered Units, all merged to `master` (HEAD `7d8353d`):
+scratch in ordered Units, all merged to `master` (HEAD `a2bcc3a`):
 
 - **Unit 1 (shared helpers)** and **Unit 2 (state machine: room/session/turn-buffer)** - DONE, committed, reviewed.
 - **Unit 3 (wire layer - WebSocket/SSE)** - DONE, committed (U3-1..U3-6), reviewed PASS-WITH-FIXES. Wire layer complete.
@@ -102,6 +102,40 @@ scratch in ordered Units, all merged to `master` (HEAD `7d8353d`):
   3. **OBS-3**: `HostServer` facade class in `host_server.py` is dead code.
   4. Author-test fragility: injected-engine bias, `iter_text()` re-call pattern, no env scrubbing in
      the fallback test.
+
+- **HB3 / room handlers** - IN PROGRESS, delivered in reviewed sub-units on branch
+  `feature/hb3-room-handlers`, each merged to `master`:
+  - **HB3-1** (merge `6882435`): reconciled HB2 observations OBS-1/OBS-2. `/inbound` resolves
+    connections via `registry.register(conn_id, identity=None, role=Role.PLAYER)` (register-if-absent,
+    no HTTP 400); the SSE generator removes the registry record in a `finally` on disconnect; the
+    parallel `app.state.conns` dict is deleted. Review PASS (`/tmp/hb31-review.md`).
+    CARRIED FORWARD: closing one of two concurrent SSE streams sharing the same conn_id deletes the
+    registry record while the sibling stream is still live (`registry.remove` has no refcount/identity
+    check). Harmless today (delivery is sink-keyed), becomes real when room binding + fan-out scale;
+    fix = conditional removal in a later host_server unit.
+  - **HB3-2** (merge `e09a28a`): ROOM_CREATE handler in HostBridge. Generates
+    `room_id = f"room-{uuid.uuid4().hex[:12]}"` + `invite_code = secrets.token_hex(8)`, creates the
+    room in OPEN via `RoomSessionManager.create_room`, returns
+    `Event(kind="room_created", payload={room_id, invite_code})` via the handler return path
+    (sender-only on both transports; seq from the shared bridge counter). Review PASS
+    (`/tmp/hb32-review.md`). DEFERRED + FLAGGED: `world.create` at room creation (tension with
+    harness.md:36 -- the bridge has no engine handle, RoomSession has no world_id-at-OPEN API, and
+    the wire RoomCreate carries no description field), creator-DM binding, session kickoff.
+  - **HB3-3** (merge `07dc132`): `RoomSessionManager.find_by_invite_code(invite_code) -> RoomSession |
+    None` (linear scan, first match wins; None on miss). Review PASS (`/tmp/hb33-review.md`).
+  - **HB3-4** (merge `a2bcc3a`): sender-Connection seam + ROOM_JOIN handler. The Handler contract is
+    now `(msg, registry, conn)` -- both transports pass `self._conn` at their invocation sites
+    (`backend/wire/ws_transport.py`, `backend/host_server.py`). `_on_room_join`: resolves the room
+    (explicit room_id preferred, falls back to invite code), rejects unknown/closed rooms with an
+    Error event, registers the joiner identity (= `msg.name`), binds the connection to the room, and
+    marks the identity pending ONLY when new (mark_pending overwrites an existing character binding).
+    Returns `Event(kind="room_joined", payload={room_id})`. HostBridge now registers **7 actions**
+    (RUN_TURN, APPROVAL, CANCEL, CHAT_APPEND, UNKNOWN, ROOM_CREATE, ROOM_JOIN). Review PASS
+    (`/tmp/hb34-review.md`, break-tests `/tmp/hb34_break_*.py`). DEFERRED: history snapshot on join
+    (needs narration/encounter sources the bridge does not have), DM promotion, identity tokens.
+  - **REMAINING HB3**: `room.leave`, `steer`, `resume`, `dm_tool_call`. NOTE: `dm_tool_call` needs an
+    engine handle in the bridge (the bridge currently has none -- only the dispatcher) and approval
+    semantics; it is the biggest design decision left in HB3.
 
 ## What Was Done Just Now
 
@@ -145,8 +179,9 @@ and merged to `master` at `7d8353d`. Full suite: **360 passed**.
 - `dispatch.route(RouteInput(message, conn, registry)) -> RouteResult(.action, .room_id)` RAISES
   `DispatchError`; `from_json(raw)` raises `WireValidationError` / `UnknownMessageType`;
   `registry.register(conn_id, identity=None, role=Role.PLAYER) -> Connection`.
-- `HostBridge.register(session)` wires **exactly 5 actions** via `session.register_handler(action, fn)`:
-  RUN_TURN, APPROVAL, CANCEL, CHAT_APPEND, UNKNOWN; each handler returns `list[WireMessage]`.
+- `HostBridge.register(session)` wires **exactly 7 actions** via `session.register_handler(action, fn)`:
+  RUN_TURN, APPROVAL, CANCEL, CHAT_APPEND, UNKNOWN, ROOM_CREATE, ROOM_JOIN; each handler returns
+  `list[WireMessage]`. Handler contract since HB3-4: `(msg, registry, conn) -> list[WireMessage]`.
 
 ### Two defects found by independent adversarial review -- BOTH fixed + regression-tested
 Both were hidden because every test injected the engine/saver/adapter, so the **built path was never
@@ -179,10 +214,12 @@ independently reproduced BOTH defects above rather than trusting the reviewer (v
 
 ## Next Session Focus (NEXT SESSION)
 
-**HB2 is DONE and merged.** Next work item is **HB3**: implement the room-bound handlers that HB2
-skipped -- room.create / room.join / steer / resume / room.leave / dm_tool_call -- wired through
-HostBridge on the assembled app. While in that area, reconcile the HB2 review observations (esp.
-OBS-1 conn-id handling deviation and OBS-2 connection-record cleanup, both listed above).
+**HB3 is PARTIALLY done** (HB3-1..HB3-4 merged; see the HB3 block above). Remaining HB3 work:
+`room.leave`, `steer`, `resume`, `dm_tool_call` -- wired through HostBridge on the assembled app.
+Order suggestion: room.leave first (small, symmetric to join), then steer/resume, then dm_tool_call
+(last: needs the engine-handle + approval-tier design decision). Also carry: the HB3-1 concurrent-stream
+cleanup finding, OBS-3 (`HostServer` facade dead code), the `room_created`/`room_joined` event-kind
+ratification, and the harness.md:36 world.create reconciliation.
 
 Workflow per AGENTS.md: branch -> small unit -> independent adversarial review (small focused brief;
 review against `docs/mvp/host-bootstrap.md` + the harness docs, never the author's tests) -> commit
@@ -201,4 +238,6 @@ surface and real session needs, surfacing gaps, inconsistencies, and risks (one 
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `7d8353d` (merge of HB2). `master` is at `7d8353d`; HB2 branch `feature/unit-host-bridge-bootstrap-hb2` is fully merged (commit `6a8ac83`). Working tree clean except this CONTINUATION_PROMPT.md update.
+- Latest commit at time of handoff: `a2bcc3a` (merge of HB3-4). `master` is at `a2bcc3a`; branch
+  `feature/hb3-room-handlers` is fully merged (tip `b0120a0`). `master` is ~68 commits ahead of
+  `origin/master` (NOT pushed). Working tree clean except this CONTINUATION_PROMPT.md update.
