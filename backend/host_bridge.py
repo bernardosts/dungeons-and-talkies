@@ -10,13 +10,15 @@ is registered via dispatcher.register_emitter() - see docs/mvp/host-bridge-desig
 What this unit covers (control path, harness-independent):
 
 - ROOM_CREATE-> create an OPEN room and return room_id + invite_code to the creator.
+- ROOM_JOIN  -> resolve the room (room_id-first, then invite_code), register the joiner's
+                identity, bind the connection to the room, and return a room_joined event.
 - RUN_TURN   -> transition the room to ACTIVE and schedule HarnessDispatcher.run_turn as a task.
 - APPROVAL   -> resolve a held gate via HarnessDispatcher.set_room_decision (SYNC primitive).
 - CANCEL     -> schedule HarnessDispatcher.on_cancel as a task.
 - CHAT_APPEND-> append the chat line to the room buffer (ROOM_MANAGER.add_chat, not a turn).
 - UNKNOWN    -> emit an error event to the room.
 
-Handlers are SYNCHRONOUS (the transport loop calls ``handler(msg, registry)`` without await), so
+Handlers are SYNCHRONOUS (the transport loop calls ``handler(msg, registry, conn)`` without await), so
 the async primitives (run_turn, on_cancel) are scheduled with asyncio.create_task and run in the
 event loop; the handler returns immediately. The graph's produced output (narration, event,
 pending_approval, room_status, history) is emitted by a later unit once the emitter seam exists.
@@ -42,14 +44,15 @@ from backend.wire.messages import (
     Narration,
     PendingApproval,
     RoomCreate,
+    RoomJoin,
     RoomStatus,
     WireMessage,
 )
-from backend.wire.session_registry import ConnectionRegistry
+from backend.wire.session_registry import Connection, ConnectionRegistry, Role
 from backend.wire.ws_transport import WirePushSink
 
-# A handler maps (message, registry) -> server events to push. Matches the transport seam.
-Handler = Callable[[WireMessage, ConnectionRegistry], list[WireMessage]]
+# A handler maps (message, registry, sender connection) -> server events to push. Matches the transport seam.
+Handler = Callable[[WireMessage, ConnectionRegistry, Connection], list[WireMessage]]
 
 
 class _RegistrableSession(Protocol):
@@ -97,6 +100,7 @@ class HostBridge:
         loop skips them (its prior stub behaviour).
         """
         self._register(session, DispatchAction.ROOM_CREATE, self._on_room_create)
+        self._register(session, DispatchAction.ROOM_JOIN, self._on_room_join)
         self._register(session, DispatchAction.RUN_TURN, self._on_run_turn)
         self._register(session, DispatchAction.APPROVAL, self._on_approval)
         self._register(session, DispatchAction.CANCEL, self._on_cancel)
@@ -163,7 +167,7 @@ class HostBridge:
     # ------------------------------------------------------------------
     # control-path handlers
     # ------------------------------------------------------------------
-    def _on_room_create(self, msg: RoomCreate, registry: ConnectionRegistry) -> list[WireMessage]:
+    def _on_room_create(self, msg: RoomCreate, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         # room.create is the bootstrap message: no room exists yet (room_id is null on the wire).
         # The bridge generates both ids (harness.md section 3: the creator "gets an invite code";
         # the generator itself is unspecified -- uuid4 for the id, secrets for the secret).
@@ -186,7 +190,31 @@ class HostBridge:
             )
         ]
 
-    def _on_run_turn(self, msg: WireMessage, registry: ConnectionRegistry) -> list[WireMessage]:
+    def _on_room_join(
+        self, msg: RoomJoin, registry: ConnectionRegistry, conn: Connection
+    ) -> list[WireMessage]:
+        room = None
+        if msg.room_id is not None and self._room_manager.has_room(msg.room_id):
+            room = self._room_manager.get_room(msg.room_id)
+        else:
+            room = self._room_manager.find_by_invite_code(msg.invite_code)
+        if room is None:
+            return [Error(message=f"unknown invite code or room: {msg.room_id or msg.invite_code}")]
+        if room.is_closed():
+            return [Error(message=f"room is closed: {room.room_id}")]
+        registry.register(conn.conn_id, identity=msg.name, role=Role.PLAYER)
+        registry.bind_connection(conn.conn_id, room.room_id)
+        if msg.name not in room.members():
+            self._room_manager.mark_pending(room.room_id, msg.name)
+        return [
+            Event(
+                seq=self._next_seq(),
+                kind="room_joined",
+                payload={"room_id": room.room_id},
+            )
+        ]
+
+    def _on_run_turn(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         room_id = msg.room_id
         try:
             # The room must exist before the graph runs game tools. The host bridge owns the OPEN ->
@@ -202,7 +230,7 @@ class HostBridge:
         self._schedule(asyncio.create_task(self._dispatcher.run_turn(room_id)))
         return []
 
-    def _on_approval(self, msg: WireMessage, registry: ConnectionRegistry) -> list[WireMessage]:
+    def _on_approval(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         # approval.decision is approve|reject|edit; map to the dispatcher's action vocabulary.
         decision = {"approval_id": msg.approval_id}
         if msg.decision == "approve":
@@ -216,11 +244,11 @@ class HostBridge:
         self._dispatcher.set_room_decision(msg.room_id, decision)  # type: ignore[attr-defined]
         return []
 
-    def _on_cancel(self, msg: WireMessage, registry: ConnectionRegistry) -> list[WireMessage]:
+    def _on_cancel(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         self._schedule(asyncio.create_task(self._dispatcher.on_cancel(msg.room_id)))
         return []
 
-    def _on_chat(self, msg: WireMessage, registry: ConnectionRegistry) -> list[WireMessage]:
+    def _on_chat(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         # chat is buffered, not a turn (request-lifecycle.md section 3.1). Unknown room is an error.
         room_id = msg.room_id
         try:
@@ -229,7 +257,7 @@ class HostBridge:
             return [Error(message=f"unknown room_id: {room_id}")]
         return []
 
-    def _on_unknown(self, msg: WireMessage, registry: ConnectionRegistry) -> list[WireMessage]:
+    def _on_unknown(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         return [Error(message="unsupported action")]
 
     # ------------------------------------------------------------------
