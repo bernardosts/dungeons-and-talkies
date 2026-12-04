@@ -25,6 +25,7 @@ from backend.wire.messages import (
     Event,
     Narration,
     PendingApproval,
+    RoomCreate,
     RoomStatus,
     RunTurn,
 )
@@ -81,6 +82,7 @@ def test_register_wires_all_control_actions() -> None:
         DispatchAction.CANCEL,
         DispatchAction.CHAT_APPEND,
         DispatchAction.UNKNOWN,
+        DispatchAction.ROOM_CREATE,
     }
 
 
@@ -207,6 +209,72 @@ def test_unknown_action_emits_error() -> None:
         assert isinstance(events[0], Error)
 
     asyncio.run(step())
+
+
+# --------------------------------------------------------------------------- #
+# ROOM_CREATE handler (Unit HB3-2): sync handler -> plain sync tests
+# --------------------------------------------------------------------------- #
+
+
+def test_room_create_creates_open_room() -> None:
+    """room.create creates the room in OPEN and stores the returned invite_code on it."""
+    bridge, registry, _ = _bridge()
+    events = bridge._on_room_create(RoomCreate(name="DM"), registry)
+    assert len(events) == 1
+    payload = events[0].payload
+    room = ROOM_MANAGER.get_room(payload["room_id"])
+    assert room.phase == Phase.OPEN
+    assert room.invite_code == payload["invite_code"]
+
+
+def test_room_create_returns_single_event() -> None:
+    """Exactly one generic room_created event with exactly {room_id, invite_code} in the payload."""
+    bridge, registry, _ = _bridge()
+    events = bridge._on_room_create(RoomCreate(name="DM"), registry)
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, Event)
+    assert event.kind == "room_created"
+    assert set(event.payload.keys()) == {"room_id", "invite_code"}
+
+
+def test_room_create_seq_shared_monotonic_with_emit() -> None:
+    """The handler's Event seq comes from the same counter as the emit path (cross-path monotonic).
+
+    The handler return path pushes messages as-is, so the handler must assign seq itself; it shares
+    HostBridge._seq with _build_event so seq stays monotonic across both paths.
+    """
+    bridge, registry, _ = _bridge()
+    first = bridge._on_room_create(RoomCreate(name="DM"), registry)[0]
+    assert isinstance(first, Event)
+    assert first.seq == bridge._seq
+    # The emit path draws from the same counter (a generic event with no room bound still consumes seq).
+    bridge._build_event("event", {"kind": "turn_complete"})
+    second = bridge._on_room_create(RoomCreate(name="DM"), registry)[0]
+    assert isinstance(second, Event)
+    assert second.seq > first.seq
+    assert second.seq == bridge._seq
+
+
+def test_room_create_ids_unique_across_calls() -> None:
+    """Two room.create calls yield different room_ids AND different invite_codes (no constant generator)."""
+    bridge, registry, _ = _bridge()
+    p1 = bridge._on_room_create(RoomCreate(name="DM"), registry)[0].payload
+    p2 = bridge._on_room_create(RoomCreate(name="DM"), registry)[0].payload
+    assert p1["room_id"] != p2["room_id"]
+    assert p1["invite_code"] != p2["invite_code"]
+
+
+def test_room_create_event_roundtrips() -> None:
+    """The room_created event survives to_json/from_json (guards non-null seq/kind/payload validation)."""
+    from backend.wire.messages import from_json
+
+    bridge, registry, _ = _bridge()
+    event = bridge._on_room_create(RoomCreate(name="DM"), registry)[0]
+    assert isinstance(event, Event)
+    reparsed = from_json(event.to_json())  # must not raise WireValidationError
+    assert reparsed.kind == "room_created"
+    assert reparsed.payload == event.payload
 
 
 class _RaisingDispatcher(FakeDispatcher):

@@ -2,7 +2,7 @@
 
 Uses TestClient (no pytest-asyncio, asyncio.run convention). The app is built with injected components
 (FakeEngine, FakeAdapter, InMemorySaver) so the default adapter/model lookup and the default saver are not
-exercised. Asserts the HB1 emitter wiring, the host bridge's 5-action registration, and the SSE round-trip
+exercised. Asserts the HB1 emitter wiring, the host bridge's 6-action registration, and the SSE round-trip
 (open -> valid chat frame -> observe the pushed error event; invalid frame -> error event).
 
 ASCII only. Modern type syntax. No emoji/arrows/box-drawing anywhere."""
@@ -52,8 +52,8 @@ def test_routes_expose_sse_inbound_health() -> None:
             assert resp.status_code == 200
 
 
-def test_hb1_emitter_wired_and_bridge_register_wires_five_actions() -> None:
-    """(b) The HB1 emitter seam is registered on the dispatcher; HostBridge.register wires exactly 5 actions."""
+def test_hb1_emitter_wired_and_bridge_register_wires_six_actions() -> None:
+    """(b) The HB1 emitter seam is registered on the dispatcher; HostBridge.register wires exactly 6 actions."""
     # The stack lives on app.state only after the ASGI lifespan has run, so drive it through a
     # TestClient context (which enters the lifespan) rather than reading app.state directly.
     with TestClient(_app()) as client:
@@ -61,7 +61,7 @@ def test_hb1_emitter_wired_and_bridge_register_wires_five_actions() -> None:
         # bridge.emit is a bound method (a fresh object per attribute access), so compare with ==, not
         # identity; register_emitter stored exactly this callable and reads it live during turns.
         assert client.app.state.dispatcher._emitter == client.app.state.bridge.emit
-        # HostBridge.register wires exactly the 5 control-path actions.
+        # HostBridge.register wires exactly the 6 control-path actions.
         session = FakeSession()
         client.app.state.bridge.register(session)
         assert set(session.handlers.keys()) == {
@@ -70,6 +70,7 @@ def test_hb1_emitter_wired_and_bridge_register_wires_five_actions() -> None:
             DispatchAction.CANCEL,
             DispatchAction.CHAT_APPEND,
             DispatchAction.UNKNOWN,
+            DispatchAction.ROOM_CREATE,
         }
 
 
@@ -122,6 +123,47 @@ def test_sse_round_trip_open_chat_frame_and_framing_error() -> None:
             if any("\"type\":\"error\"" in frame for frame in collected):
                 break
         assert collected, "expected the framing error to produce an error event on the stream"
+
+
+def test_sse_round_trip_room_create() -> None:
+    """(HB3-2) End to end: open the SSE stream, POST room.create, read frames until the room_created
+    event arrives, then parse it and verify the room exists in the app's room manager with phase OPEN
+    and the matching invite code. This is the first handler whose RESPONSE rides the handler return
+    path in the deployed SSE stack (seq assignment + sink push + SSE pump delivery)."""
+    from backend.session_state import Phase
+    from backend.wire.messages import from_json
+
+    app = _app()
+    conn_id = "conn-room-create"
+    with TestClient(app) as client, client.stream("GET", f"/sse/{conn_id}") as sse:
+        assert sse.status_code == 200
+        post_resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": conn_id},
+            content=b'{"type":"room.create","name":"DM"}',
+        )
+        assert post_resp.status_code == 200
+        # Read frames until the room_created event shows up (compact JSON, no spaces in the payload).
+        frame = None
+        for _ in range(50):
+            try:
+                candidate = next(sse.iter_text())
+            except StopIteration:
+                break
+            if "\"kind\":\"room_created\"" in candidate:
+                frame = candidate
+                break
+        assert frame is not None, "expected the room_created event on the SSE stream"
+        # The frame is "data: <to_json>\n\n"; parse the data payload back through the wire layer.
+        data_line = next(
+            line for line in frame.splitlines() if "\"kind\":\"room_created\"" in line
+        )
+        msg = from_json(data_line.split("data: ", 1)[1])
+        assert msg.kind == "room_created"
+        payload = msg.payload
+        room = client.app.state.room_mgr.get_room(payload["room_id"])
+        assert room.phase == Phase.OPEN
+        assert room.invite_code == payload["invite_code"]
 
 
 def test_inbound_without_conn_id_is_400_and_no_push() -> None:
