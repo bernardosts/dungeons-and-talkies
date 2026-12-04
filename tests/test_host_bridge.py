@@ -26,6 +26,7 @@ from backend.wire.messages import (
     Narration,
     PendingApproval,
     RoomCreate,
+    RoomJoin,
     RoomStatus,
     RunTurn,
 )
@@ -83,6 +84,7 @@ def test_register_wires_all_control_actions() -> None:
         DispatchAction.CHAT_APPEND,
         DispatchAction.UNKNOWN,
         DispatchAction.ROOM_CREATE,
+        DispatchAction.ROOM_JOIN,
     }
 
 
@@ -92,7 +94,8 @@ def test_run_turn_transitions_to_active_and_schedules() -> None:
         rid = _room()
         ROOM_MANAGER.create_room(rid, "code")
         assert ROOM_MANAGER.get_room(rid).phase == Phase.OPEN
-        events = bridge._on_run_turn(RunTurn(room_id=rid), registry)
+        conn = registry.register("c-test", None, Role.PLAYER)
+        events = bridge._on_run_turn(RunTurn(room_id=rid), registry, conn)
         assert events == []
         # host bridge owns OPEN -> ACTIVE; run_turn scheduled as a task.
         assert ROOM_MANAGER.get_room(rid).phase == Phase.ACTIVE
@@ -111,7 +114,8 @@ def test_run_turn_already_active_does_not_raise_and_schedules() -> None:
         ROOM_MANAGER.create_room(rid, "code")
         # Room already ACTIVE (a re-entrant RUN_TURN): transition must be skipped, not raised.
         ROOM_MANAGER.transition_phase(rid, Phase.ACTIVE)
-        events = bridge._on_run_turn(RunTurn(room_id=rid), registry)
+        conn = registry.register("c-test", None, Role.PLAYER)
+        events = bridge._on_run_turn(RunTurn(room_id=rid), registry, conn)
         assert events == []
         assert len(bridge._tasks) == 1
         for task in list(bridge._tasks):
@@ -124,7 +128,8 @@ def test_run_turn_already_active_does_not_raise_and_schedules() -> None:
 def test_run_turn_unknown_room_emits_error() -> None:
     async def step() -> None:
         bridge, registry, _ = _bridge()
-        events = bridge._on_run_turn(RunTurn(room_id="no-such-room"), registry)
+        conn = registry.register("c-test", None, Role.PLAYER)
+        events = bridge._on_run_turn(RunTurn(room_id="no-such-room"), registry, conn)
         assert len(events) == 1
         assert isinstance(events[0], Error)
 
@@ -135,7 +140,8 @@ def test_approval_approve_maps_to_approve_action() -> None:
     async def step() -> None:
         bridge, registry, _ = _bridge()
         msg = Approval(approval_id="approval-1", decision="approve", room_id="room-1")
-        bridge._on_approval(msg, registry)
+        conn = registry.register("c-test", None, Role.PLAYER)
+        bridge._on_approval(msg, registry, conn)
         assert bridge._dispatcher.decisions == [
             ("room-1", {"approval_id": "approval-1", "action": "approve"})
         ]
@@ -147,7 +153,8 @@ def test_approval_reject_maps_to_decline_action() -> None:
     async def step() -> None:
         bridge, registry, _ = _bridge()
         msg = Approval(approval_id="approval-2", decision="reject", room_id="room-1")
-        bridge._on_approval(msg, registry)
+        conn = registry.register("c-test", None, Role.PLAYER)
+        bridge._on_approval(msg, registry, conn)
         assert bridge._dispatcher.decisions == [
             ("room-1", {"approval_id": "approval-2", "action": "decline"})
         ]
@@ -159,7 +166,8 @@ def test_approval_edit_includes_edits() -> None:
     async def step() -> None:
         bridge, registry, _ = _bridge()
         msg = Approval(approval_id="approval-3", decision="edit", room_id="room-1", edits={"hp": -3})
-        bridge._on_approval(msg, registry)
+        conn = registry.register("c-test", None, Role.PLAYER)
+        bridge._on_approval(msg, registry, conn)
         assert bridge._dispatcher.decisions == [
             ("room-1", {"approval_id": "approval-3", "action": "edit", "edits": {"hp": -3}})
         ]
@@ -170,7 +178,8 @@ def test_approval_edit_includes_edits() -> None:
 def test_cancel_schedules_task() -> None:
     async def step() -> None:
         bridge, registry, _ = _bridge()
-        bridge._on_cancel(Cancel(room_id="room-1"), registry)
+        conn = registry.register("c-test", None, Role.PLAYER)
+        bridge._on_cancel(Cancel(room_id="room-1"), registry, conn)
         assert len(bridge._tasks) == 1
         for task in list(bridge._tasks):
             await task
@@ -184,7 +193,8 @@ def test_chat_appends_to_buffer() -> None:
         bridge, registry, _ = _bridge()
         rid = _room()
         ROOM_MANAGER.create_room(rid, "code")
-        bridge._on_chat(Chat(text="hello there", room_id=rid), registry)
+        conn = registry.register("c-test", None, Role.PLAYER)
+        bridge._on_chat(Chat(text="hello there", room_id=rid), registry, conn)
         flushed = ROOM_MANAGER.flush_buffer(rid)
         assert flushed == [{"role": "player", "text": "hello there"}]
 
@@ -194,7 +204,8 @@ def test_chat_appends_to_buffer() -> None:
 def test_chat_unknown_room_emits_error() -> None:
     async def step() -> None:
         bridge, registry, _ = _bridge()
-        events = bridge._on_chat(Chat(text="x", room_id="no-such-room"), registry)
+        conn = registry.register("c-test", None, Role.PLAYER)
+        events = bridge._on_chat(Chat(text="x", room_id="no-such-room"), registry, conn)
         assert len(events) == 1
         assert isinstance(events[0], Error)
 
@@ -204,7 +215,8 @@ def test_chat_unknown_room_emits_error() -> None:
 def test_unknown_action_emits_error() -> None:
     async def step() -> None:
         bridge, registry, _ = _bridge()
-        events = bridge._on_unknown(Error(message="probe"), registry)
+        conn = registry.register("c-test", None, Role.PLAYER)
+        events = bridge._on_unknown(Error(message="probe"), registry, conn)
         assert len(events) == 1
         assert isinstance(events[0], Error)
 
@@ -219,7 +231,8 @@ def test_unknown_action_emits_error() -> None:
 def test_room_create_creates_open_room() -> None:
     """room.create creates the room in OPEN and stores the returned invite_code on it."""
     bridge, registry, _ = _bridge()
-    events = bridge._on_room_create(RoomCreate(name="DM"), registry)
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
     assert len(events) == 1
     payload = events[0].payload
     room = ROOM_MANAGER.get_room(payload["room_id"])
@@ -230,7 +243,8 @@ def test_room_create_creates_open_room() -> None:
 def test_room_create_returns_single_event() -> None:
     """Exactly one generic room_created event with exactly {room_id, invite_code} in the payload."""
     bridge, registry, _ = _bridge()
-    events = bridge._on_room_create(RoomCreate(name="DM"), registry)
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
     assert len(events) == 1
     event = events[0]
     assert isinstance(event, Event)
@@ -245,12 +259,13 @@ def test_room_create_seq_shared_monotonic_with_emit() -> None:
     HostBridge._seq with _build_event so seq stays monotonic across both paths.
     """
     bridge, registry, _ = _bridge()
-    first = bridge._on_room_create(RoomCreate(name="DM"), registry)[0]
+    conn = registry.register("c-test", None, Role.PLAYER)
+    first = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)[0]
     assert isinstance(first, Event)
     assert first.seq == bridge._seq
     # The emit path draws from the same counter (a generic event with no room bound still consumes seq).
     bridge._build_event("event", {"kind": "turn_complete"})
-    second = bridge._on_room_create(RoomCreate(name="DM"), registry)[0]
+    second = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)[0]
     assert isinstance(second, Event)
     assert second.seq > first.seq
     assert second.seq == bridge._seq
@@ -259,8 +274,9 @@ def test_room_create_seq_shared_monotonic_with_emit() -> None:
 def test_room_create_ids_unique_across_calls() -> None:
     """Two room.create calls yield different room_ids AND different invite_codes (no constant generator)."""
     bridge, registry, _ = _bridge()
-    p1 = bridge._on_room_create(RoomCreate(name="DM"), registry)[0].payload
-    p2 = bridge._on_room_create(RoomCreate(name="DM"), registry)[0].payload
+    conn = registry.register("c-test", None, Role.PLAYER)
+    p1 = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)[0].payload
+    p2 = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)[0].payload
     assert p1["room_id"] != p2["room_id"]
     assert p1["invite_code"] != p2["invite_code"]
 
@@ -270,7 +286,8 @@ def test_room_create_event_roundtrips() -> None:
     from backend.wire.messages import from_json
 
     bridge, registry, _ = _bridge()
-    event = bridge._on_room_create(RoomCreate(name="DM"), registry)[0]
+    conn = registry.register("c-test", None, Role.PLAYER)
+    event = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)[0]
     assert isinstance(event, Event)
     reparsed = from_json(event.to_json())  # must not raise WireValidationError
     assert reparsed.kind == "room_created"
@@ -294,7 +311,8 @@ def test_scheduled_task_exception_is_captured_not_swallowed() -> None:
         bridge = HostBridge(_RaisingDispatcher(), ROOM_MANAGER, registry, sink)
         rid = _room()
         ROOM_MANAGER.create_room(rid, "code")
-        bridge._on_run_turn(RunTurn(room_id=rid), registry)
+        conn = registry.register("c-test", None, Role.PLAYER)
+        bridge._on_run_turn(RunTurn(room_id=rid), registry, conn)
         assert len(bridge._tasks) == 1
         # Await without re-raising; the bridge's done-callback retrieved the exception already.
         results = await asyncio.gather(*bridge._tasks, return_exceptions=True)
@@ -422,3 +440,121 @@ def test_build_event_generic_event_roundtrips_without_payload():
     assert isinstance(msg, Event)
     reparsed = from_json(msg.to_json())  # must not raise WireValidationError
     assert reparsed.kind == "turn_complete"
+
+
+# --------------------------------------------------------------------------- #
+# ROOM_JOIN handler (Unit HB3-4): sync handler -> plain sync tests
+# --------------------------------------------------------------------------- #
+
+
+def test_room_join_by_invite_code_binds_and_responds() -> None:
+    """room.join with an invite_code resolves the room, registers identity P1, binds the conn,
+    marks the joiner pending, and returns exactly one room_joined event carrying the room_id."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    code = uuid.uuid4().hex[:8]
+    ROOM_MANAGER.create_room(rid, code)
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_room_join(RoomJoin(name="P1", invite_code=code), registry, conn)
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, Event)
+    assert event.kind == "room_joined"
+    assert set(event.payload.keys()) == {"room_id"}
+    assert event.payload["room_id"] == rid
+    assert any(c.conn_id == "c-test" for c in registry.lookup_by_room(rid))
+    assert conn.identity == "P1"
+    members = ROOM_MANAGER.get_room(rid).members()
+    assert "P1" in members
+    assert members["P1"] is None  # pending: no character bound yet
+
+
+def test_room_join_by_explicit_room_id() -> None:
+    """A join carrying a known room_id (reconnect/share-link shape) resolves by room_id, binds,
+    and returns the same room_joined contract as the invite-code path."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    code = uuid.uuid4().hex[:8]
+    ROOM_MANAGER.create_room(rid, code)
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_room_join(RoomJoin(name="P1", invite_code=code, room_id=rid), registry, conn)
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, Event)
+    assert event.kind == "room_joined"
+    assert set(event.payload.keys()) == {"room_id"}
+    assert event.payload["room_id"] == rid
+    assert any(c.conn_id == "c-test" for c in registry.lookup_by_room(rid))
+    assert conn.identity == "P1"
+    members = ROOM_MANAGER.get_room(rid).members()
+    assert "P1" in members
+    assert members["P1"] is None
+
+
+def test_room_join_unknown_code_and_unknown_room_emit_error() -> None:
+    """Neither an unknown room_id nor an unknown invite_code resolves: one error event, no binding."""
+    bridge, registry, _ = _bridge()
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_room_join(RoomJoin(name="P1", invite_code="no-such-code", room_id="no-such-room"), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert conn.room_id is None
+
+
+def test_room_join_closed_room_emits_error() -> None:
+    """Joining a CLOSED room is rejected with one error event and changes no binding."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    code = uuid.uuid4().hex[:8]
+    ROOM_MANAGER.create_room(rid, code)
+    ROOM_MANAGER.close_room(rid)
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = bridge._on_room_join(RoomJoin(name="P1", invite_code=code), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert conn.room_id is None
+
+
+def test_room_join_rejoin_preserves_character() -> None:
+    """Rejoin must NOT reset an existing identity -> character binding (mark_pending is an
+    unconditional overwrite; the handler only calls it for identities new to the room)."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    code = uuid.uuid4().hex[:8]
+    ROOM_MANAGER.create_room(rid, code)
+    ROOM_MANAGER.set_character(rid, "P1", "char-1")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    bridge._on_room_join(RoomJoin(name="P1", invite_code=code), registry, conn)
+    assert ROOM_MANAGER.get_character(rid, "P1") == "char-1"
+
+
+def test_room_join_event_roundtrips() -> None:
+    """The room_joined event survives to_json/from_json (guards non-null seq/kind/payload validation)."""
+    from backend.wire.messages import from_json
+
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    event = bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, conn)[0]
+    assert isinstance(event, Event)
+    reparsed = from_json(event.to_json())  # must not raise WireValidationError
+    assert reparsed.kind == "room_joined"
+    assert reparsed.payload == event.payload
+
+
+def test_room_join_seq_shared_monotonic() -> None:
+    """The join handler's Event seq comes from the same counter as the other handler/emit paths."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    first = bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, conn)[0]
+    assert isinstance(first, Event)
+    assert first.seq == bridge._seq
+    # The emit path draws from the same counter (a generic event with no room bound still consumes seq).
+    bridge._build_event("event", {"kind": "turn_complete"})
+    second = bridge._on_room_join(RoomJoin(name="P2", invite_code="code"), registry, conn)[0]
+    assert isinstance(second, Event)
+    assert second.seq > first.seq
+    assert second.seq == bridge._seq

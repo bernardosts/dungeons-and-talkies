@@ -2,7 +2,7 @@
 
 Uses TestClient (no pytest-asyncio, asyncio.run convention). The app is built with injected components
 (FakeEngine, FakeAdapter, InMemorySaver) so the default adapter/model lookup and the default saver are not
-exercised. Asserts the HB1 emitter wiring, the host bridge's 6-action registration, and the SSE round-trip
+exercised. Asserts the HB1 emitter wiring, the host bridge's 7-action registration, and the SSE round-trip
 (open -> valid chat frame -> observe the pushed error event; invalid frame -> error event).
 
 ASCII only. Modern type syntax. No emoji/arrows/box-drawing anywhere."""
@@ -52,8 +52,8 @@ def test_routes_expose_sse_inbound_health() -> None:
             assert resp.status_code == 200
 
 
-def test_hb1_emitter_wired_and_bridge_register_wires_six_actions() -> None:
-    """(b) The HB1 emitter seam is registered on the dispatcher; HostBridge.register wires exactly 6 actions."""
+def test_hb1_emitter_wired_and_bridge_register_wires_seven_actions() -> None:
+    """(b) The HB1 emitter seam is registered on the dispatcher; HostBridge.register wires exactly 7 actions."""
     # The stack lives on app.state only after the ASGI lifespan has run, so drive it through a
     # TestClient context (which enters the lifespan) rather than reading app.state directly.
     with TestClient(_app()) as client:
@@ -61,7 +61,7 @@ def test_hb1_emitter_wired_and_bridge_register_wires_six_actions() -> None:
         # bridge.emit is a bound method (a fresh object per attribute access), so compare with ==, not
         # identity; register_emitter stored exactly this callable and reads it live during turns.
         assert client.app.state.dispatcher._emitter == client.app.state.bridge.emit
-        # HostBridge.register wires exactly the 6 control-path actions.
+        # HostBridge.register wires exactly the 7 control-path actions.
         session = FakeSession()
         client.app.state.bridge.register(session)
         assert set(session.handlers.keys()) == {
@@ -71,6 +71,7 @@ def test_hb1_emitter_wired_and_bridge_register_wires_six_actions() -> None:
             DispatchAction.CHAT_APPEND,
             DispatchAction.UNKNOWN,
             DispatchAction.ROOM_CREATE,
+            DispatchAction.ROOM_JOIN,
         }
 
 
@@ -164,6 +165,83 @@ def test_sse_round_trip_room_create() -> None:
         room = client.app.state.room_mgr.get_room(payload["room_id"])
         assert room.phase == Phase.OPEN
         assert room.invite_code == payload["invite_code"]
+
+
+def test_sse_round_trip_room_join() -> None:
+    """(HB3-4) End to end: conn-A creates a room over the SSE stack; conn-B joins by invite_code
+    (no room_id on the wire); the room_joined event is observed on conn-B's stream carrying the
+    room_id, and the app's own registry/room manager show conn-B bound with identity P1 pending."""
+    from backend.wire.messages import from_json
+
+    app = _app()
+    with TestClient(app) as client:
+        # Step 1: conn-A creates the room and reads the room_created event.
+        with client.stream("GET", "/sse/conn-A") as sse_a:
+            assert sse_a.status_code == 200
+            post_resp = client.post(
+                "/inbound",
+                headers={"X-Conn-Id": "conn-A"},
+                content=b'{"type":"room.create","name":"DM"}',
+            )
+            assert post_resp.status_code == 200
+            frame_a = None
+            for _ in range(50):
+                try:
+                    candidate = next(sse_a.iter_text())
+                except StopIteration:
+                    break
+                if "\"kind\":\"room_created\"" in candidate:
+                    frame_a = candidate
+                    break
+            assert frame_a is not None, "expected the room_created event on conn-A's SSE stream"
+        data_line = next(
+            line for line in frame_a.splitlines() if "\"kind\":\"room_created\"" in line
+        )
+        created = from_json(data_line.split("data: ", 1)[1])
+        room_id = created.payload["room_id"]
+        invite_code = created.payload["invite_code"]
+
+        # Step 2: conn-B joins by invite_code (no room_id) and reads the room_joined event.
+        with client.stream(
+            "GET", "/sse/conn-B", headers={"X-Conn-Id": "conn-B"}
+        ) as sse_b:
+            assert sse_b.status_code == 200
+            post_resp = client.post(
+                "/inbound",
+                headers={"X-Conn-Id": "conn-B"},
+                content=(f'{{"type":"room.join","name":"P1","invite_code":"{invite_code}"}}').encode("ascii"),
+            )
+            assert post_resp.status_code == 200
+
+            # Step 3 (first half): the app's OWN registry (not the test global) reflects the join.
+            # Asserted BEFORE reading the stream: the TestClient portal cancels the in-flight
+            # streaming response on its next blocking call, and that teardown runs _sse_gen's
+            # finally (registry.remove, OBS-2), dropping conn-B's record. The room-manager
+            # membership below outlives the disconnect (no close_room), so it is asserted after.
+            conns = client.app.state.registry.lookup_by_room(room_id)
+            assert any(
+                c.conn_id == "conn-B" and c.identity == "P1" for c in conns
+            ), "conn-B must be bound to the room with identity P1"
+
+            # Step 2 (cont.): read frames until the room_joined event arrives on conn-B's stream.
+            frame_b = None
+            for _ in range(50):
+                try:
+                    candidate = next(sse_b.iter_text())
+                except StopIteration:
+                    break
+                if "\"kind\":\"room_joined\"" in candidate:
+                    frame_b = candidate
+                    break
+            assert frame_b is not None, "expected the room_joined event on conn-B's SSE stream"
+            data_line = next(
+                line for line in frame_b.splitlines() if "\"kind\":\"room_joined\"" in line
+            )
+            joined = from_json(data_line.split("data: ", 1)[1])
+            assert joined.kind == "room_joined"
+            assert joined.payload["room_id"] == room_id
+
+            assert "P1" in client.app.state.room_mgr.get_room(room_id).members()
 
 
 def test_inbound_without_conn_id_is_400_and_no_push() -> None:
