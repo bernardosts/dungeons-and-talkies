@@ -57,10 +57,10 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Status: engine, wire layer, harness loop, CANCEL flow, host/dispatcher, HB2 bootstrap, and HB3 room handlers (partial) all DONE and merged
+## Status: engine, wire layer, harness loop, CANCEL flow, host/dispatcher, HB2 bootstrap, and HB3 room handlers (HB3-1..HB3-6 + HB3-9 + HB3-10 + S1) DONE and merged; HB3-7 (resume) and HB3-8 (dm_tool_call) remain
 
 The engine (MCP server) is complete (see above). The backend has been built from
-scratch in ordered Units, all merged to `master` (HEAD `a2bcc3a`):
+scratch in ordered Units, all merged to `master` (HEAD `1f492fd`):
 
 - **Unit 1 (shared helpers)** and **Unit 2 (state machine: room/session/turn-buffer)** - DONE, committed, reviewed.
 - **Unit 3 (wire layer - WebSocket/SSE)** - DONE, committed (U3-1..U3-6), reviewed PASS-WITH-FIXES. Wire layer complete.
@@ -129,21 +129,90 @@ scratch in ordered Units, all merged to `master` (HEAD `a2bcc3a`):
     (explicit room_id preferred, falls back to invite code), rejects unknown/closed rooms with an
     Error event, registers the joiner identity (= `msg.name`), binds the connection to the room, and
     marks the identity pending ONLY when new (mark_pending overwrites an existing character binding).
-    Returns `Event(kind="room_joined", payload={room_id})`. HostBridge now registers **7 actions**
-    (RUN_TURN, APPROVAL, CANCEL, CHAT_APPEND, UNKNOWN, ROOM_CREATE, ROOM_JOIN). Review PASS
-    (`/tmp/hb34-review.md`, break-tests `/tmp/hb34_break_*.py`). DEFERRED: history snapshot on join
-    (needs narration/encounter sources the bridge does not have), DM promotion, identity tokens.
-  - **REMAINING HB3**: `room.leave`, `steer`, `resume`, `dm_tool_call`. NOTE: `dm_tool_call` needs an
-    engine handle in the bridge (the bridge currently has none -- only the dispatcher) and approval
-    semantics; it is the biggest design decision left in HB3.
+    Returns `Event(kind="room_joined", payload={room_id})`. HostBridge registered **7 actions** here
+    (RUN_TURN, APPROVAL, CANCEL, CHAT_APPEND, UNKNOWN, ROOM_CREATE, ROOM_JOIN) -- **9 now** after
+    HB3-5/HB3-6. Review PASS (`/tmp/hb34-review.md`, break-tests `/tmp/hb34_break_*.py`). DEFERRED:
+    history snapshot on join (needs narration/encounter sources the bridge does not have), identity tokens.
+  - **HB3-5** (merge `9cf19f0`): `ConnectionRegistry.unbind_connection(conn_id) -> bool` (minimal new
+    registry API) + `_on_room_leave` handler (the 8th registered action). Review PASS
+    (`/tmp/hb35-review.md`).
+  - **HB3-6** (merge `4ee5d0c`): minimal-v1 `steer` handler. `_on_steer` refuses steers while
+    `run_state_for(room_id) == RunState.PAUSED_AT_GATE` (with an Error), else appends
+    `{"role": "dm_steer", "text": msg.text}` to the room buffer. HostBridge registers **9 actions**
+    (adds ROOM_LEAVE, STEER). Review PASS (`/tmp/hb36-review.md`, break-tests `/tmp/hb36_break_test.py`).
+    DEFERRED to HB3-6b: `dm_instruction` folding + steer DM-role gate (request-lifecycle.md 3.2 says
+    steers fold into `dm_instruction`; the bridge only appends to the room buffer for now).
+  - **HB3-9** (merge `9a3c5d3`): creator = DM (fixes preflight **P2**). `ConnectionRegistry.get(conn_id)`
+    added; both `host_server.py` register sites changed to register-if-absent; `_on_room_create` promotes
+    the creator to `Role.DM` + binds; `_on_room_join` preserves an existing DM. Review PASS
+    (`/tmp/hb39-review.md`, break-tests `/tmp/hb39_break_all.py` + counter-proof `/tmp/hb39_break_oldcode.py`).
+    Accepted-for-v1: registry TOCTOU D5; `world.create` not at room creation; creator identity None until join.
+  - **HB3-10** (merge `2d9cc05`): approval gate wired (fixes preflight **P1** -- the `approval` path was a
+    dead end-to-end). Event-driven gate: `HostBridge.emit()` opens the registry gate on `pending_approval`
+    (BEFORE the prompt frame is pushed) and closes it on a new host-internal control-plane event
+    `gate_resolved` (pushes nothing to clients; wire schema unchanged; harness stays wire-free).
+    `HarnessDispatcher._emit_gate(room_id, event_type)` emits `gate_resolved` at the resume choke point
+    (after `_wait_for_decision`, before `aupdate_state`) and defensively in `run_turn`'s `finally`.
+    Deliberately NOT derived from `run_state_for()` (stale across a resume -- see S1). Review PASS
+    (`/tmp/hb310-review.md`, break-tests `/tmp/hb310_break.py`, 17 tests) -- proven on the real assembled
+    stack, leak-free across all 8 resolution/attack paths. Non-blocking flags: dispatcher-test coverage gap
+    for the choke-point close; `handle_cancel`-raise race bounded only by the 30s reaper.
+  - **S1** (merge `1f492fd`): stale `run_state` on resume. `_run_state` was set RUNNING once before the run
+    loop and never reset inside it, so a resumed (post-approval) run still reported PAUSED_AT_GATE -- which
+    made `_on_steer` wrongly refuse steers and `handle_cancel` take the mark_canceled branch instead of
+    cooperative drain. Fix: one line at the resume choke point, `self._run_state[room_id] = RunState.RUNNING`.
+    Review PASS (`/tmp/hb311-review.md`, break-tests `/tmp/hb311_break.py`) -- proven at integration level
+    (steer-during-resume now accepted, cancel-during-resume now drains, both fail without the fix; steer-
+    during-real-pause still refused, cancel-during-real-pause still mark_cancels). Non-blocking flags:
+    `gate_resolved` emits while state is still PAUSED_AT_GATE (harmless today, synchronous -- revisit if a
+    future emitter does I/O); `_run_until_complete` has no try/finally state reset (pre-existing pattern).
+
+### Preflight findings P1-P5 (probe-verified, `/tmp/probe.py`)
+- **P1 (HIGH, FIXED by HB3-10)**: the `approval` DispatchAction was a dead end -- nothing ever opened the
+  registry gate, so `route()` always raised "approval requires an open gate".
+- **P2 (CRITICAL, FIXED by HB3-9)**: nobody was ever assigned `Role.DM`, so `DM_TOOL_CALL` always raised
+  "only the DM may call tools".
+- **P3 (MEDIUM, OPEN)**: `Resume`'s wire field is `seq`, not `last_seq` (`WireValidationError: resume
+  requires a non-null integer 'seq'`). Must be handled in any resume work.
+- **P4 (BLOCKER, OPEN)**: no event store is wired into the host. `backend/wire/replay.py` `EventLog` is
+  unused dead code; `HostBridge._seq` is a single process-global counter that restarts at 1.
+- **P5 (BLOCKER, OPEN)**: `narration` is never persisted. P4+P5 block a real `resume` (HB3-7).
+
+### Remaining HB3 + flags
+- **HB3-8 (`dm_tool_call`)**: now reachable role-wise (HB3-9) AND gate-wise (HB3-10), but needs a scoping
+  brief: engine handle in the bridge (the bridge has none -- only the dispatcher), async shape, approval
+  interaction. Biggest open design decision in HB3.
+- **HB3-7 (`resume`)**: cannot be built honestly until P4 (event store + replay) and P5 (narration
+  persistence) are resolved; resplit into HB3-7a (event store + replay) / HB3-7b (history snapshot).
+  Unregistered actions are silently skipped (`host_server.py:99-100`, `ws_transport.py:176-177`).
+- Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code);
+  stale `host_bridge.py:86` seq comment; harness.md:36 world.create reconciliation; HB3-6b steer folding.
 
 ## What Was Done Just Now
 
-Completed the HB2 transaction: independent adversarial review returned **PASS** (the review was
-delegated as a small focused brief to the default model -- it did NOT stall this time, validating the
-"keep review briefs small and focused" lesson). The coordinator verified the review artifact and the
-claimed green state first (360 tests passed, ruff clean, pure ASCII), then committed HB2 at `6a8ac83`
-and merged to `master` at `7d8353d`. Full suite: **360 passed**.
+This session completed the two ratifed preflight-defect units plus a follow-up defect, each via the
+full loop (brief -> implement -> independent adversarial review -> coordinator re-verify -> commit ->
+merge), and refreshed this document:
+
+- **HB3-5** `room.leave` + `unbind_connection` (merge `9cf19f0`), **HB3-6** minimal-v1 `steer`
+  (merge `4ee5d0c`) -- finishing HB3-1..HB3-6.
+- **HB3-9** creator = DM, fixing preflight **P2** (merge `9a3c5d3`).
+- **HB3-10** approval gate wired, fixing preflight **P1** (merge `2d9cc05`). Event-driven gate, proven
+  leak-free on the real assembled stack.
+- **S1** stale `run_state` on resume (merge `1f492fd`). One-line reset at the resume choke point; fixes
+  steer-refusal and cancel-branch corruption during resumed runs.
+
+The approval/gated-tool flow is now functional end-to-end (gate opens on `pending_approval`, `approval`
+routes, gate closes on resolve/cancel/reaper, `run_state` correct during resume), and the DM role works
+(HB3-9). Test count progression this arc: 383 -> 395 (HB3-5) -> 403 (HB3-6) -> 414 (HB3-9) -> 424
+(HB3-10) -> **425** (S1). `DispatchAction` count is **9**.
+
+Coordinator discipline that kept catching real problems (keep doing this): independently re-verify every
+subagent claim (branch, `git status --short`, full pytest, ruff, ASCII, forbidden-path diff, and READ the
+actual source diff -- not just the test pass); never trust a silent test run (a `/tmp` break-test with only
+`test_*` functions and no `__main__` runner exits 0 under bare `python` without executing anything --
+always run via `.venv/bin/python -m pytest <file> -q`); counter-prove new regression tests by disabling the
+fix and confirming the test FAILS (done for HB3-9 and S1).
 
 ### Design decisions (locked for HB2)
 - **Transport = SSE** (was WebSocket-first in early drafts; corrected after an adversarial drift sweep
@@ -179,9 +248,10 @@ and merged to `master` at `7d8353d`. Full suite: **360 passed**.
 - `dispatch.route(RouteInput(message, conn, registry)) -> RouteResult(.action, .room_id)` RAISES
   `DispatchError`; `from_json(raw)` raises `WireValidationError` / `UnknownMessageType`;
   `registry.register(conn_id, identity=None, role=Role.PLAYER) -> Connection`.
-- `HostBridge.register(session)` wires **exactly 7 actions** via `session.register_handler(action, fn)`:
-  RUN_TURN, APPROVAL, CANCEL, CHAT_APPEND, UNKNOWN, ROOM_CREATE, ROOM_JOIN; each handler returns
-  `list[WireMessage]`. Handler contract since HB3-4: `(msg, registry, conn) -> list[WireMessage]`.
+- `HostBridge.register(session)` wires **9 actions** via `session.register_handler(action, fn)`:
+  RUN_TURN, APPROVAL, CANCEL, CHAT_APPEND, UNKNOWN, ROOM_CREATE, ROOM_JOIN, ROOM_LEAVE, STEER; each
+  handler returns `list[WireMessage]`. Handler contract since HB3-4: `(msg, registry, conn) ->
+  list[WireMessage]`. (`RESUME` and `DM_TOOL_CALL` remain unregistered and are silently skipped.)
 
 ### Two defects found by independent adversarial review -- BOTH fixed + regression-tested
 Both were hidden because every test injected the engine/saver/adapter, so the **built path was never
@@ -201,8 +271,8 @@ exercised**. Lesson: always add a regression test that runs the built (no-inject
    engine+adapter injected, saver NOT injected, pointing `db` at a temp file (uses `TemporaryDirectory`).
 
 ### Final verified state this session
-- HB2 tests: **6 passed**. Full suite: **360 passed** (was 354 before HB2). `ruff` clean. ASCII pure
-  `0x00-0x7F`.
+- Full suite: **425 passed** (was 383 at session start). `ruff` clean. ASCII pure `0x00-0x7F` on every
+  touched file. `master` at `1f492fd`, working tree clean.
 
 ### Delegation lesson (IMPORTANT for continuity)
 Delegating HB2's *implementation* to the small model (`Spark-X2.6-4B-GGUF-cuda-local`) worked. But the
@@ -214,12 +284,21 @@ independently reproduced BOTH defects above rather than trusting the reviewer (v
 
 ## Next Session Focus (NEXT SESSION)
 
-**HB3 is PARTIALLY done** (HB3-1..HB3-4 merged; see the HB3 block above). Remaining HB3 work:
-`room.leave`, `steer`, `resume`, `dm_tool_call` -- wired through HostBridge on the assembled app.
-Order suggestion: room.leave first (small, symmetric to join), then steer/resume, then dm_tool_call
-(last: needs the engine-handle + approval-tier design decision). Also carry: the HB3-1 concurrent-stream
-cleanup finding, OBS-3 (`HostServer` facade dead code), the `room_created`/`room_joined` event-kind
-ratification, and the harness.md:36 world.create reconciliation.
+**HB3-1..HB3-6 + HB3-9 + HB3-10 + S1 are DONE and merged** (see the HB3 block + preflight sections
+above). Preflight **P1 and P2 are FIXED**; **P3/P4/P5 remain OPEN**.
+
+Remaining HB3 work, in suggested order:
+1. **HB3-8 `dm_tool_call`** -- now reachable role-wise (HB3-9) AND gate-wise (HB3-10). Start with a
+   SCOPING BRIEF (open design decisions: engine handle in the bridge -- the bridge has none, only the
+   dispatcher; async shape; approval interaction). Biggest open design decision in HB3.
+2. **HB3-7 `resume`** -- BLOCKED by P4 (no event store; `backend/wire/replay.py` `EventLog` is dead code;
+   `HostBridge._seq` restarts at 1) and P5 (narration never persisted). Resplit into HB3-7a (event store +
+   replay) / HB3-7b (history snapshot). Handle the P3 `seq`-vs-`last_seq` trap. Unregistered actions are
+   silently skipped, so an unimplemented resume is simply not registered.
+3. Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code);
+   stale `host_bridge.py:86` seq comment; harness.md:36 world.create reconciliation; HB3-6b steer
+   `dm_instruction` folding + DM-role gate; S1 review flags (`gate_resolved` emit ordering, no
+   try/finally run_state reset in `_run_until_complete`).
 
 Workflow per AGENTS.md: branch -> small unit -> independent adversarial review (small focused brief;
 review against `docs/mvp/host-bootstrap.md` + the harness docs, never the author's tests) -> commit
@@ -238,6 +317,7 @@ surface and real session needs, surfacing gaps, inconsistencies, and risks (one 
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `a2bcc3a` (merge of HB3-4). `master` is at `a2bcc3a`; branch
-  `feature/hb3-room-handlers` is fully merged (tip `b0120a0`). `master` is ~68 commits ahead of
-  `origin/master` (NOT pushed). Working tree clean except this CONTINUATION_PROMPT.md update.
+- Latest commit at time of handoff: `1f492fd` (merge of S1). `master` is at `1f492fd`. Recent merges:
+  `1f492fd` (S1), `2d9cc05` (HB3-10), `9a3c5d3` (HB3-9), `4ee5d0c` (HB3-6), `9cf19f0` (HB3-5),
+  `a2bcc3a` (HB3-4). `master` is ~70+ commits ahead of `origin/master` (NOT pushed). Working tree clean
+  except this CONTINUATION_PROMPT.md update.
