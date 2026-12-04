@@ -907,3 +907,104 @@ def test_room_create_payload_keys_unchanged() -> None:
     event = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)[0]
     assert event.kind == "room_created"
     assert set(event.payload.keys()) == {"room_id", "invite_code"}
+
+
+# --------------------------------------------------------------------------- #
+# HB3-10: approval-gate wiring (emit() opens/closes the registry gate)
+# --------------------------------------------------------------------------- #
+
+
+def test_emit_pending_approval_opens_gate() -> None:
+    """(HB3-10 test 1) A pending_approval emit opens the room gate in the registry."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    bridge.emit(rid, "pending_approval", {"approval_id": "a1", "tool": "t", "summary": "s"})
+    assert registry.has_gate(rid) is True
+
+
+def test_pending_approval_makes_approval_route() -> None:
+    """(HB3-10 test 2, P1 PROOF) After a pending_approval emit, route() accepts an approval
+    (DispatchAction.APPROVAL) from a DM conn instead of raising DispatchError."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    dm = registry.register("c-dm", None, Role.DM)
+    registry.bind_connection("c-dm", rid)
+    bridge.emit(rid, "pending_approval", {"approval_id": "a1", "tool": "t", "summary": "s"})
+    result = route(
+        RouteInput(
+            message=Approval(approval_id="a1", decision="approve", room_id=rid),
+            conn=dm,
+            registry=registry,
+        )
+    )
+    assert result.action == DispatchAction.APPROVAL
+    assert result.room_id == rid
+
+
+def test_run_turn_route_raises_while_gate_open() -> None:
+    """(HB3-10 test 3) With the gate open, routing a run_turn raises DispatchError."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    conn = registry.register("c-dm", None, Role.DM)
+    registry.bind_connection("c-dm", rid)
+    bridge.emit(rid, "pending_approval", {"approval_id": "a1", "tool": "t", "summary": "s"})
+    with pytest.raises(DispatchError) as excinfo:
+        route(RouteInput(message=RunTurn(room_id=rid), conn=conn, registry=registry))
+    assert str(excinfo.value) == "run_turn requires no open gate"
+
+
+def test_emit_gate_resolved_closes_gate_and_pushes_nothing() -> None:
+    """(HB3-10 test 4) gate_resolved closes the gate and pushes NO wire frame to the sink."""
+    bridge, registry, sink = _bridge()
+    rid = _room()
+    registry.register("c1", None, Role.DM)
+    registry.bind_connection("c1", rid)
+    sink.subscribe("c1")
+    bridge.emit(rid, "pending_approval", {"approval_id": "a1", "tool": "t", "summary": "s"})
+    # Drain the wire frame the pending_approval itself produced, then emit the control signal.
+    assert len(sink.drain("c1")) == 1
+    bridge.emit(rid, "gate_resolved", {})
+    assert registry.has_gate(rid) is False
+    assert sink.all_frames() == []  # the control-plane signal pushes nothing
+
+
+def test_two_pending_approvals_then_one_gate_resolved() -> None:
+    """(HB3-10 test 5) Two pending_approval emits (idempotent open) then one gate_resolved
+    close the gate; the sink received exactly the two PendingApproval frames."""
+    bridge, registry, sink = _bridge()
+    rid = _room()
+    registry.register("c1", None, Role.DM)
+    registry.bind_connection("c1", rid)
+    sink.subscribe("c1")
+    bridge.emit(rid, "pending_approval", {"approval_id": "a1", "tool": "t1", "summary": "s1"})
+    bridge.emit(rid, "pending_approval", {"approval_id": "a2", "tool": "t2", "summary": "s2"})
+    assert registry.has_gate(rid) is True
+    bridge.emit(rid, "gate_resolved", {})
+    assert registry.has_gate(rid) is False
+    from backend.wire.messages import from_json
+
+    frames = [from_json(f) for f in sink.drain("c1")]
+    assert len(frames) == 2
+    assert all(isinstance(f, PendingApproval) for f in frames)
+    assert {f.approval_id for f in frames} == {"a1", "a2"}
+
+
+def test_emit_bogus_still_raises_valueerror() -> None:
+    """(HB3-10 test 6a, regression) An unknown event_type still raises ValueError via _build_event."""
+    bridge, _, _ = _bridge()
+    rid = _room()
+    with pytest.raises(ValueError):
+        bridge.emit(rid, "bogus", {})
+
+
+def test_narration_and_event_emits_leave_gate_closed() -> None:
+    """(HB3-10 test 6b, regression) Regular narration/event emits do NOT open the gate."""
+    bridge, registry, sink = _bridge()
+    rid = _room()
+    registry.register("c1", None, Role.PLAYER)
+    registry.bind_connection("c1", rid)
+    sink.subscribe("c1")
+    bridge.emit(rid, "narration", {"text": "the torch flickers"})
+    bridge.emit(rid, "event", {"kind": "turn_complete"})
+    assert registry.has_gate(rid) is False
+    assert len(sink.drain("c1")) == 2  # both frames still went out

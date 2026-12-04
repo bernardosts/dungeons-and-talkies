@@ -100,6 +100,11 @@ class HarnessDispatcher:
         return self._graph
 
 
+    def _emit_gate(self, room_id: str, event_type: str) -> None:
+        """Push a control-plane gate signal to the host (no-op before register_emitter)."""
+        if self._emitter is not None:
+            self._emitter(room_id, event_type, {})
+
     async def run_turn(self, room_id: str) -> None:
         """Run one turn for a room, then any turns queued while it was running.
 
@@ -117,7 +122,9 @@ class HarnessDispatcher:
                 state = self._fresh_state(room_id)
                 await self._run_until_complete(room_id, state)
             finally:
-                # Reached after the run loop returns (normal, drain, or hard stop).
+                # Every exit (normal, drain, recursion error, exception) closes the gate so a stuck
+                # gate cannot permanently block run_turn for this room (dispatch.py requires no gate).
+                self._emit_gate(room_id, "gate_resolved")
                 ROOM_MANAGER.end_turn(room_id)
             token = ROOM_MANAGER.pop_queued_run_turn(room_id)
             if token is None:
@@ -172,6 +179,9 @@ class HarnessDispatcher:
             # Gate open: interrupt is HELD; park and wait for the DM decision (reaped on timeout).
             self._run_state[room_id] = RunState.PAUSED_AT_GATE
             decision = await self._wait_for_decision(room_id)
+            # The pause is resolved (DM approval, cancel, or reaper auto-decline). Close the gate
+            # BEFORE resuming so a following run_turn routes instead of being rejected.
+            self._emit_gate(room_id, "gate_resolved")
             await self._graph.aupdate_state(
                 self._configs[room_id],
                 {"__interrupt__": True, "dm_decision": decision},
