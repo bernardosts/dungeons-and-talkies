@@ -19,6 +19,7 @@ from test_host_bridge import FakeSession
 from backend.harness.llm_adapter import LLMAdapter
 from backend.host_server import create_app
 from backend.wire.dispatch import DispatchAction
+from backend.wire.session_registry import Role
 
 
 class FakeEngine:
@@ -144,6 +145,69 @@ def test_built_adapter_path_degrades_gracefully_at_boot() -> None:
         # The stack assembled with the built adapter boots cleanly (HarnessDispatcher built the graph).
         assert client.app.state.dispatcher is not None
         assert client.app.state.dispatcher._emitter == client.app.state.bridge.emit
+
+
+def test_inbound_unknown_conn_id_registers_and_is_not_400() -> None:
+    """(HB3-1 OBS-1) A present-but-unknown X-Conn-Id is register-if-absent resolved, not rejected:
+    the POST returns 200 and the registry now knows the conn as Role.PLAYER."""
+    with TestClient(_app()) as client:
+        resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": "ghost-1"},
+            content=b'{"type":"chat","room_id":"r1","text":"hello"}',
+        )
+        assert resp.status_code == 200
+        assert client.app.state.registry.role("ghost-1") == Role.PLAYER
+
+
+def test_inbound_missing_header_still_400() -> None:
+    """(HB3-1) The missing-header case keeps its HTTP 400 with the same JSON body (no conn to
+    attribute anything to)."""
+    with TestClient(_app()) as client:
+        resp = client.post("/inbound", content=b'{"type":"chat","room_id":"r1"}')
+        assert resp.status_code == 400
+
+
+def test_sse_disconnect_removes_connection_record() -> None:
+    """(HB3-1 OBS-2) Closing the SSE stream runs _sse_gen's finally block and drops the
+    connection record from the registry."""
+    with TestClient(_app()) as client, client.stream("GET", "/sse/obs2-1") as sse:
+        assert sse.status_code == 200
+        assert client.app.state.registry.role("obs2-1") == Role.PLAYER
+    # Exiting the with block closes the SSE generator, running the finally in _sse_gen.
+    assert client.app.state.registry.role("obs2-1") is None
+
+
+def test_app_state_has_no_parallel_conns_dict() -> None:
+    """(HB3-1 OBS-1) The parallel conns dict on app.state is gone; the registry is the single
+    source of truth for connections."""
+    with TestClient(_app()) as client:
+        assert not hasattr(client.app.state, "conns")
+
+
+def test_sse_round_trip_still_works_after_reconciliation() -> None:
+    """(HB3-1) End to end after the reconciliation: open the stream, POST a chat frame for a
+    nonexistent room, and observe the pushed error event on the SSE stream."""
+    app = _app()
+    conn_id = "conn-recon"
+    with TestClient(app) as client, client.stream("GET", f"/sse/{conn_id}") as sse:
+        assert sse.status_code == 200
+        post_resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": conn_id},
+            content=b'{"type":"chat","room_id":"r1","text":"hello"}',
+        )
+        assert post_resp.status_code == 200
+        collected: list[str] = []
+        for _ in range(50):
+            try:
+                frame = next(sse.iter_text())
+            except StopIteration:
+                break
+            collected.append(frame)
+            if any("\"type\":\"error\"" in frame for frame in collected):
+                break
+        assert collected, "expected the pushed error event on the SSE stream"
 
 
 def test_built_saver_path_enters_async_context_manager() -> None:
