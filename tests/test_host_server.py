@@ -347,3 +347,58 @@ def test_built_saver_path_enters_async_context_manager() -> None:
             # Stack assembled cleanly with the entered saver.
             assert client.app.state.dispatcher is not None
             assert client.app.state.dispatcher._emitter == client.app.state.bridge.emit
+
+
+def test_per_frame_inbound_does_not_demote_creator_dm() -> None:
+    """(HB3-9 test 8, the P2 proof) After room.create promotes the conn to DM, a SECOND
+    /inbound frame must NOT re-register the conn as PLAYER: register-if-absent returns the
+    existing record untouched, so the DM role survives per-frame traffic."""
+    with TestClient(_app()) as client:
+        conn_id = "conn-p2-proof"
+        resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": conn_id},
+            content=b'{"type":"room.create","name":"DM"}',
+        )
+        assert resp.status_code == 200
+        assert client.app.state.registry.role(conn_id) == Role.DM
+        # Second frame (chat to a nonexistent room): routes and the handler pushes an error
+        # event (no SSE open, so it is a no-op), but the registry record stays DM.
+        resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": conn_id},
+            content=b'{"type":"chat","room_id":"no-such-room","text":"hi"}',
+        )
+        assert resp.status_code == 200
+        conn = client.app.state.registry.get(conn_id)
+        assert conn is not None
+        assert conn.role == Role.DM
+
+
+def test_inbound_register_if_absent_preserves_identity_and_role() -> None:
+    """(HB3-9 test 9) A known conn's identity and role are preserved by /inbound (register-if-
+    absent); an unknown conn_id is still created as PLAYER and processed (OBS-1 preserved)."""
+    with TestClient(_app()) as client:
+        registry = client.app.state.registry
+        registry.register("conn-known", identity="dm-name", role=Role.DM)
+        resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": "conn-known"},
+            content=b'{"type":"chat","room_id":"r1","text":"hi"}',
+        )
+        assert resp.status_code == 200
+        conn = registry.get("conn-known")
+        assert conn is not None
+        assert conn.identity == "dm-name"
+        assert conn.role == Role.DM
+        # OBS-1: unknown conn_id -> created as PLAYER, never 400'd.
+        resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": "conn-ghost"},
+            content=b'{"type":"chat","room_id":"r1","text":"hi"}',
+        )
+        assert resp.status_code == 200
+        ghost = registry.get("conn-ghost")
+        assert ghost is not None
+        assert ghost.role == Role.PLAYER
+        assert ghost.identity is None

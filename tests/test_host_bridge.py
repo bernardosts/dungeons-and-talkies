@@ -16,11 +16,12 @@ import pytest
 from backend.harness.cancel import ROOM_MANAGER, RunState
 from backend.host_bridge import HostBridge
 from backend.session_state import Phase
-from backend.wire.dispatch import DispatchAction
+from backend.wire.dispatch import DispatchAction, DispatchError, RouteInput, route
 from backend.wire.messages import (
     Approval,
     Cancel,
     Chat,
+    DmToolCall,
     Error,
     Event,
     Narration,
@@ -783,3 +784,126 @@ def test_register_wires_steer() -> None:
     assert DispatchAction.STEER in session.handlers
     assert session.handlers[DispatchAction.STEER] == bridge._on_steer
     assert len(session.handlers) == 9
+
+
+# --------------------------------------------------------------------------- #
+# HB3-9: creator = DM (role promotion at create, role preservation at join)
+# --------------------------------------------------------------------------- #
+
+
+def test_room_create_promotes_creator_to_dm() -> None:
+    """(HB3-9 test 1) The conn that sends room.create becomes Role.DM, and the room exists."""
+    bridge, registry, _ = _bridge()
+    conn = registry.register("c-creator", None, Role.PLAYER)  # transport pre-registers PLAYER
+    events = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+    assert len(events) == 1
+    room_id = events[0].payload["room_id"]
+    assert registry.role("c-creator") == Role.DM
+    assert ROOM_MANAGER.has_room(room_id)
+
+
+def test_room_create_binds_creator_to_room() -> None:
+    """(HB3-9 test 2) The creator conn is bound to the new room so fan-out reaches the DM."""
+    bridge, registry, _ = _bridge()
+    conn = registry.register("c-creator", None, Role.PLAYER)
+    event = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)[0]
+    room_id = event.payload["room_id"]
+    assert any(c.conn_id == "c-creator" for c in registry.lookup_by_room(room_id))
+
+
+def test_room_join_does_not_demote_creator_dm() -> None:
+    """(HB3-9 test 3) Joining with the SAME conn after create keeps Role.DM, sets the identity,
+    and mark_pending is recorded for the new name."""
+    bridge, registry, _ = _bridge()
+    conn = registry.register("c-creator", None, Role.PLAYER)
+    created = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)[0]
+    room_id = created.payload["room_id"]
+    invite_code = created.payload["invite_code"]
+    events = bridge._on_room_join(RoomJoin(name="DMName", invite_code=invite_code), registry, conn)
+    assert events[0].kind == "room_joined"
+    assert registry.role("c-creator") == Role.DM
+    assert registry.get("c-creator").identity == "DMName"
+    # mark_pending recorded the name (pending = no character bound yet).
+    members = ROOM_MANAGER.get_room(room_id).members()
+    assert "DMName" in members
+    assert members["DMName"] is None
+
+
+def test_room_join_registers_player_for_newcomer() -> None:
+    """(HB3-9 test 4) A fresh conn that has never been DM still joins as Role.PLAYER."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-newcomer", None, Role.PLAYER)
+    bridge._on_room_join(RoomJoin(name="P9", invite_code="code"), registry, conn)
+    assert registry.role("c-newcomer") == Role.PLAYER
+
+
+def test_dm_stays_dm_after_leave_and_rejoin() -> None:
+    """(HB3-9 test 5) unbind clears only the room binding; a rejoin on the same conn keeps DM
+    and re-binds (D6)."""
+    bridge, registry, _ = _bridge()
+    conn = registry.register("c-creator", None, Role.PLAYER)
+    created = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)[0]
+    room_id = created.payload["room_id"]
+    invite_code = created.payload["invite_code"]
+    assert registry.role("c-creator") == Role.DM
+    left = bridge._on_room_leave(RoomLeave(room_id=room_id), registry, conn)[0]
+    assert left.kind == "room_left"
+    assert registry.get("c-creator").room_id is None
+    joined = bridge._on_room_join(
+        RoomJoin(name="DMName", invite_code=invite_code), registry, conn
+    )[0]
+    assert joined.kind == "room_joined"
+    assert registry.role("c-creator") == Role.DM
+    assert any(c.conn_id == "c-creator" for c in registry.lookup_by_room(room_id))
+
+
+def test_creator_can_cancel_and_dm_tool_call_after_create() -> None:
+    """(HB3-9 test 6) The P2 proof at the routing layer: with the creator conn produced by
+    room.create, route() returns CANCEL and DM_TOOL_CALL instead of raising."""
+    bridge, registry, _ = _bridge()
+    conn = registry.register("c-creator", None, Role.PLAYER)
+    created = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)[0]
+    room_id = created.payload["room_id"]
+    result = route(RouteInput(message=Cancel(room_id=room_id), conn=conn, registry=registry))
+    assert result.action == DispatchAction.CANCEL
+    result = route(
+        RouteInput(
+            message=DmToolCall(tool="dice", args={}, room_id=room_id),
+            conn=conn,
+            registry=registry,
+        )
+    )
+    assert result.action == DispatchAction.DM_TOOL_CALL
+
+
+def test_player_conn_cannot_cancel_or_dm_tool_call() -> None:
+    """(HB3-9 test 7) A second, non-creator PLAYER conn is still refused both DM-only actions."""
+    bridge, registry, _ = _bridge()
+    creator = registry.register("c-creator", None, Role.PLAYER)
+    created = bridge._on_room_create(RoomCreate(name="DM"), registry, creator)[0]
+    room_id = created.payload["room_id"]
+    player = registry.register("c-player", None, Role.PLAYER)
+    with pytest.raises(DispatchError) as excinfo:
+        route(RouteInput(message=Cancel(room_id=room_id), conn=player, registry=registry))
+    assert str(excinfo.value) == "only the DM may cancel"
+    with pytest.raises(DispatchError) as excinfo:
+        route(
+            RouteInput(
+                message=DmToolCall(tool="dice", args={}, room_id=room_id),
+                conn=player,
+                registry=registry,
+            )
+        )
+    assert str(excinfo.value) == "only the DM may call tools"
+
+
+def test_room_create_payload_keys_unchanged() -> None:
+    """(HB3-9 test 11) D8: the room_created payload stays exactly {room_id, invite_code}; no
+    role key is added."""
+    bridge, registry, _ = _bridge()
+    conn = registry.register("c-creator", None, Role.PLAYER)
+    event = bridge._on_room_create(RoomCreate(name="DM"), registry, conn)[0]
+    assert event.kind == "room_created"
+    assert set(event.payload.keys()) == {"room_id", "invite_code"}

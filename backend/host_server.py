@@ -134,10 +134,13 @@ async def _sse_gen(sink: WirePushSink, conn_id: str, registry: ConnectionRegistr
 
 
 def _sse_endpoint(request: Request) -> Response:
-    """GET /sse/{conn_id}: register the connection (Role.PLAYER) and open the SSE stream for it."""
+    """GET /sse/{conn_id}: register the connection if absent (Role.PLAYER) and open the SSE stream."""
     conn_id = request.path_params["conn_id"]
     app = request.app
-    app.state.registry.register(conn_id, identity=None, role=Role.PLAYER)
+    # Register-if-absent: an existing record (e.g. a DM created by room.create) is never
+    # overwritten by the stream open.
+    if app.state.registry.get(conn_id) is None:
+        app.state.registry.register(conn_id, identity=None, role=Role.PLAYER)
     return StreamingResponse(
         _sse_gen(app.state.sink, conn_id, app.state.registry), media_type="text/event-stream"
     )
@@ -156,11 +159,14 @@ async def _inbound_endpoint(request: Request) -> Response:
         return JSONResponse({"error": "missing or unknown connection id (X-Conn-Id)"}, status_code=400)
 
     # OBS-1 reconciliation (host-bootstrap.md section 4.2 step 3): the registry is the
-    # single source of truth. register() is idempotent - it returns the existing Connection
-    # when the conn_id is known, and creates one (room_id=None) when it is not. A present-but-
-    # unknown conn_id is therefore registered and processed, never rejected with a 400; if its
-    # SSE stream is not open, sink.push is simply a no-op and the client receives nothing.
-    conn = app.state.registry.register(conn_id, identity=None, role=Role.PLAYER)
+    # single source of truth, resolved register-if-absent. A KNOWN conn_id is returned as-is
+    # (its role and identity are preserved untouched - a DM created by room.create is NOT
+    # demoted per-frame); an absent conn_id is registered as PLAYER (room_id=None, identity
+    # None) and processed, never rejected with a 400; if its SSE stream is not open,
+    # sink.push is simply a no-op and the client receives nothing.
+    conn = app.state.registry.get(conn_id)
+    if conn is None:
+        conn = app.state.registry.register(conn_id, identity=None, role=Role.PLAYER)
     session = _HttpInboundSession(conn=conn, registry=app.state.registry, sink=app.state.sink)
     bridge = app.state.bridge
     bridge.register(session)

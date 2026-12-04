@@ -99,6 +99,11 @@ class ConnectionRegistry:
             self._connections[conn_id] = conn
             return conn
 
+    def get(self, conn_id: str) -> Connection | None:
+        """Return the connection record for ``conn_id`` without mutating anything."""
+        with self._lock:
+            return self._connections.get(conn_id)
+
     def bind_connection(self, conn_id: str, room_id: str) -> None:
         """Attach an existing connection to ``room_id``.
 
