@@ -57,10 +57,10 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Status: engine done; wire layer, harness loop, CANCEL flow, and host/dispatcher all complete
+## Status: engine, wire layer, harness loop, CANCEL flow, host/dispatcher, and HB2 bootstrap all DONE and merged
 
 The engine (MCP server) is complete (see above). The backend has been built from
-scratch in ordered Units, all merged to `master` (current HEAD `d94b022`):
+scratch in ordered Units, all merged to `master` (HEAD `7d8353d`):
 
 - **Unit 1 (shared helpers)** and **Unit 2 (state machine: room/session/turn-buffer)** - DONE, committed, reviewed.
 - **Unit 3 (wire layer - WebSocket/SSE)** - DONE, committed (U3-1..U3-6), reviewed PASS-WITH-FIXES. Wire layer complete.
@@ -77,70 +77,128 @@ scratch in ordered Units, all merged to `master` (current HEAD `d94b022`):
   - **HarnessDispatcher** (`backend/harness/dispatcher.py`) - owns the host lifecycle over the compiled turn graph: room turn locks (begin/end in finally), per-turn bookkeeping + control, interrupt-resume via RunControl drain, reaper auto-decline on stuck gates, and cooperative cancel.
   - **HostRunHandle** (`backend/harness/host_run_handle.py`) - maps the dispatcher-owned RunState (RUNNING / PAUSED_AT_GATE / IDLE) into the cancel contract: `request_cancel` drains an active graph, `hard_cancel` cancels the task, `mark_canceled` sets the `__canceled__` terminal marker.
 
-Only the **frontend** (per `docs/mvp/harness.md`) remains.
+- **HB0 / Host bridge control path** - DONE, merged to `master` at `a68b0f6`.
+  - **HostBridge** (`backend/host_bridge.py`) registers a real handler per DispatchAction on each WebSocketSession: RUN_TURN transitions OPEN->ACTIVE and schedules run_turn as a task; APPROVAL maps approve/reject/edit to set_room_decision; CANCEL schedules on_cancel; CHAT_APPEND buffers; UNKNOWN emits an error. Handlers are synchronous, so async dispatcher primitives are scheduled as tasks.
+
+- **HB1 / graph-output emission seam** - DONE, merged to `master` at `0105dbf`.
+  - The turn graph pushes produced output to the transport through a **wire-free emitter sink** injected via `dispatcher.register_emitter()`. `turn_graph.llm_node` emits narration incrementally (`(room_id, "narration", {"text": ...})`); the dispatcher emits one `(pending_approval, ...)` per held approval on gate-open before parking; `turn_graph.publish()` emits `(event, {"kind": "turn_complete"})`. `HostBridge.emit()` owns all `event_type -> WireMessage` mapping and seq assignment. Harness code never imports `backend.wire`; all wire-schema knowledge lives in the host bridge.
+
+- **HB2 / host bootstrap/entrypoint** - DONE, committed at `6a8ac83` on branch
+  `feature/unit-host-bridge-bootstrap-hb2`, merged to `master` at `7d8353d`. Independently
+  adversarially reviewed: verdict **PASS** (review artifact `/tmp/hb2-review.md`, break-tests
+  `/tmp/hb2_break_*.py`). Files:
+  - `backend/host_server.py` - `create_app(...)` + ASGI `lifespan()` assembling the stack, routes `/sse`, `/inbound`, `/health`.
+  - `backend/main.py` - uvicorn entrypoint calling `create_app()`.
+  - `tests/test_host_server.py` - 6 tests (4 injected-path + 2 built-path regression).
+  - `docs/mvp/host-bootstrap.md` - HB2 design doc AND the adversarial-review anchor.
+
+  Non-blocking review observations (candidates for HB3 or a cleanup unit):
+  1. **OBS-1 spec deviation**: spec `docs/mvp/host-bootstrap.md` section 4.2 step 3 says an unknown
+     conn_id should get a registered connection + error event; the code returns HTTP 400 and keeps a
+     parallel `app.state.conns` dict instead of using the registry (registry has no lookup-by-conn-id).
+     Reconcile spec vs code in HB3.
+  2. **OBS-2**: connection records are never removed on client disconnect (`registry.remove()` /
+     `app.state.conns.pop()` never called) -- records leak for process lifetime. Low severity for MVP.
+  3. **OBS-3**: `HostServer` facade class in `host_server.py` is dead code.
+  4. Author-test fragility: injected-engine bias, `iter_text()` re-call pattern, no env scrubbing in
+     the fallback test.
 
 ## What Was Done Just Now
 
-Adversarially reviewed the complete Unit 5 mid-turn CANCEL flow and closed every gap found:
+Completed the HB2 transaction: independent adversarial review returned **PASS** (the review was
+delegated as a small focused brief to the default model -- it did NOT stall this time, validating the
+"keep review briefs small and focused" lesson). The coordinator verified the review artifact and the
+claimed green state first (360 tests passed, ruff clean, pure ASCII), then committed HB2 at `6a8ac83`
+and merged to `master` at `7d8353d`. Full suite: **360 passed**.
 
-- **BLOCKER (fixed):** `cancel.py`'s common post-cancel step called `clear_completed(seq)` after `mark_aborted(seq)`, evicting the just-recorded seq and leaving the canceled turn replayable. Removed the call so `is_aborted(seq)` stays `True` after cancel (proven against the real `TurnBookkeeping`).
-- **HIGH (fixed):** added `async mark_canceled(config)` to the `RunHandle` base-class contract, matching what `handle_cancel` awaits.
-- **HIGH + MEDIUM (fixed):** rewired the test stub to a real `TurnBookkeeping`, asserted `is_aborted(seq)` after both cancel cases, and added an unknown dispatcher-state no-op test.
-- Committed the U5-4 routing (`33aab9e`) and the fix (`73a3b0e`) on branch `feature/u5-4-routing`; a focused independent re-review confirmed all findings RESOLVED with no regression. Full suite 305 passed, ruff clean, ASCII clean.
+### Design decisions (locked for HB2)
+- **Transport = SSE** (was WebSocket-first in early drafts; corrected after an adversarial drift sweep
+  found the only working outbound path was `backend/wire/sse_transport.py`).
+- **Composition-in-lifespan:** the stack is assembled inside the Starlette ASGI `lifespan()` using an
+  `AsyncExitStack`; the routes just read components off `app.state`.
+- **`create_app(engine=, adapter=, saver=, db=)` injection:** injectable components are used as-is;
+  only the not-injected ones are built+entered. Tests inject so no real engine subprocess / checkpoint
+  DB is touched.
+- **Lazy engine lifecycle:** `EngineClient()` only constructed/entered in the built path (real uvicorn),
+  never in injected-path tests.
+- **Checkpoint DB default:** env `DNT_CHECKPOINT_DB`, else `./dnt-checkpoints.db`.
+- **Room binding deferred:** HB2 does NOT implement room.create/join/steer/resume/room.leave/dm_tool_call
+  handlers; those stay skipped (deferred to HB3).
+
+### Verified real interface contracts (empirically, before/at implementation)
+- `HarnessDispatcher.__init__(self, engine, adapter, tiers, saver)` builds the graph **EAGERLY at
+  construction** (`build_graph(deps)` with `deps["checkpoint"]=saver`). The **saver must be entered
+  before** constructing the dispatcher.
+- `EngineClient.__init__(self, data_dir=None, *, command=None, args=None)` - an **async context manager**
+  (`__aenter__`/`__aexit__`).
+- `LLMAdapter.__init__(self, *, base_url=DEFAULT_BASE_URL, api_key=None, model=None, chat_model=None)`;
+  `default_adapter()` raises `LLMError` if OPENROUTER_BASE_URL/API_KEY/LLM_MODEL missing. **ChatOpenAI
+  requires BOTH a non-None `model` AND a non-empty `api_key` to construct** (verified empirically).
+- `AsyncSqliteSaver.from_conn_string(...)` (module path `langgraph.checkpoint.sqlite.aio`) is an **async
+  context manager** - must be entered via `stack.enter_async_context()`, NOT sync `enter_context()`
+  (which raises `TypeError` on async CMs).
+- `InMemorySaver()` is a ready-to-use `BaseCheckpointSaver` (no entering needed).
+- SSE: `WirePushSink.push`; `SSEStream.frames` drains the sink every 50ms and `format_event` yields
+  `data: <json>\n\n` (so the generator yields frames directly, no double-wrapping). `SSESession(sink,
+  conn_id, poll_interval=0.05)` is an async CM + async iterator; consume via a generator wrapper so
+  Starlette `aclose()` propagates to `SSESession.__aexit__`.
+- `dispatch.route(RouteInput(message, conn, registry)) -> RouteResult(.action, .room_id)` RAISES
+  `DispatchError`; `from_json(raw)` raises `WireValidationError` / `UnknownMessageType`;
+  `registry.register(conn_id, identity=None, role=Role.PLAYER) -> Connection`.
+- `HostBridge.register(session)` wires **exactly 5 actions** via `session.register_handler(action, fn)`:
+  RUN_TURN, APPROVAL, CANCEL, CHAT_APPEND, UNKNOWN; each handler returns `list[WireMessage]`.
+
+### Two defects found by independent adversarial review -- BOTH fixed + regression-tested
+Both were hidden because every test injected the engine/saver/adapter, so the **built path was never
+exercised**. Lesson: always add a regression test that runs the built (no-injection) path.
+
+1. **spec section 3 adapter fallback** (`host_server.py` `_build_adapter`): on `LLMError` it did
+   `return LLMAdapter()` with no args -> `ChatOpenAI(model=None)` -> uncaught pydantic `ValidationError`
+   at boot. This is the **production path** (`main.py` calls `create_app()` with no injection). The
+   reviewer's suggested single-arg fix `LLMAdapter(model="env-less-fallback")` was **INSUFFICIENT** --
+   ChatOpenAI also rejects a missing `api_key`. **Correct fix:** `LLMAdapter(model="env-less-fallback",
+   api_key="env-less-fallback")` (verified to construct with no LLM env vars). Turns then fail
+   gracefully at call time (`complete()` -> `LLMError` -> error event in graph state) instead of
+   crashing boot. Regression test: build with engine+saver injected, adapter NOT injected.
+2. **async CM entering** (`host_server.py` lifespan): the built path used `stack.enter_context()` (sync,
+   calls `__enter__`) on the async `EngineClient` and on `AsyncSqliteSaver.from_conn_string(...)` ->
+   `TypeError`. **Fix:** both changed to `stack.enter_async_context(...)`. Regression test: build with
+   engine+adapter injected, saver NOT injected, pointing `db` at a temp file (uses `TemporaryDirectory`).
+
+### Final verified state this session
+- HB2 tests: **6 passed**. Full suite: **360 passed** (was 354 before HB2). `ruff` clean. ASCII pure
+  `0x00-0x7F`.
+
+### Delegation lesson (IMPORTANT for continuity)
+Delegating HB2's *implementation* to the small model (`Spark-X2.6-4B-GGUF-cuda-local`) worked. But the
+**adversarial-review subagent hung FOREVER** (past turn 48) -- this was NOT a turn cap; the small model
+genuinely stalled on the verification step when handed a large combined "implement + verify" brief.
+Do NOT delegate a big combined task to it. Keep review tasks **small and focused**, or run the review
+manually (read files, write throwaway break-tests under `/tmp/`, run them). The coordinator
+independently reproduced BOTH defects above rather than trusting the reviewer (verification policy).
 
 ## Next Session Focus (NEXT SESSION)
 
-The decision is locked: **build the frontend last.** The frontend comes after every
-backend piece -- including the host dispatcher, which is now complete.
+**HB2 is DONE and merged.** Next work item is **HB3**: implement the room-bound handlers that HB2
+skipped -- room.create / room.join / steer / resume / room.leave / dm_tool_call -- wired through
+HostBridge on the assembled app. While in that area, reconcile the HB2 review observations (esp.
+OBS-1 conn-id handling deviation and OBS-2 connection-record cleanup, both listed above).
 
-Host integration has TWO layers, both now merged:
+Workflow per AGENTS.md: branch -> small unit -> independent adversarial review (small focused brief;
+review against `docs/mvp/host-bootstrap.md` + the harness docs, never the author's tests) -> commit
+(English, WHAT/WHY, no `--trailer`, embed co-author via final `-m`, `</dev/null`) -> merge to `master`.
 
-1. Dispatcher (Unit 6 / H2, `cf8a7ca`): `backend/harness/dispatcher.py`
-   (`HarnessDispatcher`) implements the request lifecycle from `request-lifecycle.md`
-   section 5 (`acquire_lock -> fresh_state -> run_until_complete -> release_lock`, plus
-   resume/reaper), owns the live run handle, and wires `DispatchAction.CANCEL` to
-   `handle_cancel(room_id, run_handle)`. `HostRunHandle` maps the dispatcher-owned
-   `RunState` into the cancel contract (drain / task.cancel / `__canceled__`).
-2. Host bridge control path (HB0, `a68b0f6`): `backend/host_bridge.py` registers a real
-   handler per DispatchAction on each WebSocketSession (RUN_TURN transitions OPEN->ACTIVE
-   and schedules run_turn as a task; APPROVAL maps approve/reject/edit to set_room_decision;
-   CANCEL schedules on_cancel; CHAT_APPEND buffers; UNKNOWN emits an error). Handlers are
-   synchronous, so async dispatcher primitives are scheduled as tasks.
+After HB3: the **frontend** (per `docs/mvp/harness.md`).
 
-**DONE: graph-output emission seam (HB1, `0105dbf`).** The turn graph now pushes produced
-output to the transport through a wire-free emitter sink injected via
-`dispatcher.register_emitter()`. `turn_graph.llm_node` emits narration incrementally
-(`(room_id, "narration", {"text": ...})`); the dispatcher emits one `(pending_approval, ...)`
-per held approval on gate-open before parking; `turn_graph.publish()` emits
-`(event, {"kind": "turn_complete"})`. `HostBridge.emit()` owns all `event_type -> WireMessage`
-mapping and seq assignment (the generic `Event` carries a monotonic seq; the typed events
-Narration/PendingApproval/RoomStatus carry none). Harness code never imports `backend.wire`;
-all wire-schema knowledge lives in the host bridge. Merged at `0105dbf`, independently reviewed.
-
-**Still OPEN before the frontend is wired up:** there is no bootstrap/entrypoint yet -- nothing
-instantiates `HostBridge` or calls `dispatcher.register_emitter()`. That wiring (host bridge
-construction, room session manager, transport, emitter registration) is a separate unit needing
-its own design decision + independent review. **Frontend** (per `docs/mvp/harness.md`) is the
-final piece after that.
-
-**Frontend** (per `docs/mvp/harness.md`) is the final piece, after HB1 closes the emission
-seam so live events actually flow:
-registration/identity, room model, session-kickoff states, event loop, context
-payload, approval tiers, DM steer channel, narration layer, character visibility.
-
-It follows the localdev pipeline (implement -> self-test -> independent read-only
-adversarial review -> commit). Before coding, run an **adversarial review** of
-`docs/mvp/harness.md` against the engine's actual 16-tool surface and real session
-needs, surfacing gaps, inconsistencies, and risks (one file/aspect at a time).
-
-### Frontend (the remaining work)
-The chat app per `docs/mvp/harness.md`: registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility. The host dispatcher that it will drive is already complete (see above).
-
-Before coding, run an **adversarial review** of the relevant design docs against the engine's actual 16-tool surface and real session needs, surfacing gaps, inconsistencies, and risks (one file/aspect at a time).
+### Frontend (the remaining work, after HB3)
+The chat app per `docs/mvp/harness.md`: registration/identity, room model, session-kickoff states, event
+loop, context payload, approval tiers, DM steer channel, narration layer, character visibility. Before
+coding, run an **adversarial review** of the relevant design docs against the engine's actual 16-tool
+surface and real session needs, surfacing gaps, inconsistencies, and risks (one file/aspect at a time).
 
 ## Git Conventions
 
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `d94b022` (docs: AGENTS.md reviewer-source + MVP status). `master` at `cf8a7ca` (Unit 6 host/dispatcher H2 merged: HarnessDispatcher + HostRunHandle; full suite 319 passed).
+- Latest commit at time of handoff: `7d8353d` (merge of HB2). `master` is at `7d8353d`; HB2 branch `feature/unit-host-bridge-bootstrap-hb2` is fully merged (commit `6a8ac83`). Working tree clean except this CONTINUATION_PROMPT.md update.
