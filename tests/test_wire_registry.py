@@ -264,3 +264,21 @@ def test_unbind_keeps_identity_and_role() -> None:
     same = registry.lookup_by_identity("alice")
     assert same is first
     assert same.room_id is None
+
+
+def test_get_returns_record_without_mutating() -> None:
+    """(HB3-9 test 10) get() is a pure accessor: unknown -> None, known -> the same object,
+    and no record is created or modified by the lookup."""
+    registry = ConnectionRegistry()
+    assert registry.get("conn-get") is None
+
+    conn = registry.register("conn-get", identity="u1", role=Role.PLAYER)
+
+    assert registry.get("conn-get") is conn
+    assert registry.get("conn-get") is conn
+    # Unknown lookups create no placeholder record (a later register still creates fresh).
+    assert registry.get("nope") is None
+    assert registry.role("nope") is None
+    fresh = registry.register("nope", identity=None, role=Role.PLAYER)
+    assert fresh is not conn
+    assert fresh.conn_id == "nope"

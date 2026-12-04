@@ -180,13 +180,19 @@ class HostBridge:
         # harness): create the room in OPEN and return room_id + invite_code to the creator.
         # The response rides the handler return path, which both transports push to the SENDER's
         # conn only (host_server.py _HttpInboundSession.process / ws_transport.py run()).
-        # world.create / DM binding / kickoff are NOT done here: deferred by THIS unit's scope.
+        # world.create / kickoff are NOT done here: deferred by THIS unit's scope. DM binding
+        # DOES happen below (HB3-9): the creator becomes the DM of the room it creates.
         # Tension flagged: harness.md:36 ties world.create to room creation, but this bridge has
         # no engine access and RoomSession cannot store world_id while OPEN; a spec decision or a
         # follow-up unit must reconcile it.
         room_id = f"room-{uuid.uuid4().hex[:12]}"
         invite_code = secrets.token_hex(8)
         self._room_manager.create_room(room_id, invite_code)
+        # Creator = DM (CONTINUATION_PROMPT.md architecture: "Creator = DM"; harness.md section 3).
+        # register() OVERWRITES identity, so pass the conn's CURRENT identity through untouched.
+        registry.register(conn.conn_id, identity=conn.identity, role=Role.DM)
+        # The creator is in the room: bind so room fan-out (_emit_to_room) reaches the DM.
+        registry.bind_connection(conn.conn_id, room_id)
         return [
             Event(
                 seq=self._next_seq(),
@@ -207,7 +213,13 @@ class HostBridge:
             return [Error(message=f"unknown invite code or room: {msg.room_id or msg.invite_code}")]
         if room.is_closed():
             return [Error(message=f"room is closed: {room.room_id}")]
-        registry.register(conn.conn_id, identity=msg.name, role=Role.PLAYER)
+        # Guard: never demote an existing DM. The creator's conn is registered DM at
+        # room.create; joining with the same conn (typical v1 flow) must keep DM.
+        # "Only register when new" is NOT sufficient: the transport pre-registers every
+        # conn as PLAYER (host_server.py), so the conn is never unknown here.
+        existing_role = registry.role(conn.conn_id)
+        role = Role.DM if existing_role is Role.DM else Role.PLAYER
+        registry.register(conn.conn_id, identity=msg.name, role=role)
         registry.bind_connection(conn.conn_id, room.room_id)
         if msg.name not in room.members():
             self._room_manager.mark_pending(room.room_id, msg.name)
