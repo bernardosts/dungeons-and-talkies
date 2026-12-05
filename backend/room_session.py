@@ -7,10 +7,17 @@ state machine:
 - backend.turn_buffer    (TurnBuffer)
 - backend.room_lock      (RoomLock)
 
+Durable mutations (room created, world bound, session started, phase
+transition, room closed, membership change, chat append, steer) are appended
+to an optional EventStore (UNIT U3); at construction with a store, all rooms
+are reconstructed by replaying and folding the per-room logs (D3). With no
+store the manager is pure in-memory, exactly as before.
+
 Domain-neutral: this module owns no game logic and imports no engine package.
 All room/session state is delegated to the composed modules above.
 """
 
+from backend.event_store import Event, EventStore
 from backend.room_lock import RoomLock
 from backend.session_state import Phase, RoomSession
 from backend.turn_buffer import TurnBuffer
@@ -34,14 +41,89 @@ class RoomSessionManager:
     - _lock:     RoomLock                 (per-room single-invocation, 2-3)
     - _thinking: set[str]                 (rooms currently "DM is thinking")
     - _queued:   dict[str, list]          (room_id -> FIFO of queued run_turn tokens)
+    - _event_store: EventStore | None    (durable log; None = pure in-memory)
     """
 
-    def __init__(self) -> None:
+    def __init__(self, event_store: EventStore | None = None) -> None:
         self._sessions: dict[str, RoomSession] = {}
         self._buffers: dict[str, TurnBuffer] = {}
         self._lock: RoomLock = RoomLock()
         self._thinking: set[str] = set()
         self._queued: dict[str, list] = {}
+        self._event_store = event_store
+        if event_store is not None:
+            self._rebuild(event_store)
+
+    # ------------------------------------------------------------------
+    # EventStore integration (UNIT U3)
+    # ------------------------------------------------------------------
+    def _append_event(self, room_id: str, kind: str, payload: dict) -> None:
+        """Append to the durable log when a store is configured; no-op otherwise.
+
+        Called AFTER the in-memory mutation succeeded, so a failed mutation
+        persists nothing.
+        """
+        if self._event_store is not None:
+            self._event_store.append(room_id, kind, payload)
+
+    def _rebuild(self, event_store: EventStore) -> None:
+        """Reconstruct in-memory state by replaying every room's log (D3).
+
+        Rooms are discovered via ``list_rooms`` and each event is folded in
+        store order (replay is ordered strictly by seq). Unknown event kinds
+        and events for rooms without a ``room_created`` fail loud (ValueError):
+        the log is corrupt and silent reconstruction would be worse.
+        """
+        for room_id in event_store.list_rooms():
+            for event in event_store.replay(room_id):
+                self._fold_event(event)
+
+    def _fold_event(self, event: Event) -> None:
+        """Fold one replayed event into the in-memory state."""
+        room_id = event.room_id
+        payload = event.payload
+        kind = event.kind
+        if kind == "room_created":
+            if room_id in self._sessions:
+                raise ValueError(
+                    f"corrupt log: duplicate room_created for room {room_id}"
+                    f" at seq {event.seq}"
+                )
+            self._sessions[room_id] = RoomSession(
+                room_id=room_id, invite_code=payload["invite_code"]
+            )
+            self._buffers[room_id] = TurnBuffer()
+            return
+        session = self._sessions.get(room_id)
+        if session is None:
+            raise ValueError(
+                f"corrupt log: {kind} event for unknown room {room_id}"
+                f" at seq {event.seq} (no room_created)"
+            )
+        if kind == "world_bound":
+            session.bind_world(payload["world_id"])
+        elif kind == "session_started":
+            session.start_session(payload["session_id"])
+        elif kind == "phase_transition":
+            session.transition(Phase(payload["phase"]))
+        elif kind == "room_closed":
+            # Same effect as close_room: force CLOSED, drop derived state.
+            session.phase = Phase.CLOSED
+            self._thinking.discard(room_id)
+            self._lock.release(room_id)
+            self._buffers[room_id].clear()
+        elif kind == "membership_changed":
+            session.set_membership(payload["identity"], payload["character_id"])
+        elif kind == "chat_appended":
+            self._buffers[room_id].append(payload["turn_request"])
+        elif kind == "steer":
+            # Log-only event: no in-memory state change.
+            pass
+        else:
+            raise ValueError(
+                f"corrupt log: unknown event kind {kind!r} for room {room_id}"
+                f" at seq {event.seq}"
+            )
 
     # ------------------------------------------------------------------
     # room lifecycle
@@ -54,6 +136,33 @@ class RoomSessionManager:
         session = RoomSession(room_id=room_id, invite_code=invite_code)
         self._sessions[room_id] = session
         self._buffers[room_id] = TurnBuffer()
+        self._append_event(
+            room_id, "room_created", {"room_id": room_id, "invite_code": invite_code}
+        )
+        return session
+
+    def bind_world(self, room_id: str, world_id: str) -> RoomSession:
+        """Bind the world for the room and persist a ``world_bound`` event.
+        Raise RoomNotFoundError if unknown; PhaseError if not bindable."""
+        session = self._require_room(room_id)
+        session.bind_world(world_id)
+        self._append_event(room_id, "world_bound", {"world_id": world_id})
+        return session
+
+    def start_session(self, room_id: str, session_id: str) -> RoomSession:
+        """Start the session (OPEN -> ACTIVE) and persist a ``session_started``
+        event. Raise RoomNotFoundError if unknown; PhaseError if not startable."""
+        session = self._require_room(room_id)
+        session.start_session(session_id)
+        self._append_event(
+            room_id,
+            "session_started",
+            {
+                "session_id": session_id,
+                "world_id": session.world_id,
+                "phase": session.phase.value,
+            },
+        )
         return session
 
     def get_room(self, room_id: str) -> RoomSession:
@@ -79,6 +188,7 @@ class RoomSessionManager:
         RoomNotFoundError if unknown."""
         session = self._require_room(room_id)
         session.transition(phase)
+        self._append_event(room_id, "phase_transition", {"phase": phase.value})
         return session
 
     def close_room(self, room_id: str) -> None:
@@ -92,6 +202,7 @@ class RoomSessionManager:
         self._thinking.discard(room_id)
         self._lock.release(room_id)
         self._buffers[room_id].clear()
+        self._append_event(room_id, "room_closed", {})
 
     # ------------------------------------------------------------------
     # unknown-room guard (shared by all room-touching methods)
@@ -111,6 +222,17 @@ class RoomSessionManager:
         if session.is_closed():
             raise RoomClosedError(f"room {room_id} is closed")
         self._buffers[room_id].append(turn_request)
+        self._append_event(
+            room_id, "chat_appended", {"turn_request": turn_request}
+        )
+
+    def record_steer(self, room_id: str, payload: dict) -> None:
+        """Record a steer as a log-only ``steer`` event (no in-memory state
+        change). Raise RoomNotFoundError if unknown; RoomClosedError if CLOSED."""
+        session = self._require_room(room_id)
+        if session.is_closed():
+            raise RoomClosedError(f"room {room_id} is closed")
+        self._append_event(room_id, "steer", payload)
 
     def flush_buffer(self, room_id: str) -> list[dict]:
         """Return the flushed turn_requests (FIFO) and CLEAR the buffer.
@@ -177,11 +299,21 @@ class RoomSessionManager:
         """Register identity -> character_id via RoomSession.set_membership."""
         session = self._require_room(room_id)
         session.set_membership(identity, character_id)
+        self._append_event(
+            room_id,
+            "membership_changed",
+            {"identity": identity, "character_id": character_id},
+        )
 
     def mark_pending(self, room_id: str, identity: str) -> None:
         """Register identity with None (pending) via RoomSession.set_membership."""
         session = self._require_room(room_id)
         session.set_membership(identity, None)
+        self._append_event(
+            room_id,
+            "membership_changed",
+            {"identity": identity, "character_id": None},
+        )
 
     def get_character(self, room_id: str, identity: str) -> str | None:
         """Return the character_id for identity, or None."""

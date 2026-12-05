@@ -1,7 +1,8 @@
 """Append-only JSONL event store for a per-room event log (UNIT U2).
 
-Implements the D3 / unit-U2 design: an ``EventStore`` Protocol with exactly
-two methods (``append``, ``replay``) and one JSONL implementation, one file
+Implements the D3 / unit-U2 design: an ``EventStore`` Protocol with three
+methods (``append``, ``replay``, ``list_rooms`` -- the last added by unit U3
+for room reconstruction) and one JSONL implementation, one file
 per room at ``<root>/<room_id>.jsonl``. Minimal by design: no indices, no
 compaction, no query API, no event-sourcing framework. Imports no engine code.
 """
@@ -47,7 +48,7 @@ class Event:
 
 
 class EventStore(Protocol):
-    """Minimal append-only event store interface (D3, section 7 U2)."""
+    """Minimal append-only event store interface (D3, sections 7 U2 and U3)."""
 
     def append(self, room_id: str, kind: str, payload: dict) -> int:
         """Append one event line for room_id; return its seq.
@@ -65,6 +66,14 @@ class EventStore(Protocol):
         start_from_seq is optional and inclusive-from. A torn trailing line
         (invalid JSON on the last line of the file) is skipped, and the intact
         prefix is returned.
+        """
+        ...
+
+    def list_rooms(self) -> list[str]:
+        """Return the sorted list of room ids currently in the store.
+
+        Used by RoomSessionManager at construction (U3) to discover which
+        rooms must be reconstructed by replay.
         """
         ...
 
@@ -267,6 +276,21 @@ class JsonlEventStore:
                 os.fsync(handle.fileno())
         self._seq[room_id] += 1
         return seq
+
+    def list_rooms(self) -> list[str]:
+        """Return sorted room ids derived from ``*.jsonl`` filenames under the
+        root (suffix stripped). A missing root yields an empty list; files
+        that are not ``*.jsonl`` (or not regular files) are ignored.
+        """
+        if not os.path.isdir(self._root):
+            return []
+        rooms = [
+            name[: -len(".jsonl")]
+            for name in os.listdir(self._root)
+            if name.endswith(".jsonl")
+            and os.path.isfile(os.path.join(self._root, name))
+        ]
+        return sorted(rooms)
 
     def replay(
         self, room_id: str, start_from_seq: int | None = None

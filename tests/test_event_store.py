@@ -8,6 +8,7 @@ tmp_path (never the real data dir) or monkeypatches DNT_EVENT_ROOT.
 """
 
 import json
+import os
 
 import pytest
 
@@ -283,6 +284,45 @@ def test_schema_broken_then_torn_line_keeps_valid_events(tmp_path):
     assert seq3 == 3
     again = JsonlEventStore(tmp_path)
     assert [event.seq for event in again.replay("room-a")] == [1, 2, 3]
+
+
+# ----------------------------------------------------------------------
+# UNIT U3 addition: list_rooms (room discovery for reconstruction)
+# ----------------------------------------------------------------------
+
+
+def test_list_rooms_empty_root(tmp_path):
+    """A fresh root (no room files yet) lists no rooms."""
+    store = JsonlEventStore(tmp_path)
+    assert store.list_rooms() == []
+
+
+def test_list_rooms_missing_root_returns_empty(tmp_path):
+    """If the root directory does not exist, list_rooms returns []."""
+    root = tmp_path / "gone"
+    store = JsonlEventStore(root)
+    os.rmdir(root)
+    assert store.list_rooms() == []
+
+
+def test_list_rooms_multiple_sorted(tmp_path):
+    """Room ids come from *.jsonl filenames (suffix stripped), sorted."""
+    store = JsonlEventStore(tmp_path)
+    _append_events(store, "room-c", 1)
+    _append_events(store, "room-a", 1)
+    _append_events(store, "room-b", 1)
+    assert store.list_rooms() == ["room-a", "room-b", "room-c"]
+
+
+def test_list_rooms_ignores_non_jsonl_files(tmp_path):
+    """Files that are not *.jsonl (and directories) are ignored."""
+    store = JsonlEventStore(tmp_path)
+    _append_events(store, "room-a", 1)
+    (tmp_path / "notes.txt").write_text("not a room", encoding="utf-8")
+    (tmp_path / "readme").write_text("not a room", encoding="utf-8")
+    (tmp_path / "room-b.jsonl.bak").write_text("{}", encoding="utf-8")
+    os.makedirs(tmp_path / "dir.jsonl", exist_ok=True)
+    assert store.list_rooms() == ["room-a"]
 
 
 if __name__ == "__main__":
