@@ -26,6 +26,21 @@ Frontend (chat app) -> Backend (room/session state machine + harness) -> MCP Ser
 - **Backend = state machine + harness.** Owns room/session state (source of truth for the chronicle) and runs the graph execution harness on top of it. Talks to the engine over MCP protocol, never by importing it.
 - **Frontend = dumb pipe.** Player text in, narration/UI out, DM steer captured. No graph logic.
 
+### Backend-first (LOCKED strategy decision)
+- **The backend IS the system.** Engine + wire + harness + host + room/session state are the product;
+  a frontend is just ONE dumb pipe against the wire contract. The backend carries the **Definition of
+  Done (DoD)** -- a solid backend is the goal, and it must be achieved FIRST.
+- **Frontends are plural and interchangeable.** Anything that speaks the wire protocol is a frontend:
+  a web chat app, a Telegram group room with a bot, a Discord bot, a CLI. None of them is special;
+  they all translate between their platform and the same `messages.py` contract. The backend does not
+  change per frontend.
+- **Frontend is DEFERRED.** Do NOT start frontend work until the backend is 100% ready (DoD achieved).
+  The frontend-readiness assessment below shows the frontend *could* be coded now against the live wire
+  contract, but the decision is to finish the backend first.
+- **Consequence:** the wire contract must be FROZEN before more than one frontend is built, or every
+  frontend breaks on every wire change. Per-frontend UX (approval as inline buttons in Telegram,
+  DM-steer as a DM-only channel) is frontend adaptation, NOT backend work.
+
 ### Harness placement
 The graph execution harness lives inside the backend, on top of the state machine, as a distinct module (not the backend itself). It is the behavioral layer on top of the state machine.
 
@@ -60,7 +75,7 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 ## Status: engine, wire layer, harness loop, CANCEL flow, host/dispatcher, HB2 bootstrap, and HB3 room handlers (HB3-1..HB3-6 + HB3-9 + HB3-10 + S1) DONE and merged; HB3-7 (resume) and HB3-8 (dm_tool_call) remain
 
 The engine (MCP server) is complete (see above). The backend has been built from
-scratch in ordered Units, all merged to `master` (HEAD `1f492fd`):
+scratch in ordered Units, all merged to `master` (current HEAD `a50752e`):
 
 - **Unit 1 (shared helpers)** and **Unit 2 (state machine: room/session/turn-buffer)** - DONE, committed, reviewed.
 - **Unit 3 (wire layer - WebSocket/SSE)** - DONE, committed (U3-1..U3-6), reviewed PASS-WITH-FIXES. Wire layer complete.
@@ -270,9 +285,10 @@ exercised**. Lesson: always add a regression test that runs the built (no-inject
    `TypeError`. **Fix:** both changed to `stack.enter_async_context(...)`. Regression test: build with
    engine+adapter injected, saver NOT injected, pointing `db` at a temp file (uses `TemporaryDirectory`).
 
-### Final verified state this session
-- Full suite: **425 passed** (was 383 at session start). `ruff` clean. ASCII pure `0x00-0x7F` on every
-  touched file. `master` at `1f492fd`, working tree clean.
+### Final verified state
+- Full suite: **425 passed** (was 383 at the start of the HB3-5/6/9/10/S1 arc). `ruff` clean. ASCII pure
+  `0x00-0x7F` on every touched file. `master` at `a50752e` (docs refresh on top of the S1 merge `1f492fd`).
+  Working tree: the in-progress backend-first update to this CONTINUATION_PROMPT.md (uncommitted at write time).
 
 ### Delegation lesson (IMPORTANT for continuity)
 Delegating HB2's *implementation* to the small model (`Spark-X2.6-4B-GGUF-cuda-local`) worked. But the
@@ -282,42 +298,62 @@ Do NOT delegate a big combined task to it. Keep review tasks **small and focused
 manually (read files, write throwaway break-tests under `/tmp/`, run them). The coordinator
 independently reproduced BOTH defects above rather than trusting the reviewer (verification policy).
 
+## Backend DoD: what remains before the backend is 100% ready
+
+A read-only frontend-readiness assessment (this session, full text in `/tmp/frontend-readiness.md`,
+load-bearing claims re-verified against source) mapped the frontend's needs (per `docs/mvp/harness.md`)
+against the actual backend. Headline: the backend core is solid and the frontend *could* be coded now
+against the live wire contract -- but per the backend-first decision above, the frontend is DEFERRED.
+The remaining backend work to carry the DoD:
+
+| Unit | Scope | Status / evidence |
+|---|---|---|
+| **B1 session kickoff** | world.create + session.create + bind world_id/session_id via `start_session` + roster load. **Deepest gap, most design risk** -- needs a design decision FIRST (kickoff via dm_tool_call? a dedicated `session_start` message? LLM-driven with session_id writeback?). | `start_session` (session_state.py:43) is called ONLY in tests; session_id never binds; `assemble_context` never loads roster/encounter; the DoD (full session: checks/combat/rests/loot/closeout) cannot run without it. Folds in the harness.md:36 world.create reconciliation flag. |
+| **B2 HB3-8 `dm_tool_call`** | scoping brief (engine handle in bridge, async shape, approval interaction) + handler. | Routed + role-gated but NO handler -- silently dropped (host_server.py `if handler is None: return`). |
+| **B3 HB3-7a resume/replay** | event store wired + durable seq (fix P4) + resume handler incl. P3 `seq`-vs-`last_seq` fix. | `replay.py` EventLog dead; `HostBridge._seq` restarts at 1. LARGEST unit with B4. |
+| **B4 HB3-7b history** | narration persistence (P5) + `history` snapshot on join. | `History` (messages.py:231) never constructed; cold start / reconnect renders nothing. |
+| **B5 steer completion (HB3-6b)** | dm_instruction folding + DM-role gate + steer-as-gate-decision semantics. | `_on_steer` is minimal-v1 (buffer append only); steer-during-gate is REFUSED, spec wants it consumed as a decision. |
+| **B6 room_status + close** | emit `room_status` on transitions + a room-close trigger/endpoint. | Mapping exists (host_bridge.py:170) but NO producer; no close path. Trivial. |
+| **B7 roster/character data path** | roster/character data to clients + public-field filtering. | Roster lives only in graph state; no wire feed. |
+
+Plus an **end-to-end integration pass** (real engine subprocess + real LLM env -- the built path was
+historically under-tested; see the "Two defects" lesson). B3+B4 are the largest; B1 carries the most
+design risk. Recommended order: **B1 (design first) -> B2 -> B3+B4 -> B5/B6/B7 -> integration pass**.
+
+**Do not start the frontend until B1-B7 + the integration pass are done** (backend-first). When the
+backend is 100% ready, freeze the wire contract, then any frontend (web chat, Telegram bot, etc.) can
+be built against it. Before frontend coding, run the AGENTS.md-mandated adversarial review of
+`docs/mvp/harness.md` against the engine's actual 16-tool surface.
+
 ## Next Session Focus (NEXT SESSION)
 
-**HB3-1..HB3-6 + HB3-9 + HB3-10 + S1 are DONE and merged** (see the HB3 block + preflight sections
-above). Preflight **P1 and P2 are FIXED**; **P3/P4/P5 remain OPEN**.
+**Strategy: BACKEND-FIRST (locked -- see the Strategy decision under Architecture above).** The
+frontend is DEFERRED until the backend is 100% ready. The next work is the backend units that carry the
+DoD (B1-B7 above), NOT the frontend.
 
-Remaining HB3 work, in suggested order:
-1. **HB3-8 `dm_tool_call`** -- now reachable role-wise (HB3-9) AND gate-wise (HB3-10). Start with a
-   SCOPING BRIEF (open design decisions: engine handle in the bridge -- the bridge has none, only the
-   dispatcher; async shape; approval interaction). Biggest open design decision in HB3.
-2. **HB3-7 `resume`** -- BLOCKED by P4 (no event store; `backend/wire/replay.py` `EventLog` is dead code;
-   `HostBridge._seq` restarts at 1) and P5 (narration never persisted). Resplit into HB3-7a (event store +
-   replay) / HB3-7b (history snapshot). Handle the P3 `seq`-vs-`last_seq` trap. Unregistered actions are
-   silently skipped, so an unimplemented resume is simply not registered.
-3. Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code);
-   stale `host_bridge.py:86` seq comment; harness.md:36 world.create reconciliation; HB3-6b steer
-   `dm_instruction` folding + DM-role gate; S1 review flags (`gate_resolved` emit ordering, no
-   try/finally run_state reset in `_run_until_complete`).
+**HB3-1..HB3-6 + HB3-9 + HB3-10 + S1 are DONE and merged.** Preflight **P1 and P2 are FIXED**;
+**P3/P4/P5 remain OPEN** (they fold into B3/B4).
+
+Suggested next unit: **B1 session kickoff** -- but it needs a DESIGN DECISION first (how does the DM
+start a session: via dm_tool_call, a dedicated message, or LLM-driven with session_id writeback?).
+That decision shapes both the backend and any future frontend's kickoff UI, so resolve it before
+coding. Then B2 (dm_tool_call scoping), then B3+B4 (resume/replay, the largest), then B5/B6/B7.
+
+Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code); stale
+`host_bridge.py:86` seq comment; S1 review flags (`gate_resolved` emit ordering, no try/finally
+run_state reset in `_run_until_complete`); recommend making unregistered actions emit an explicit
+"not implemented" error instead of being silently dropped.
 
 Workflow per AGENTS.md: branch -> small unit -> independent adversarial review (small focused brief;
-review against `docs/mvp/host-bootstrap.md` + the harness docs, never the author's tests) -> commit
-(English, WHAT/WHY, no `--trailer`, embed co-author via final `-m`, `</dev/null`) -> merge to `master`.
-
-After HB3: the **frontend** (per `docs/mvp/harness.md`).
-
-### Frontend (the remaining work, after HB3)
-The chat app per `docs/mvp/harness.md`: registration/identity, room model, session-kickoff states, event
-loop, context payload, approval tiers, DM steer channel, narration layer, character visibility. Before
-coding, run an **adversarial review** of the relevant design docs against the engine's actual 16-tool
-surface and real session needs, surfacing gaps, inconsistencies, and risks (one file/aspect at a time).
+review against the harness/engine docs, never the author's tests) -> commit (English, WHAT/WHY, no
+`--trailer`, embed co-author via final `-m`, `</dev/null`) -> merge to `master`.
 
 ## Git Conventions
 
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `1f492fd` (merge of S1). `master` is at `1f492fd`. Recent merges:
-  `1f492fd` (S1), `2d9cc05` (HB3-10), `9a3c5d3` (HB3-9), `4ee5d0c` (HB3-6), `9cf19f0` (HB3-5),
-  `a2bcc3a` (HB3-4). `master` is ~70+ commits ahead of `origin/master` (NOT pushed). Working tree clean
-  except this CONTINUATION_PROMPT.md update.
+- Latest commit at time of handoff: `a50752e` (docs refresh, on top of the S1 merge `1f492fd`).
+  `master` is at `a50752e`. Recent history: `a50752e` (docs), `1f492fd` (S1), `2d9cc05` (HB3-10),
+  `9a3c5d3` (HB3-9), `4ee5d0c` (HB3-6), `9cf19f0` (HB3-5), `a2bcc3a` (HB3-4). `master` is ~70+ commits
+  ahead of `origin/master` (NOT pushed). Working tree clean except this CONTINUATION_PROMPT.md update.
