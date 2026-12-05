@@ -33,7 +33,7 @@ Note: "one identity per chat room" from early design is dropped. There is one ro
 - Creator of the room = DM. Players join as participants.
 - A room is the backend-owned chronicle container. It holds membership (who is in the room) and its lifecycle (OPEN -> ACTIVE -> CLOSED).
 - Creator of the room = DM. Players join as participants.
-- One room = one world. The world is created ONCE, when the room is created, via the engine `world.create` tool over MCP (the backend never imports the engine). `room_id` <-> `world_id` is a 1:1 binding stored in the backend room record.
+- One room = one world. The world is created ONCE, when the room is created, via the engine `world.create` tool over MCP (the backend never imports the engine). `room_id` <-> `world_id` is a 1:1 binding stored in the backend room record. The `world.create` call is executed by the backend ROOM_CREATE handler (deterministic, not LLM-driven); see [session-kickoff.md](session-kickoff.md).
 - One room can host multiple sessions over time (each kickoff starts a new session in the same world).
 - The room is a state machine. Rooms move through: OPEN -> ACTIVE -> CLOSED.
 
@@ -62,7 +62,7 @@ Local storage holds only identity.
 
 A room being open is not yet a session. Three explicit steps turn a room into a session:
 
-1. DM starts the session -> engine `session.create` (the world was created when the room opened, via engine `world.create`). Until a session starts, the room is an OPEN chat box with no session state.
+1. DM starts the session -> engine `session.create` (the world was created when the room opened, via engine `world.create`). Executor PINNED: a backend handler over MCP, triggered by the DM-only `session_start` wire message; the returned `session_id` is bound into the room record and the room flips OPEN -> ACTIVE. See [session-kickoff.md](session-kickoff.md). Until a session starts, the room is an OPEN chat box with no session state.
 2. Each player creates a character. With templates deferred, this needs a real (simple) flow: pick class, generate stats, confirm. If players just type "I'm a wizard", we fall back on model discipline to fill the sheet.
 3. Roster complete -> first turn.
 
@@ -231,6 +231,7 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 | `run_turn` | - | DM trigger; flushes the per-room turn BUFFER into ONE turn (round). Only valid when no gate is open for the room. |
 | `cancel` | - | DM action; aborts the running graph mid-turn (or during a pending gate) and releases the per-room lock, rolling back every GATED state change the LLM attempted (held in interrupt, so never committed) while notify-tier changes stay committed per the rule in section 8 (a re-trigger reprocesses the whole round from the last stable state). The buffered round is PRESERVED on cancel (not cleared); a canceled turn is NOT replayable/redriven. DM-only. |
 | `dm_tool_call` | `tool`, `args` | DM-authority tool call issued DIRECTLY between turns only (graph idle; between turns); serialized against the per-room lock (waits for the lock to free; never concurrent with the LLM's graph); attributed `role: dm` in the event log. Players still cannot call tools. |
+| `session_start` | `room_id`, `title?` | DM-only. Starts the session: backend calls engine `session.create`, binds `session_id` into the room record, room OPEN -> ACTIVE. Idempotent re-issue returns the existing binding. See [session-kickoff.md](session-kickoff.md). |
 | `approval` | `approval_id`, `decision` (`approve`|`reject`|`edit`), `edits?` | Respond to a pending approval. |
 | `room.leave` | - | Leave the room. |
 

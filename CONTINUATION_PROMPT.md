@@ -72,7 +72,7 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Status: engine, wire layer, harness loop, CANCEL flow, host/dispatcher, HB2 bootstrap, and HB3 room handlers (HB3-1..HB3-6 + HB3-9 + HB3-10 + S1) DONE and merged; HB3-7 (resume) and HB3-8 (dm_tool_call) remain
+## Status: the engine, wire layer, harness loop, CANCEL flow, host/dispatcher, HB2 bootstrap, and HB3 room handlers (HB3-1..HB3-6 + HB3-9 + HB3-10 + S1) are DONE and merged. B1 session kickoff is now the lead unit: its design docs are LOCKED and staged on branch `feature/b1-session-kickoff` (D1-D7 reviewed twice, second pass PASS at `/tmp/b1-docs-resweep.md`, notes N1-N4 cosmetic only). The docs commit lands immediately after this file update; no code yet.
 
 The engine (MCP server) is complete (see above). The backend has been built from
 scratch in ordered Units, all merged to `master` (current HEAD `a50752e`):
@@ -194,9 +194,7 @@ scratch in ordered Units, all merged to `master` (current HEAD `a50752e`):
 - **P5 (BLOCKER, OPEN)**: `narration` is never persisted. P4+P5 block a real `resume` (HB3-7).
 
 ### Remaining HB3 + flags
-- **HB3-8 (`dm_tool_call`)**: now reachable role-wise (HB3-9) AND gate-wise (HB3-10), but needs a scoping
-  brief: engine handle in the bridge (the bridge has none -- only the dispatcher), async shape, approval
-  interaction. Biggest open design decision in HB3.
+- **HB3-8 (`dm_tool_call`)**: still reachable role-wise (HB3-9) AND gate-wise (HB3-10), but per D4 it is now INDEPENDENT of B1 -- kickoff no longer rides `dm_tool_call`, so B2 can be built in either order. Its scoping brief (engine handle in the bridge, async shape, approval interaction) is unchanged and remains its own unit; no longer the single biggest HB3 design decision.
 - **HB3-7 (`resume`)**: cannot be built honestly until P4 (event store + replay) and P5 (narration
   persistence) are resolved; resplit into HB3-7a (event store + replay) / HB3-7b (history snapshot).
   Unregistered actions are silently skipped (`host_server.py:99-100`, `ws_transport.py:176-177`).
@@ -286,9 +284,11 @@ exercised**. Lesson: always add a regression test that runs the built (no-inject
    engine+adapter injected, saver NOT injected, pointing `db` at a temp file (uses `TemporaryDirectory`).
 
 ### Final verified state
-- Full suite: **425 passed** (was 383 at the start of the HB3-5/6/9/10/S1 arc). `ruff` clean. ASCII pure
-  `0x00-0x7F` on every touched file. `master` at `a50752e` (docs refresh on top of the S1 merge `1f492fd`).
-  Working tree: the in-progress backend-first update to this CONTINUATION_PROMPT.md (uncommitted at write time).
+- Full suite: **425 passed** baseline (was 383 at the start of the HB3-5/6/9/10/S1 arc). `ruff` clean.
+  ASCII pure `0x00-0x7F` on every touched file. Branch `feature/b1-session-kickoff` at `ab7c4c8`; docs
+  (`harness.md`, `request-lifecycle.md`, new `session-kickoff.md`) are STAGED, not committed; the docs
+  commit lands immediately after this file update. Working tree: only this CONTINUATION_PROMPT.md change
+  pending (uncommitted at write time).
 
 ### Delegation lesson (IMPORTANT for continuity)
 Delegating HB2's *implementation* to the small model (`Spark-X2.6-4B-GGUF-cuda-local`) worked. But the
@@ -308,7 +308,7 @@ The remaining backend work to carry the DoD:
 
 | Unit | Scope | Status / evidence |
 |---|---|---|
-| **B1 session kickoff** | world.create + session.create + bind world_id/session_id via `start_session` + roster load. **Deepest gap, most design risk** -- needs a design decision FIRST (kickoff via dm_tool_call? a dedicated `session_start` message? LLM-driven with session_id writeback?). | `start_session` (session_state.py:43) is called ONLY in tests; session_id never binds; `assemble_context` never loads roster/encounter; the DoD (full session: checks/combat/rests/loot/closeout) cannot run without it. Folds in the harness.md:36 world.create reconciliation flag. |
+| **B1 session kickoff** | DESIGN COMPLETE and adversarially reviewed; D1-D7 locked, docs staged on `feature/b1-session-kickoff`. Implementation is U1-U8 (section 7) -- NOT yet coded. | `start_session` (session_state.py:43) still called ONLY in tests; session_id never binds; `assemble_context` never loads roster/encounter; the DoD cannot run until U1-U8 land. Folds in the harness.md:36 world.create reconciliation flag. |
 | **B2 HB3-8 `dm_tool_call`** | scoping brief (engine handle in bridge, async shape, approval interaction) + handler. | Routed + role-gated but NO handler -- silently dropped (host_server.py `if handler is None: return`). |
 | **B3 HB3-7a resume/replay** | event store wired + durable seq (fix P4) + resume handler incl. P3 `seq`-vs-`last_seq` fix. | `replay.py` EventLog dead; `HostBridge._seq` restarts at 1. LARGEST unit with B4. |
 | **B4 HB3-7b history** | narration persistence (P5) + `history` snapshot on join. | `History` (messages.py:231) never constructed; cold start / reconnect renders nothing. |
@@ -334,10 +334,18 @@ DoD (B1-B7 above), NOT the frontend.
 **HB3-1..HB3-6 + HB3-9 + HB3-10 + S1 are DONE and merged.** Preflight **P1 and P2 are FIXED**;
 **P3/P4/P5 remain OPEN** (they fold into B3/B4).
 
-Suggested next unit: **B1 session kickoff** -- but it needs a DESIGN DECISION first (how does the DM
-start a session: via dm_tool_call, a dedicated message, or LLM-driven with session_id writeback?).
-That decision shapes both the backend and any future frontend's kickoff UI, so resolve it before
-coding. Then B2 (dm_tool_call scoping), then B3+B4 (resume/replay, the largest), then B5/B6/B7.
+**Design phase is COMPLETE.** D1-D7 LOCKED and reviewed twice (PASS at `/tmp/b1-docs-resweep.md`, N1-N4
+cosmetic only); response contract = `session_started` {room_id, session_id, world_id, phase} to sender,
+Error on CLOSED/unknown. Implement U1-U8 in dependency order via the localdev skill pipeline (small model
+implements, independent adversarial review, commit on PASS). First unit: U1 session_state API (bind_world +
+start_session(session_id)). Micro-gap N2 (resweep): doc doesn't name the exception start_session raises with
+no bound world -- decide at U1 (recommend PhaseError), don't pre-decide.
+
+Next: U2 EventStore -> U3 RoomSession replay-fold -> U4 SessionStart wire -> U5 async Handler seam -> U6
+ROOM_CREATE world.create -> U7 SESSION_START handler + run_turn flip removal -> U8 host_server wiring +
+built-path regression. Environment: `.venv/bin/python` (425 baseline), `.venv/bin/ruff`, ASCII-only hard,
+co-author convention per AGENTS.md (`-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)", no `--trailer`,
+`</dev/null>`). Out of scope for B1 stays as section 6.
 
 Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code); stale
 `host_bridge.py:86` seq comment; S1 review flags (`gate_resolved` emit ordering, no try/finally

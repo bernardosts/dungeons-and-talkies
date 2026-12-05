@@ -31,6 +31,12 @@ backend room machine (harness.md section 4) and do NOT enter the harness. They o
 move `phase` (OPEN -> ACTIVE -> CLOSED) and, on room.join, trigger a `history` snapshot.
 They are the boundary of this doc, not part of it.
 
+`session_start` is a room-lifecycle-family message (DM-only) handled by the backend:
+it calls engine `session.create`, binds `session_id` into the room record, and flips the
+room OPEN -> ACTIVE. Like `room.*`, it does NOT enter the harness. Kickoff events are
+appended to the room's EventStore log and replayed to rebuild room state at restart
+(session-kickoff.md D3). See [session-kickoff.md](session-kickoff.md).
+
 ## 2. Architecture boundary (read this first)
 
     Frontend (dumb pipe)
@@ -168,6 +174,12 @@ Backend intake (intake_dm_tool_call):
    (LLM), while the event `type` remains the mutation type (e.g. `character_update`).
 5. Players excluded: a `dm_tool_call` can only originate from the DM; a player tool call is
    not a valid DM message and is never accepted as a direct tool call.
+
+Clarification (locked, D4): approval tiers govern LLM-initiated in-graph tool calls
+ONLY. Backend/DM-initiated engine calls (`dm_tool_call`, the `session_start` handler,
+the ROOM_CREATE `world.create` call) never self-gate, regardless of the tool's tier --
+the tiers protect the game state from the LLM, not from the DM/backend. See
+[session-kickoff.md](session-kickoff.md).
 
 ## 4. The turn buffer and single-invocation guarantee (reconciliation)
 
