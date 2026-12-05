@@ -40,13 +40,35 @@ class RoomSession:
         self.session_id: str | None = None
         self.membership: dict[str, str | None] = {}
 
-    def start_session(self, world_id: str, session_id: str) -> None:
-        """OPEN -> ACTIVE; set world_id and session_id. Raise PhaseError otherwise (any other phase)."""
+    def bind_world(self, world_id: str) -> None:
+        """Bind the world_id for this room while phase is OPEN (before any session exists).
+
+        Binding happens once at room creation; the phase is not changed by this.
+        Raises PhaseError if the phase is not OPEN or the world_id is already bound.
+        """
+        if self.phase != Phase.OPEN:
+            raise PhaseError(
+                f"cannot bind world_id for room {self.room_id}: phase {self.phase}"
+            )
+        if self.world_id is not None:
+            raise PhaseError(
+                f"cannot bind world_id for room {self.room_id}: already bound"
+            )
+        self.world_id = world_id
+
+    def start_session(self, session_id: str) -> None:
+        """OPEN -> ACTIVE; set session_id only (the world is already bound via bind_world).
+
+        Raises PhaseError if the phase is not OPEN or no world is bound. world_id is left untouched.
+        """
         if self.phase != Phase.OPEN:
             raise PhaseError(
                 f"cannot start session from phase {self.phase}"
             )
-        self.world_id = world_id
+        if self.world_id is None:
+            raise PhaseError(
+                f"cannot start session: no world bound in room {self.room_id}"
+            )
         self.session_id = session_id
         self.phase = Phase.ACTIVE
 

@@ -15,7 +15,8 @@ def test_initial_phase_is_open():
 
 def test_start_session_opens_active():
     session = RoomSession(room_id="room-1", invite_code="inv-1")
-    session.start_session(world_id="world-1", session_id="sess-1")
+    session.bind_world("world-1")
+    session.start_session("sess-1")
     assert session.phase == Phase.ACTIVE
     assert session.world_id == "world-1"
     assert session.session_id == "sess-1"
@@ -23,14 +24,16 @@ def test_start_session_opens_active():
 
 def test_double_start_rejected():
     session = RoomSession(room_id="room-1", invite_code="inv-1")
-    session.start_session(world_id="world-1", session_id="sess-1")
+    session.bind_world("world-1")
+    session.start_session("sess-1")
     with pytest.raises(PhaseError):
-        session.start_session(world_id="world-2", session_id="sess-2")
+        session.start_session("sess-2")
 
 
 def test_close_from_active():
     session = RoomSession(room_id="room-1", invite_code="inv-1")
-    session.start_session(world_id="world-1", session_id="sess-1")
+    session.bind_world("world-1")
+    session.start_session("sess-1")
     session.close()
     assert session.phase == Phase.CLOSED
 
@@ -49,7 +52,8 @@ def test_no_open_to_closed_skip():
 
 def test_no_rollback():
     session = RoomSession(room_id="room-1", invite_code="inv-1")
-    session.start_session(world_id="world-1", session_id="sess-1")
+    session.bind_world("world-1")
+    session.start_session("sess-1")
     with pytest.raises(PhaseError):
         session.transition(Phase.OPEN)
     session.close()
@@ -93,3 +97,62 @@ def test_transition_helper_valid_and_invalid():
     assert session.phase == Phase.ACTIVE
     with pytest.raises(PhaseError):
         session.transition(Phase.ACTIVE)
+
+
+def test_bind_world_while_open():
+    session = RoomSession(room_id="room-1", invite_code="inv-1")
+    session.bind_world("world-1")
+    assert session.world_id == "world-1"
+    assert session.phase == Phase.OPEN
+    assert session.session_id is None
+
+
+def test_bind_world_after_active_raises():
+    session = RoomSession(room_id="room-1", invite_code="inv-1")
+    session.bind_world("world-1")
+    session.start_session("sess-1")
+    with pytest.raises(PhaseError):
+        session.bind_world("world-2")
+
+
+def test_bind_world_twice_raises():
+    session = RoomSession(room_id="room-1", invite_code="inv-1")
+    session.bind_world("world-1")
+    with pytest.raises(PhaseError):
+        session.bind_world("world-2")
+
+
+def test_start_session_without_world_raises():
+    session = RoomSession(room_id="room-1", invite_code="inv-1")
+    with pytest.raises(PhaseError):
+        session.start_session("sess-1")
+    assert session.phase == Phase.OPEN
+    assert session.session_id is None
+
+
+def test_start_session_closed_raises():
+    session = RoomSession(room_id="room-1", invite_code="inv-1")
+    session.bind_world("world-1")
+    session.start_session("sess-1")
+    session.close()
+    with pytest.raises(PhaseError):
+        session.start_session("sess-1")
+
+
+def test_start_session_check_order_phase_first():
+    # A CLOSED room with NO bound world must fail on the phase check, not the
+    # world-bound check (guards the order of the two PhaseError branches).
+    session = RoomSession(room_id="room-1", invite_code="inv-1")
+    session.phase = Phase.CLOSED  # unreachable via public API on purpose: CLOSED always
+    # implies a bound world, so this is the only state where both guards could fire.
+    with pytest.raises(PhaseError, match="phase"):
+        session.start_session("sess-2")
+
+
+def test_start_session_preserves_world():
+    session = RoomSession(room_id="room-1", invite_code="inv-1")
+    session.bind_world("world-1")
+    session.start_session("sess-1")
+    assert session.world_id == "world-1"
+    assert session.session_id == "sess-1"
+    assert session.phase == Phase.ACTIVE
