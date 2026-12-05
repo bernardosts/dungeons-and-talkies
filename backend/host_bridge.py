@@ -34,6 +34,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
+from backend.engine_client import EngineClient, EngineError
 from backend.harness.cancel import RunState
 from backend.harness.dispatcher import HarnessDispatcher
 from backend.room_session import RoomClosedError, RoomNotFoundError, RoomSessionManager
@@ -79,11 +80,16 @@ class HostBridge:
         room_manager: RoomSessionManager,
         registry: ConnectionRegistry,
         sink: WirePushSink,
+        engine: EngineClient | None = None,
     ) -> None:
         self._dispatcher = dispatcher
         self._room_manager = room_manager
         self._registry = registry
         self._sink = sink
+        # Engine handle (U6 / D1): when set, ROOM_CREATE deterministically calls the engine
+        # world.create BEFORE any room is created. Default None keeps the legacy flow (no
+        # world.create, no world binding) until host_server wiring lands in U8.
+        self._engine = engine
         # Tasks scheduled for the async primitives, kept alive until done (transport is fire-and-forget).
         self._tasks: set[asyncio.Task] = set()
         # Exceptions from scheduled tasks, retrieved here so Python does not warn "Task exception was
@@ -190,14 +196,36 @@ class HostBridge:
         # harness): create the room in OPEN and return room_id + invite_code to the creator.
         # The response rides the handler return path, which both transports push to the SENDER's
         # conn only (host_server.py _HttpInboundSession.process / ws_transport.py run()).
-        # world.create / kickoff are NOT done here: deferred by THIS unit's scope. DM binding
-        # DOES happen below (HB3-9): the creator becomes the DM of the room it creates.
-        # Tension flagged: harness.md:36 ties world.create to room creation, but this bridge has
-        # no engine access and RoomSession cannot store world_id while OPEN; a spec decision or a
-        # follow-up unit must reconcile it.
+        # DM binding happens below (HB3-9): the creator becomes the DM of the room it creates.
+        # U6 / D1: with an engine configured, world.create runs DETERMINISTICALLY here, BEFORE
+        # any room is created (failure mode 5's orphaned-world window starts only after success).
+        # On any engine failure NOTHING is persisted (no room, no events; failure mode 1) and a
+        # single Error event is returned. ASSUMPTION: the wire carries no description field, so
+        # description passes msg.name (do not change the wire in this unit).
+        # Only EngineError and the error-envelope / world_id shape checks are handled; any other
+        # exception propagates (fail loud).
+        world_id: str | None = None
+        if self._engine is not None:
+            try:
+                result = await self._engine.call_tool(
+                    "world.create", {"name": msg.name, "description": msg.name}
+                )
+            except EngineError as exc:
+                return [Error(message=f"world.create failed: {exc}")]
+            if isinstance(result, dict) and "error" in result:
+                return [Error(message=f"world.create failed: {result['error']}")]
+            candidate = result.get("world_id") if isinstance(result, dict) else None
+            if not isinstance(candidate, str) or not candidate:
+                return [Error(message="world.create returned no usable world_id")]
+            world_id = candidate
         room_id = f"room-{uuid.uuid4().hex[:12]}"
         invite_code = secrets.token_hex(8)
         self._room_manager.create_room(room_id, invite_code)
+        if world_id is not None:
+            # The manager is the ONLY writer to the event store: bind_world appends the
+            # world_bound event (create_room appended room_created). The bridge never writes
+            # to the store directly.
+            self._room_manager.bind_world(room_id, world_id)
         # Creator = DM (CONTINUATION_PROMPT.md architecture: "Creator = DM"; harness.md section 3).
         # register() OVERWRITES identity, so pass the conn's CURRENT identity through untouched.
         registry.register(conn.conn_id, identity=conn.identity, role=Role.DM)

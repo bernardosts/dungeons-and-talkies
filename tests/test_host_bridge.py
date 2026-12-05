@@ -14,8 +14,11 @@ import uuid
 
 import pytest
 
+from backend.engine_client import EngineError
+from backend.event_store import JsonlEventStore
 from backend.harness.cancel import ROOM_MANAGER, RunState
 from backend.host_bridge import HostBridge
+from backend.room_session import RoomSessionManager
 from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction, DispatchError, RouteInput, route
 from backend.wire.messages import (
@@ -1044,3 +1047,169 @@ def test_narration_and_event_emits_leave_gate_closed() -> None:
     bridge.emit(rid, "event", {"kind": "turn_complete"})
     assert registry.has_gate(rid) is False
     assert len(sink.drain("c1")) == 2  # both frames still went out
+
+
+# --------------------------------------------------------------------------- #
+# ROOM_CREATE world.create integration (U6 / D1): engine handle, deterministic
+# world.create before room creation, failure modes 1 + 5 (nothing persisted).
+# --------------------------------------------------------------------------- #
+
+
+class FakeEngine:
+    """Stub engine handle for U6: records call_tool calls; returns or raises what the test sets.
+
+    Deliberately NOT the real EngineClient: these tests exercise the bridge's wiring logic only.
+    """
+
+    def __init__(self, result: object = None, raises: Exception | None = None) -> None:
+        self.result = result
+        self.raises = raises
+        self.calls: list[tuple[str, dict | None]] = []
+
+    async def call_tool(self, name: str, arguments: dict | None = None) -> object:
+        self.calls.append((name, arguments))
+        if self.raises is not None:
+            raise self.raises
+        return self.result
+
+
+def _bridge_with_store(
+    store: object, engine: object = None
+) -> tuple[HostBridge, ConnectionRegistry, RoomSessionManager]:
+    """A bridge over a store-backed manager, so replay assertions are per-test isolated."""
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    manager = RoomSessionManager(store)
+    bridge = HostBridge(FakeDispatcher(), manager, registry, sink, engine)
+    return bridge, registry, manager
+
+
+@pytest.mark.asyncio
+async def test_room_create_with_engine_binds_world_and_persists_events(tmp_path) -> None:
+    """Success: world.create runs FIRST with the engine tool name and name-as-description, then the
+    room is created in OPEN with world_id bound, and the manager persists exactly
+    room_created + world_bound (with the correct payloads) to the store."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"world_id": "world-x1"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    conn = registry.register("c-creator", None, Role.PLAYER)
+    events = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+    assert engine.calls == [("world.create", {"name": "DM", "description": "DM"})]
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, Event)
+    assert event.kind == "room_created"
+    assert set(event.payload.keys()) == {"room_id", "invite_code"}
+    room_id = event.payload["room_id"]
+    room = manager.get_room(room_id)
+    assert room.phase == Phase.OPEN
+    assert room.world_id == "world-x1"
+    replayed = [(e.kind, e.payload) for e in store.replay(room_id)]
+    assert replayed == [
+        ("room_created", {"room_id": room_id, "invite_code": event.payload["invite_code"]}),
+        ("world_bound", {"world_id": "world-x1"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_room_create_engine_error_envelope_persists_nothing(tmp_path) -> None:
+    """Failure mode 1 (a): an engine error envelope returns ONE Error event and persists NO room
+    and NO events (no half-created room)."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"error": {"code": "X", "message": "boom"}})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    conn = registry.register("c-creator", None, Role.PLAYER)
+    events = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert store.list_rooms() == []
+    assert manager._sessions == {}
+
+
+@pytest.mark.asyncio
+async def test_room_create_engine_error_exception_persists_nothing(tmp_path) -> None:
+    """Failure mode 1 (b): a raised EngineError is converted to ONE Error event; nothing persists."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(raises=EngineError("transport down"))
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    conn = registry.register("c-creator", None, Role.PLAYER)
+    events = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert store.list_rooms() == []
+    assert manager._sessions == {}
+
+
+@pytest.mark.asyncio
+async def test_room_create_unusable_world_id_persists_nothing(tmp_path) -> None:
+    """Failure mode 1 (c): a result dict WITHOUT a usable world_id (missing, None, or non-string)
+    fails creation with one Error event each; nothing persists."""
+    for bad_result in ({"ok": True}, {"world_id": None}, {"world_id": 42}):
+        store = JsonlEventStore(tmp_path)
+        engine = FakeEngine(result=bad_result)
+        bridge, registry, manager = _bridge_with_store(store, engine)
+        conn = registry.register("c-creator", None, Role.PLAYER)
+        events = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+        assert len(events) == 1, bad_result
+        assert isinstance(events[0], Error)
+        assert store.list_rooms() == [], bad_result
+        assert manager._sessions == {}, bad_result
+
+
+@pytest.mark.asyncio
+async def test_room_create_retry_after_failure_creates_new_room(tmp_path) -> None:
+    """D5: a retry after a failure starts FRESH -- a NEW room (no dedup), and the successful
+    retry persists both events for the new room only."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"error": {"code": "X", "message": "boom"}})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    conn = registry.register("c-creator", None, Role.PLAYER)
+    first = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+    assert len(first) == 1 and isinstance(first[0], Error)
+    # The engine recovers; the retry must succeed.
+    engine.result = {"world_id": "world-x2"}
+    second = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+    assert len(second) == 1
+    event = second[0]
+    assert isinstance(event, Event)
+    assert event.kind == "room_created"
+    room_id = event.payload["room_id"]
+    # The failed attempt left no trace; only the retried room exists, fully bound.
+    assert store.list_rooms() == [room_id]
+    kinds = [e.kind for e in store.replay(room_id)]
+    assert kinds == ["room_created", "world_bound"]
+    assert manager.get_room(room_id).world_id == "world-x2"
+
+
+@pytest.mark.asyncio
+async def test_room_create_without_engine_keeps_legacy_flow() -> None:
+    """Default (engine=None): the legacy room-created flow is unchanged -- no engine call, no
+    world binding (world_id stays None)."""
+    bridge, registry, _ = _bridge()
+    assert bridge._engine is None
+    conn = registry.register("c-creator", None, Role.PLAYER)
+    events = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, Event)
+    assert event.kind == "room_created"
+    room = ROOM_MANAGER.get_room(event.payload["room_id"])
+    assert room.phase == Phase.OPEN
+    assert room.world_id is None
+
+
+@pytest.mark.asyncio
+async def test_bridge_does_not_write_event_store_directly(tmp_path) -> None:
+    """The manager (not the bridge) is the only writer to the store: the bridge has no store
+    attribute, and a manager rebuilt from the store folds the same state back (U3 contract)."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"world_id": "world-x3"})
+    bridge, registry, _manager = _bridge_with_store(store, engine)
+    assert not hasattr(bridge, "_event_store")
+    conn = registry.register("c-creator", None, Role.PLAYER)
+    events = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+    room_id = events[0].payload["room_id"]
+    kinds = [e.kind for e in store.replay(room_id)]
+    assert kinds == ["room_created", "world_bound"]
+    rebuilt = RoomSessionManager(store)
+    assert rebuilt.get_room(room_id).world_id == "world-x3"
