@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Self
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -41,8 +41,8 @@ from backend.wire.messages import (
 )
 from backend.wire.session_registry import Connection, ConnectionRegistry
 
-# A handler maps (message, registry, sender connection) -> server events to push.
-Handler = Callable[[WireMessage, ConnectionRegistry, Connection], list[WireMessage]]
+# A handler maps (message, registry, sender connection) -> awaitable server events to push.
+Handler = Callable[[WireMessage, ConnectionRegistry, Connection], Awaitable[list[WireMessage]]]
 # An error handler maps an error message -> server events to push.
 ErrorHandler = Callable[[str], list[WireMessage]]
 
@@ -180,7 +180,7 @@ class WebSocketSession:
             if handler is None:
                 continue
             try:
-                events = handler(msg, self._registry, self._conn)
+                events = await handler(msg, self._registry, self._conn)
                 for event in events:
                     self._sink.push(self._conn.conn_id, event)
             except Exception as exc:  # noqa: BLE001 - per-connection worker

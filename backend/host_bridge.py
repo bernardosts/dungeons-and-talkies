@@ -18,8 +18,8 @@ What this unit covers (control path, harness-independent):
 - CHAT_APPEND-> append the chat line to the room buffer (ROOM_MANAGER.add_chat, not a turn).
 - UNKNOWN    -> emit an error event to the room.
 
-Handlers are SYNCHRONOUS (the transport loop calls ``handler(msg, registry, conn)`` without await), so
-the async primitives (run_turn, on_cancel) are scheduled with asyncio.create_task and run in the
+Handlers are ASYNCHRONOUS (the transport loop awaits ``handler(msg, registry, conn)``), so the
+async primitives (run_turn, on_cancel) are still scheduled with asyncio.create_task and run in the
 event loop; the handler returns immediately. The graph's produced output (narration, event,
 pending_approval, room_status, history) is emitted by a later unit once the emitter seam exists.
 
@@ -31,7 +31,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from backend.harness.cancel import RunState
@@ -54,8 +54,8 @@ from backend.wire.messages import (
 from backend.wire.session_registry import Connection, ConnectionRegistry, Role
 from backend.wire.ws_transport import WirePushSink
 
-# A handler maps (message, registry, sender connection) -> server events to push. Matches the transport seam.
-Handler = Callable[[WireMessage, ConnectionRegistry, Connection], list[WireMessage]]
+# A handler maps (message, registry, sender connection) -> awaitable server events to push. Matches the transport seam.
+Handler = Callable[[WireMessage, ConnectionRegistry, Connection], Awaitable[list[WireMessage]]]
 
 
 class _RegistrableSession(Protocol):
@@ -68,8 +68,8 @@ class HostBridge:
     """Producer layer: registers a real handler per DispatchAction on each WebSocketSession.
 
     Holds the harness dispatcher, the room session manager, and the connection registry. Async
-    dispatcher primitives are scheduled as tasks (the transport handler is synchronous); the sync
-    set_room_decision primitive is called directly. It also implements the emitter sink (HB1) that
+    dispatcher primitives are scheduled as tasks (handlers are async but return immediately);
+    the sync set_room_decision primitive is called directly. It also implements the emitter sink (HB1) that
     graph nodes call; dispatcher.register_emitter() wires it in.
     """
 
@@ -182,7 +182,7 @@ class HostBridge:
     # ------------------------------------------------------------------
     # control-path handlers
     # ------------------------------------------------------------------
-    def _on_room_create(self, msg: RoomCreate, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+    async def _on_room_create(self, msg: RoomCreate, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         # room.create is the bootstrap message: no room exists yet (room_id is null on the wire).
         # The bridge generates both ids (harness.md section 3: the creator "gets an invite code";
         # the generator itself is unspecified -- uuid4 for the id, secrets for the secret).
@@ -211,7 +211,7 @@ class HostBridge:
             )
         ]
 
-    def _on_room_join(
+    async def _on_room_join(
         self, msg: RoomJoin, registry: ConnectionRegistry, conn: Connection
     ) -> list[WireMessage]:
         room = None
@@ -241,7 +241,7 @@ class HostBridge:
             )
         ]
 
-    def _on_room_leave(
+    async def _on_room_leave(
         self, msg: RoomLeave, registry: ConnectionRegistry, conn: Connection
     ) -> list[WireMessage]:
         # room.leave is a room-machine message: it does NOT enter the harness
@@ -264,7 +264,7 @@ class HostBridge:
             )
         ]
 
-    def _on_run_turn(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+    async def _on_run_turn(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         room_id = msg.room_id
         try:
             # The room must exist before the graph runs game tools. The host bridge owns the OPEN ->
@@ -280,7 +280,7 @@ class HostBridge:
         self._schedule(asyncio.create_task(self._dispatcher.run_turn(room_id)))
         return []
 
-    def _on_approval(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+    async def _on_approval(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         # approval.decision is approve|reject|edit; map to the dispatcher's action vocabulary.
         decision = {"approval_id": msg.approval_id}
         if msg.decision == "approve":
@@ -294,11 +294,11 @@ class HostBridge:
         self._dispatcher.set_room_decision(msg.room_id, decision)  # type: ignore[attr-defined]
         return []
 
-    def _on_cancel(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+    async def _on_cancel(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         self._schedule(asyncio.create_task(self._dispatcher.on_cancel(msg.room_id)))
         return []
 
-    def _on_chat(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+    async def _on_chat(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         # chat is buffered, not a turn (request-lifecycle.md section 3.1). Unknown room is an error.
         room_id = msg.room_id
         try:
@@ -307,7 +307,7 @@ class HostBridge:
             return [Error(message=f"unknown room_id: {room_id}")]
         return []
 
-    def _on_steer(self, msg: Steer, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+    async def _on_steer(self, msg: Steer, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         # Minimal v1 (request-lifecycle.md section 3.2, "Gate CLOSED" branch): a steer is a
         # turn_request tagged {role: "dm_steer"} appended to the room buffer. It reaches the
         # model as recent_chat on the NEXT run_turn; folding it into the dm_instruction channel
@@ -334,7 +334,7 @@ class HostBridge:
         # Invisible to players, not logged as a game event (request-lifecycle.md section 3.2).
         return []
 
-    def _on_unknown(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+    async def _on_unknown(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         return [Error(message="unsupported action")]
 
     # ------------------------------------------------------------------

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -47,9 +47,9 @@ from backend.wire.ws_transport import WirePushSink
 __all__ = ["HostServer", "create_app"]
 
 
-# A handler maps (message, registry, sender connection) -> server events to push.
+# A handler maps (message, registry, sender connection) -> awaitable server events to push.
 # Matches the wire transport seam.
-Handler = Callable[[WireMessage, ConnectionRegistry, Connection], list[WireMessage]]
+Handler = Callable[[WireMessage, ConnectionRegistry, Connection], Awaitable[list[WireMessage]]]
 
 
 def _build_adapter(injected_adapter: object | None) -> Any:
@@ -89,7 +89,7 @@ class _HttpInboundSession:
     def register_handler(self, action: DispatchAction, fn: Handler) -> None:
         self._handlers[action] = fn
 
-    def process(self, msg: WireMessage) -> None:
+    async def process(self, msg: WireMessage) -> None:
         try:
             result = route(RouteInput(msg, self._conn, self._registry))
         except DispatchError as exc:
@@ -100,7 +100,7 @@ class _HttpInboundSession:
         if handler is None:
             return
         try:
-            events = handler(msg, self._registry, self._conn)
+            events = await handler(msg, self._registry, self._conn)
             for event in events:
                 self._sink.push(self._conn.conn_id, event)
         except Exception as exc:  # noqa: BLE001 - per-inbound-HTTP worker, fail loud via error event
@@ -178,7 +178,7 @@ async def _inbound_endpoint(request: Request) -> Response:
         session._emit_error(str(exc))
         return Response(status_code=200, content=b"", media_type="application/json")
 
-    session.process(msg)
+    await session.process(msg)
     return Response(status_code=200, content=b"", media_type="application/json")
 
 

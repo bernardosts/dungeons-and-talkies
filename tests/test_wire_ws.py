@@ -140,7 +140,7 @@ def test_chat_reaches_handler_and_narration_pushed() -> None:
 
     received: list[WireMessage] = []
 
-    def handler(
+    async def handler(
         message: WireMessage, _reg: ConnectionRegistry, _conn: Connection
     ) -> list[WireMessage]:
         received.append(message)
@@ -210,7 +210,7 @@ def test_handler_exception_is_reported_as_error_event() -> None:
     sink = WirePushSink()
     adapter = FakeAdapter([Chat(text="boom", room_id="room-1").to_json()])
 
-    def handler(
+    async def handler(
         message: WireMessage, _reg: ConnectionRegistry, _conn: Connection
     ) -> list[WireMessage]:
         raise RuntimeError("handler failed")
@@ -232,7 +232,7 @@ def test_handler_returning_non_iterable_emits_error_not_crash() -> None:
     sink = WirePushSink()
     adapter = FakeAdapter([Chat(text="hi", room_id="room-1").to_json()])
 
-    def handler(
+    async def handler(
         message: WireMessage, _reg: ConnectionRegistry, _conn: Connection
     ) -> list[WireMessage]:
         return None  # type: ignore[return-value]
