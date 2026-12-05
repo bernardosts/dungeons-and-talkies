@@ -163,6 +163,20 @@ class RoomLeave(_WireMessageBase):
 
 
 @dataclass
+class SessionStart(_WireMessageBase):
+    """session_start: start a session in the room (DM-only).
+
+    ``room_id`` is required (the room the session starts in); ``title`` is an
+    optional session title, omitted from ``to_json`` when ``None`` (the same
+    optional-field convention as ``Approval.edits`` / ``Narration.speaker``).
+    """
+
+    _TYPE = "session_start"
+    room_id: str
+    title: str | None = None
+
+
+@dataclass
 class Resume(_WireMessageBase):
     """resume: reconnect and replay state events after last-seen seq.
 
@@ -286,6 +300,7 @@ _DISPATCH: dict[str, type[WireMessage]] = {
     "dm_tool_call": DmToolCall,
     "approval": Approval,
     "room.leave": RoomLeave,
+    "session_start": SessionStart,
     "narration": Narration,
     "event": Event,
     "room_status": RoomStatus,
@@ -432,5 +447,11 @@ def from_json(raw: str) -> WireMessage:
         or isinstance(parsed.get("seq"), bool)
     ):
         raise WireValidationError("resume requires a non-null integer 'seq'")
+    if cls is SessionStart and (
+        parsed.get("title") is not None and not isinstance(parsed.get("title"), str)
+    ):
+        raise WireValidationError(
+            "session_start 'title' must be a string when present"
+        )
 
     return cls(**kwargs)

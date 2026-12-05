@@ -32,6 +32,11 @@ from backend.wire import (
     from_json,
 )
 
+# SessionStart (U4) is not yet re-exported from the backend.wire package
+# (the package __init__ is out of U4's touch scope), so it is imported from
+# the defining module directly.
+from backend.wire.messages import SessionStart
+
 # The 16 message types: 10 client + 6 server.
 TYPES = [
     ("room.create", RoomCreate),
@@ -274,3 +279,57 @@ def test_resume_round_trip():
     assert data["seq"] == 42
     assert data["room_id"] == "r1"
     assert from_json(msg.to_json()) == msg
+
+
+# SessionStart (U4): required non-null room_id, optional string title.
+
+
+def test_session_start_minimal_round_trip():
+    """The minimal frame parses to SessionStart(room_id, title=None); the
+    round-trip preserves both fields and omits title when None."""
+    msg = from_json('{"type":"session_start","room_id":"r1"}')
+    assert isinstance(msg, SessionStart)
+    assert msg == SessionStart(room_id="r1", title=None)
+    data = json.loads(msg.to_json())
+    assert data["type"] == "session_start"
+    assert data["room_id"] == "r1"
+    assert "title" not in data
+    assert from_json(msg.to_json()) == msg
+
+
+def test_session_start_with_title_preserved_and_round_trips():
+    msg = from_json('{"type":"session_start","room_id":"r1","title":"Hook"}')
+    assert isinstance(msg, SessionStart)
+    assert msg.title == "Hook"
+    data = json.loads(msg.to_json())
+    assert data["title"] == "Hook"
+    assert from_json(msg.to_json()) == msg
+
+
+def test_session_start_to_json_is_deterministic():
+    expected = '{"room_id":"r1","title":"Hook","type":"session_start"}'
+    assert SessionStart(room_id="r1", title="Hook").to_json() == expected
+
+
+def test_session_start_missing_room_id_raises():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"session_start"}')
+
+
+def test_session_start_null_room_id_raises():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"session_start","room_id":null}')
+
+
+def test_session_start_non_string_title_raises():
+    for title in ('123', "{}", "[]", "true"):
+        raw = '{"type":"session_start","room_id":"r1","title":' + title + '}'
+        with pytest.raises(WireValidationError):
+            from_json(raw)
+
+
+def test_session_start_null_title_parses_to_none():
+    """Convention: an explicit null title is treated as absent -> None."""
+    msg = from_json('{"type":"session_start","room_id":"r1","title":null}')
+    assert isinstance(msg, SessionStart)
+    assert msg.title is None

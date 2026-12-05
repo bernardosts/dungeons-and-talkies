@@ -31,6 +31,11 @@ from backend.wire import (
     route,
 )
 
+# SessionStart (U4) is not yet re-exported from the backend.wire package
+# (the package __init__ is out of U4's touch scope), so it is imported from
+# the defining module directly.
+from backend.wire.messages import SessionStart
+
 
 def _registry() -> ConnectionRegistry:
     registry = ConnectionRegistry()
@@ -225,6 +230,47 @@ def test_cancel_raises_when_conn_is_none() -> None:
         route(_input(Cancel(room_id="room-1"), registry, conn=None))
 
     assert str(excinfo.value) == "only the DM may cancel"
+
+
+def test_session_start_enum_member_value() -> None:
+    assert DispatchAction.SESSION_START.value == "session_start"
+
+
+def test_session_start_routes_when_conn_is_dm() -> None:
+    registry = _registry()
+    result = route(
+        _input(
+            SessionStart(room_id="room-1"),
+            registry,
+            conn=registry.register("conn-dm", identity="dm", role=Role.DM),
+        )
+    )
+
+    assert result.action == DispatchAction.SESSION_START
+    assert result.room_id == "room-1"
+    assert result.detail is None
+
+
+def test_session_start_raises_from_player_conn() -> None:
+    registry = _registry()
+    with pytest.raises(DispatchError) as excinfo:
+        route(
+            _input(
+                SessionStart(room_id="room-1"),
+                registry,
+                conn=registry.register("conn-2", identity="player", role=Role.PLAYER),
+            )
+        )
+
+    assert str(excinfo.value) == "only the DM may start a session"
+
+
+def test_session_start_raises_when_conn_is_none() -> None:
+    registry = _registry()
+    with pytest.raises(DispatchError) as excinfo:
+        route(_input(SessionStart(room_id="room-1"), registry, conn=None))
+
+    assert str(excinfo.value) == "only the DM may start a session"
 
 
 def test_unknown_message_type_returns_unknown_without_raising() -> None:
