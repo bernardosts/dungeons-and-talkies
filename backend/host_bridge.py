@@ -12,7 +12,10 @@ What this unit covers (control path, harness-independent):
 - ROOM_CREATE-> create an OPEN room and return room_id + invite_code to the creator.
 - ROOM_JOIN  -> resolve the room (room_id-first, then invite_code), register the joiner's
                 identity, bind the connection to the room, and return a room_joined event.
-- RUN_TURN   -> transition the room to ACTIVE and schedule HarnessDispatcher.run_turn as a task.
+- SESSION_START -> per-room lock + engine session.create + start_session flip (OPEN -> ACTIVE)
+                and a session_started event to the sender (U7 / D2 / D5).
+- RUN_TURN   -> schedule HarnessDispatcher.run_turn as a task; a non-ACTIVE room is refused
+                with an Error event (D7: session_start SOLELY owns the OPEN -> ACTIVE flip).
 - APPROVAL   -> resolve a held gate via HarnessDispatcher.set_room_decision (SYNC primitive).
 - CANCEL     -> schedule HarnessDispatcher.on_cancel as a task.
 - CHAT_APPEND-> append the chat line to the room buffer (ROOM_MANAGER.add_chat, not a turn).
@@ -49,6 +52,7 @@ from backend.wire.messages import (
     RoomJoin,
     RoomLeave,
     RoomStatus,
+    SessionStart,
     Steer,
     WireMessage,
 )
@@ -110,6 +114,7 @@ class HostBridge:
         """
         self._register(session, DispatchAction.ROOM_CREATE, self._on_room_create)
         self._register(session, DispatchAction.ROOM_JOIN, self._on_room_join)
+        self._register(session, DispatchAction.SESSION_START, self._on_session_start)
         self._register(session, DispatchAction.ROOM_LEAVE, self._on_room_leave)
         self._register(session, DispatchAction.STEER, self._on_steer)
         self._register(session, DispatchAction.RUN_TURN, self._on_run_turn)
@@ -292,18 +297,96 @@ class HostBridge:
             )
         ]
 
+    async def _on_session_start(self, msg: SessionStart, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+        # SESSION_START (D2): start the session for a room. Order of guards is deliberate:
+        # 1. unknown room / CLOSED room -> one Error event each (D2 response contract);
+        # 2. D5 idempotency FIRST (before ANY engine call): an already-ACTIVE room with an
+        #    existing binding returns the existing binding as session_started -- no engine
+        #    call, no new store event, no PhaseError (reconnect / double-click must not
+        #    duplicate engine sessions);
+        # 3. per-room lock: a running turn holds the same RoomLock; while busy we refuse
+        #    with "room busy" and never touch the engine;
+        # 4. engine session.create with the U6 world.create error taxonomy (EngineError /
+        #    error envelope / unusable session_id -> one Error event, nothing flips, nothing
+        #    appends). Any other exception propagates (fail loud).
+        # 5. success: the MANAGER (the only store writer) flips OPEN -> ACTIVE via
+        #    start_session and appends the session_started store event, then the handler
+        #    returns the session_started wire event to the sender.
+        room_id = msg.room_id
+        try:
+            room = self._room_manager.get_room(room_id)
+        except RoomNotFoundError:
+            return [Error(message=f"unknown room: {room_id}")]
+        if room.is_closed():
+            return [Error(message=f"room is closed: {room_id}")]
+        # D5 idempotency: ACTIVE + existing binding -> return the existing binding as-is.
+        if room.phase == Phase.ACTIVE:
+            # Defensive (spec 1.f): ACTIVE without a session_id is a poisoned state;
+            # start_session cannot run (phase is not OPEN) and no engine call may happen.
+            if room.session_id is None:
+                return [Error(message=f"room {room_id} is ACTIVE without a session binding")]
+            return [
+                Event(
+                    seq=self._next_seq(),
+                    kind="session_started",
+                    payload={
+                        "room_id": room_id,
+                        "session_id": room.session_id,
+                        "world_id": room.world_id,
+                        "phase": room.phase.value,
+                    },
+                )
+            ]
+        # Per-room lock (the dispatcher's run_turn holds the SAME lock): never start a
+        # session while a turn is running. Released in the finally block on every path.
+        if not self._room_manager._lock.try_acquire(room_id, "session_start"):
+            return [Error(message=f"room busy: {room_id}")]
+        try:
+            if self._engine is None:
+                return [Error(message="engine not configured")]
+            if room.world_id is None:
+                return [Error(message=f"room has no bound world: {room_id}")]
+            args: dict = {"world_id": room.world_id}
+            if msg.title is not None:
+                args["title"] = msg.title
+            try:
+                result = await self._engine.call_tool("session.create", args)
+            except EngineError as exc:
+                return [Error(message=f"session.create failed: {exc}")]
+            if isinstance(result, dict) and "error" in result:
+                return [Error(message=f"session.create failed: {result['error']}")]
+            candidate = result.get("session_id") if isinstance(result, dict) else None
+            if not isinstance(candidate, str) or not candidate:
+                return [Error(message="session.create returned no usable session_id")]
+            # Success: the manager is the ONLY store writer -- start_session flips OPEN ->
+            # ACTIVE and appends the session_started store event with the binding.
+            self._room_manager.start_session(room_id, candidate)
+            return [
+                Event(
+                    seq=self._next_seq(),
+                    kind="session_started",
+                    payload={
+                        "room_id": room_id,
+                        "session_id": candidate,
+                        "world_id": room.world_id,
+                        "phase": room.phase.value,
+                    },
+                )
+            ]
+        finally:
+            self._room_manager._lock.release(room_id)
+
     async def _on_run_turn(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         room_id = msg.room_id
         try:
-            # The room must exist before the graph runs game tools. The host bridge owns the OPEN ->
-            # ACTIVE transition (harness.md section 13); a missing room is an error.
             room = self._room_manager.get_room(room_id)
         except RoomNotFoundError:
             return [Error(message=f"unknown room_id: {room_id}")]
-        # Only transition when OPEN; an already-ACTIVE (re-entrant) RUN_TURN is queued by the
-        # dispatcher's run_turn (begin_turn returns False -> enqueue_run_turn), so skip the transition.
+        # D7: session_start SOLELY owns the OPEN -> ACTIVE flip; this bridge no longer
+        # transitions anything. A non-ACTIVE room has no session, so refuse with a single
+        # Error event ("session not started"): no flip, no scheduling (failure mode 7).
         if room.phase != Phase.ACTIVE:
-            self._room_manager.transition_phase(room_id, Phase.ACTIVE)
+            return [Error(message="session not started")]
         # Schedule the run; it holds the per-room lock for the whole turn (incl. interrupt/resume).
         self._schedule(asyncio.create_task(self._dispatcher.run_turn(room_id)))
         return []

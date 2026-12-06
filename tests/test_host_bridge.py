@@ -35,6 +35,7 @@ from backend.wire.messages import (
     RoomLeave,
     RoomStatus,
     RunTurn,
+    SessionStart,
     Steer,
 )
 from backend.wire.session_registry import ConnectionRegistry, Role
@@ -97,25 +98,50 @@ def test_register_wires_all_control_actions() -> None:
         DispatchAction.ROOM_CREATE,
         DispatchAction.ROOM_JOIN,
         DispatchAction.ROOM_LEAVE,
+        DispatchAction.SESSION_START,
         DispatchAction.STEER,
     }
 
 
-def test_run_turn_transitions_to_active_and_schedules() -> None:
+def test_run_turn_active_room_schedules() -> None:
+    # (Updated for D7: the bridge no longer flips OPEN -> ACTIVE, so the room is made
+    # ACTIVE explicitly via the manager BEFORE run_turn; the scheduling assertions are
+    # unchanged.)
     async def step() -> None:
         bridge, registry, _ = _bridge()
         rid = _room()
         ROOM_MANAGER.create_room(rid, "code")
-        assert ROOM_MANAGER.get_room(rid).phase == Phase.OPEN
+        ROOM_MANAGER.bind_world(rid, "w-1")
+        ROOM_MANAGER.start_session(rid, "s-1")
+        assert ROOM_MANAGER.get_room(rid).phase == Phase.ACTIVE
         conn = registry.register("c-test", None, Role.PLAYER)
         events = await bridge._on_run_turn(RunTurn(room_id=rid), registry, conn)
         assert events == []
-        # host bridge owns OPEN -> ACTIVE; run_turn scheduled as a task.
+        # D7: run_turn only schedules; the phase was already ACTIVE before the call.
         assert ROOM_MANAGER.get_room(rid).phase == Phase.ACTIVE
         assert len(bridge._tasks) == 1
         for task in list(bridge._tasks):
             await task
         assert bridge._dispatcher.run_turn_calls == [rid]
+
+    asyncio.run(step())
+
+
+def test_run_turn_open_room_emits_error_and_no_flip() -> None:
+    """(D7) A non-ACTIVE room is refused: one Error event, no task scheduled, no flip."""
+    async def step() -> None:
+        bridge, registry, _ = _bridge()
+        rid = _room()
+        ROOM_MANAGER.create_room(rid, "code")
+        ROOM_MANAGER.bind_world(rid, "w-1")  # OPEN with a world bound, but no session
+        conn = registry.register("c-test", None, Role.PLAYER)
+        events = await bridge._on_run_turn(RunTurn(room_id=rid), registry, conn)
+        assert len(events) == 1
+        assert isinstance(events[0], Error)
+        assert events[0].message == "session not started"
+        assert bridge._tasks == set()
+        assert ROOM_MANAGER.get_room(rid).phase == Phase.OPEN
+        assert ROOM_MANAGER.get_room(rid).session_id is None
 
     asyncio.run(step())
 
@@ -329,6 +355,9 @@ def test_scheduled_task_exception_is_captured_not_swallowed() -> None:
         bridge = HostBridge(_RaisingDispatcher(), ROOM_MANAGER, registry, sink)
         rid = _room()
         ROOM_MANAGER.create_room(rid, "code")
+        # (Updated for D7: the room must be ACTIVE before run_turn schedules anything.)
+        ROOM_MANAGER.bind_world(rid, "w-1")
+        ROOM_MANAGER.start_session(rid, "s-1")
         conn = registry.register("c-test", None, Role.PLAYER)
         await bridge._on_run_turn(RunTurn(room_id=rid), registry, conn)
         assert len(bridge._tasks) == 1
@@ -814,7 +843,8 @@ def test_register_wires_steer() -> None:
     bridge.register(session)
     assert DispatchAction.STEER in session.handlers
     assert session.handlers[DispatchAction.STEER] == bridge._on_steer
-    assert len(session.handlers) == 9
+    # (U7: SESSION_START joined the table, so the count grew from 9 to 10.)
+    assert len(session.handlers) == 10
 
 
 # --------------------------------------------------------------------------- #
@@ -1213,3 +1243,270 @@ async def test_bridge_does_not_write_event_store_directly(tmp_path) -> None:
     assert kinds == ["room_created", "world_bound"]
     rebuilt = RoomSessionManager(store)
     assert rebuilt.get_room(room_id).world_id == "world-x3"
+
+
+# --------------------------------------------------------------------------- #
+# SESSION_START handler (U7): D2 response contract, D5 idempotency, the
+# per-room lock, the engine session.create failure taxonomy (identical to
+# U6's world.create handling) and the D7 run_turn flip removal.
+# --------------------------------------------------------------------------- #
+
+
+def _open_room(manager: RoomSessionManager, rid: str, world_id: str | None = "w-1") -> None:
+    """Create a room in OPEN; bind a world unless world_id is None (kickoff precondition)."""
+    manager.create_room(rid, "code")
+    if world_id is not None:
+        manager.bind_world(rid, world_id)
+
+
+@pytest.mark.asyncio
+async def test_session_start_happy_path_flips_and_persists(tmp_path) -> None:
+    """Success: session.create is called with world_id (no title key when title is None), the
+    handler returns exactly one session_started Event with the locked D2 payload, the room flips
+    OPEN -> ACTIVE with session_id bound, and the store shows session_started appended last."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-1", "world_id": "w-1", "status": "active"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert engine.calls == [("session.create", {"world_id": "w-1"})]
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, Event)
+    assert event.kind == "session_started"
+    assert event.payload == {
+        "room_id": rid,
+        "session_id": "s-1",
+        "world_id": "w-1",
+        "phase": "ACTIVE",
+    }
+    room = manager.get_room(rid)
+    assert room.phase == Phase.ACTIVE
+    assert room.session_id == "s-1"
+    replayed = [(e.kind, e.payload) for e in store.replay(rid)]
+    assert [kind for kind, _ in replayed] == ["room_created", "world_bound", "session_started"]
+    assert replayed[-1][1] == {"session_id": "s-1", "world_id": "w-1", "phase": "ACTIVE"}
+
+
+@pytest.mark.asyncio
+async def test_session_start_passes_title_only_when_set(tmp_path) -> None:
+    """msg.title is included in the session.create args ONLY when not None (D2 / mcp-interface)."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-2"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_session_start(SessionStart(room_id=rid, title="The Rat Cellar"), registry, conn)
+    assert engine.calls == [("session.create", {"world_id": "w-1", "title": "The Rat Cellar"})]
+    assert isinstance(events[0], Event) and events[0].kind == "session_started"
+
+
+@pytest.mark.asyncio
+async def test_session_start_idempotent_reresue_returns_existing_binding(tmp_path) -> None:
+    """D5: a second session_start on the now-ACTIVE room returns the SAME existing binding as a
+    session_started event; the engine is called exactly ONCE total and no new store event lands."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-1"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    first = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(first) == 1 and isinstance(first[0], Event)
+    assert first[0].kind == "session_started"
+    assert manager.get_room(rid).phase == Phase.ACTIVE
+    replay_len_after_first = len(list(store.replay(rid)))
+    second = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(second) == 1
+    event = second[0]
+    assert isinstance(event, Event)
+    assert event.kind == "session_started"
+    assert event.payload["room_id"] == rid
+    assert event.payload["session_id"] == "s-1"
+    assert event.payload["world_id"] == "w-1"
+    assert event.payload["phase"] == "ACTIVE"
+    assert len([c for c in engine.calls if c[0] == "session.create"]) == 1
+    assert len(list(store.replay(rid))) == replay_len_after_first
+
+
+@pytest.mark.asyncio
+async def test_session_start_active_without_session_is_error(tmp_path) -> None:
+    """Defensive (spec 1.f): an ACTIVE room WITHOUT session_id is a poisoned state -- one Error
+    event, no engine call, no state change."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-1"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    manager.create_room(rid, "code")
+    manager.transition_phase(rid, Phase.ACTIVE)  # ACTIVE but session_id stays None
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert engine.calls == []
+    room = manager.get_room(rid)
+    assert room.phase == Phase.ACTIVE
+    assert room.session_id is None
+
+
+@pytest.mark.asyncio
+async def test_session_start_closed_room_emits_error(tmp_path) -> None:
+    """D2: session_start on a CLOSED room -> one Error event, no engine call, no state change."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-1"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid)
+    manager.close_room(rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert engine.calls == []
+    room = manager.get_room(rid)
+    assert room.phase == Phase.CLOSED
+    assert room.session_id is None
+    assert [e.kind for e in store.replay(rid)] == ["room_created", "world_bound", "room_closed"]
+
+
+@pytest.mark.asyncio
+async def test_session_start_unknown_room_emits_error(tmp_path) -> None:
+    """D2: session_start on an unknown room -> one Error event, no engine call."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-1"})
+    bridge, registry, _manager = _bridge_with_store(store, engine)
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_session_start(SessionStart(room_id="no-such-room"), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert engine.calls == []
+    assert store.list_rooms() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_result",
+    [
+        {"error": {"code": "X", "message": "boom"}},  # error envelope (failure mode 1 style)
+        {"ok": True},                                  # missing session_id
+        {"session_id": None},                          # null session_id
+        {"session_id": ""},                            # empty session_id
+    ],
+)
+async def test_session_start_engine_failure_shapes_leave_room_open(tmp_path, bad_result) -> None:
+    """Engine failure taxonomy (identical to U6): each bad result yields exactly ONE Error event;
+    the room stays OPEN with session_id None, nothing appends, and the lock is released."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result=bad_result)
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(events) == 1, bad_result
+    assert isinstance(events[0], Error), bad_result
+    room = manager.get_room(rid)
+    assert room.phase == Phase.OPEN, bad_result
+    assert room.session_id is None, bad_result
+    assert "session_started" not in [e.kind for e in store.replay(rid)], bad_result
+    assert manager.is_locked(rid) is False, bad_result
+
+
+@pytest.mark.asyncio
+async def test_session_start_engine_error_exception_leaves_room_open(tmp_path) -> None:
+    """A raised EngineError becomes exactly ONE Error event; the room is untouched."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(raises=EngineError("transport down"))
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    room = manager.get_room(rid)
+    assert room.phase == Phase.OPEN
+    assert room.session_id is None
+    assert "session_started" not in [e.kind for e in store.replay(rid)]
+    assert manager.is_locked(rid) is False
+
+
+@pytest.mark.asyncio
+async def test_session_start_without_engine_emits_error(tmp_path) -> None:
+    """engine=None: one Error event ("engine not configured"); nothing persists."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)  # no engine handle
+    rid = _room()
+    _open_room(manager, rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    room = manager.get_room(rid)
+    assert room.phase == Phase.OPEN
+    assert room.session_id is None
+    assert "session_started" not in [e.kind for e in store.replay(rid)]
+    assert manager.is_locked(rid) is False
+
+
+@pytest.mark.asyncio
+async def test_session_start_without_bound_world_emits_error(tmp_path) -> None:
+    """room.world_id is None: one Error event ("room has no bound world"); nothing persists."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-1"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid, world_id=None)  # OPEN, no world bound
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert engine.calls == []
+    room = manager.get_room(rid)
+    assert room.phase == Phase.OPEN
+    assert room.session_id is None
+    assert "session_started" not in [e.kind for e in store.replay(rid)]
+
+
+@pytest.mark.asyncio
+async def test_session_start_lock_contention_busy_then_retry_succeeds(tmp_path) -> None:
+    """While a turn holds the per-room lock, session_start refuses with "room busy" and never
+    calls the engine; after release the retry proceeds normally and releases the lock."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-1"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    # A running turn holds the SAME RoomLock the handler must acquire.
+    assert manager._lock.try_acquire(rid, "run_turn") is True
+    try:
+        events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+        assert len(events) == 1
+        assert isinstance(events[0], Error)
+        assert "room busy" in events[0].message
+        assert engine.calls == []
+        room = manager.get_room(rid)
+        assert room.phase == Phase.OPEN
+        assert room.session_id is None
+    finally:
+        manager._lock.release(rid)
+    # Retry after release: succeeds, and the handler leaves the lock free again.
+    retry = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(retry) == 1 and isinstance(retry[0], Event)
+    assert retry[0].kind == "session_started"
+    assert retry[0].payload["session_id"] == "s-1"
+    assert len(engine.calls) == 1
+    assert manager.is_locked(rid) is False
+
+
+def test_register_wires_session_start() -> None:
+    """register() maps DispatchAction.SESSION_START to the bridge's _on_session_start handler."""
+    bridge, _, _ = _bridge()
+    session = FakeSession()
+    bridge.register(session)
+    assert DispatchAction.SESSION_START in session.handlers
+    assert session.handlers[DispatchAction.SESSION_START] == bridge._on_session_start
