@@ -67,6 +67,36 @@ class FakeDispatcher:
         self.cancel_calls.append(room_id)
 
 
+class _RecordingAdapter:
+    """Minimal adapter double for the B5-U1 steer-fold integration test: records the
+    message lists each run feeds the model so the seeded dm_instruction (which
+    turn_graph renders as a "DM instruction: ..." prompt line) is observable."""
+
+    def __init__(self, content: str = "") -> None:
+        self.content = content
+        self.seen_messages: list[list[dict]] = []
+
+    def bind_tools(self, tools: object) -> object:
+        outer = self
+
+        class _Bound:
+            async def invoke(self, messages: list[dict]) -> object:
+                outer.seen_messages.append(messages)
+
+                class _Resp:
+                    pass
+
+                resp = _Resp()
+                resp.content = outer.content
+                resp.tool_calls = []
+                return resp
+
+        return _Bound()
+
+    def _extract_content(self, response: object) -> str:
+        return response.content
+
+
 class FakeSession:
     """Records (action, handler) registrations like WebSocketSession.register_handler."""
 
@@ -895,7 +925,7 @@ async def test_steer_appends_dm_steer_to_buffer() -> None:
     bridge, registry, _ = _bridge()
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code")
-    conn = registry.register("c-test", None, Role.PLAYER)
+    conn = registry.register("c-dm", None, Role.DM)  # B5-U1: steer is DM-only (route() gate)
     events = await bridge._on_steer(Steer(text="go faster", room_id=rid), registry, conn)
     assert events == []
     flushed = ROOM_MANAGER.flush_buffer(rid)
@@ -907,7 +937,7 @@ async def test_steer_unknown_room_emits_error() -> None:
     bridge, registry, _ = _bridge()
     other = _room()
     ROOM_MANAGER.create_room(other, "code")
-    conn = registry.register("c-test", None, Role.PLAYER)
+    conn = registry.register("c-dm", None, Role.DM)  # B5-U1: steer is DM-only (route() gate)
     events = await bridge._on_steer(Steer(text="x", room_id="no-such-room"), registry, conn)
     assert len(events) == 1
     assert isinstance(events[0], Error)
@@ -921,7 +951,7 @@ async def test_steer_closed_room_emits_error() -> None:
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code")
     ROOM_MANAGER.close_room(rid)
-    conn = registry.register("c-test", None, Role.PLAYER)
+    conn = registry.register("c-dm", None, Role.DM)  # B5-U1: steer is DM-only (route() gate)
     events = await bridge._on_steer(Steer(text="x", room_id=rid), registry, conn)
     assert len(events) == 1
     assert isinstance(events[0], Error)
@@ -932,7 +962,7 @@ async def test_steer_returns_no_events() -> None:
     bridge, registry, _ = _bridge()
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code")
-    conn = registry.register("c-test", None, Role.PLAYER)
+    conn = registry.register("c-dm", None, Role.DM)  # B5-U1: steer is DM-only (route() gate)
     events = await bridge._on_steer(Steer(text="hush", room_id=rid), registry, conn)
     assert events == []
 
@@ -946,11 +976,13 @@ async def test_steer_paused_at_gate_refuses_and_does_not_append() -> None:
     bridge = HostBridge(dispatcher, ROOM_MANAGER, registry, sink)
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code")
-    conn = registry.register("c-test", None, Role.PLAYER)
+    conn = registry.register("c-dm", None, Role.DM)  # B5-U1: steer is DM-only (route() gate)
     events = await bridge._on_steer(Steer(text="veto it", room_id=rid), registry, conn)
     assert len(events) == 1
     assert isinstance(events[0], Error)
     assert ROOM_MANAGER.flush_buffer(rid) == []
+    # B5-U1: the refusal path writes NEITHER delivery -- no slot write either.
+    assert ROOM_MANAGER.take_pending_steer(rid) is None
 
 
 @pytest.mark.asyncio
@@ -959,7 +991,7 @@ async def test_steer_idle_room_appends() -> None:
     assert bridge._dispatcher.run_state == RunState.IDLE
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code")
-    conn = registry.register("c-test", None, Role.PLAYER)
+    conn = registry.register("c-dm", None, Role.DM)  # B5-U1: steer is DM-only (route() gate)
     events = await bridge._on_steer(Steer(text="quiet", room_id=rid), registry, conn)
     assert events == []
     assert ROOM_MANAGER.flush_buffer(rid) == [{"role": "dm_steer", "text": "quiet"}]
@@ -974,9 +1006,67 @@ async def test_steer_emits_no_wire_event_and_bridge_owns_no_seq() -> None:
     assert not hasattr(bridge, "_next_seq")
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code")
-    conn = registry.register("c-test", None, Role.PLAYER)
+    conn = registry.register("c-dm", None, Role.DM)  # B5-U1: steer is DM-only (route() gate)
     events = await bridge._on_steer(Steer(text="ack?", room_id=rid), registry, conn)
     assert events == []
+
+
+@pytest.mark.asyncio
+async def test_steer_writes_pending_slot_alongside_buffer() -> None:
+    """B5-U1: the gate-CLOSED happy path performs BOTH deliveries: the buffer append
+    (shape unchanged, load-bearing for the DEF-1 replay filter) AND the pending-steer
+    slot write folded into dm_instruction at the next run's seed."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_steer(Steer(text="go slower", room_id=rid), registry, conn)
+    assert events == []
+    assert ROOM_MANAGER.flush_buffer(rid) == [{"role": "dm_steer", "text": "go slower"}]
+    assert ROOM_MANAGER.take_pending_steer(rid) == "go slower"
+
+
+@pytest.mark.asyncio
+async def test_steer_then_run_turn_seeds_dm_instruction() -> None:
+    """B5-U1 integration-flavored: a steer taken through the production handler path is
+    folded by the dispatcher seed into the NEXT run's dm_instruction (the model prompt
+    carries "DM instruction: <text>"), and a SECOND run seeds empty (take cleared).
+
+    Lives here rather than in the dispatcher unit file (out of this unit's touch scope):
+    the contract spans bridge handler -> RoomSessionManager slot -> dispatcher
+    _fresh_state, and both ends meet on the shared ROOM_MANAGER singleton. The run uses
+    a real HarnessDispatcher with a narration-only adapter and NO checkpointer (saver
+    None): run_turn seeds via _fresh_state and the graph completes without checkpoints,
+    so the seeded dm_instruction is observed in the messages the adapter receives."""
+    from backend.harness.dispatcher import HarnessDispatcher
+
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    ROOM_MANAGER.transition_phase(rid, Phase.ACTIVE)
+    bridge, registry, _ = _bridge()
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_steer(
+        Steer(text="make it spooky", room_id=rid), registry, conn
+    )
+    assert events == []
+    adapter = _RecordingAdapter(content="The candles gutter out.")
+    disp = HarnessDispatcher(None, adapter, {}, None)
+    try:
+        await disp.run_turn(rid)
+        assert len(adapter.seen_messages) == 1
+        first_prompt = "\n".join(
+            m.get("content", "") for m in adapter.seen_messages[0]
+        )
+        assert "DM instruction: make it spooky" in first_prompt
+        # Second run: the slot was taken (read-and-clear), so the fold seeds empty.
+        await disp.run_turn(rid)
+        assert len(adapter.seen_messages) == 2
+        second_prompt = "\n".join(
+            m.get("content", "") for m in adapter.seen_messages[1]
+        )
+        assert "DM instruction: none" in second_prompt
+    finally:
+        ROOM_MANAGER.close_room(rid)
 
 
 def test_register_wires_steer() -> None:

@@ -674,13 +674,19 @@ class HostBridge:
         return []
 
     async def _on_steer(self, msg: Steer, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
-        # Minimal v1 (request-lifecycle.md section 3.2, "Gate CLOSED" branch): a steer is a
-        # turn_request tagged {role: "dm_steer"} appended to the room buffer. It reaches the
-        # model as recent_chat on the NEXT run_turn; folding it into the dm_instruction channel
-        # is a separate dispatcher change (deferred, flagged).
+        # B5-U1 (request-lifecycle.md section 3.2, "Gate CLOSED" branch): a steer is a
+        # turn_request tagged {role: "dm_steer"} appended to the room buffer AND written
+        # to the room's pending-steer slot (RoomSessionManager.set_pending_steer), which
+        # the dispatcher folds into dm_instruction at the NEXT run_turn's graph seed
+        # (harness.md:179, read-and-clear, last-write-wins). Both deliveries are intended
+        # per spec: a superseded steer still reaches the model as a recent_chat buffer
+        # line (request-lifecycle.md:99 "enqueue it as a turn_request" AND fold, RISK 8).
+        # The DM-role gate lives in route() (wire/dispatch.py); this handler stays
+        # role-free by design.
         # Gate-OPEN steers are NOT interpreted as approvals: Steer carries no approval_id
         # (messages.py) so any decision would hit ALL pending approvals, and veto-vs-edit
-        # intent is unspecified. Refuse loudly instead of silently vetoing.
+        # intent is unspecified. Refuse loudly instead of silently vetoing (the
+        # steer-as-decision path lands in B5-U2; this refusal stays until then).
         room_id = msg.room_id
         try:
             if self._dispatcher.run_state_for(room_id) == RunState.PAUSED_AT_GATE:
@@ -693,6 +699,9 @@ class HostBridge:
                     )
                 ]
             self._room_manager.add_chat(room_id, {"role": "dm_steer", "text": msg.text})
+            # B5-U1: also slot the steer for the next run's dm_instruction fold
+            # (inside the same try: same room, same unknown/closed error vocabulary).
+            self._room_manager.set_pending_steer(room_id, msg.text)
         except RoomNotFoundError:
             return [Error(message=f"unknown room_id: {room_id}")]
         except RoomClosedError:

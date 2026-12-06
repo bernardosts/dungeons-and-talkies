@@ -198,6 +198,10 @@ class HarnessDispatcher:
     def _fresh_state(self, room_id: str) -> dict[str, object]:
         """Seed one turn's initial graph state from the room machine + flushed round lines."""
         session = ROOM_MANAGER.get_room(room_id)
+        # B5-U1: fold a pending DM steer (if any) into this run's dm_instruction.
+        # Read-and-clear: the steer reaches the LLM as the instruction of exactly ONE
+        # run (it also stays a recent_chat buffer line -- both deliveries intended).
+        pending_steer = ROOM_MANAGER.take_pending_steer(room_id)
         return {
             "room_id": room_id,
             "phase": session.phase.value,
@@ -215,7 +219,7 @@ class HarnessDispatcher:
             "encounter": None,
             "recent_chat": ROOM_MANAGER.flush_buffer(room_id),
             "recent_events": [],
-            "dm_instruction": "",
+            "dm_instruction": pending_steer if pending_steer is not None else "",
             "dm_decision": None,
             "done": False,
             "__canceled__": False,

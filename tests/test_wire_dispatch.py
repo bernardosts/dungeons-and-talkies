@@ -101,11 +101,42 @@ def test_chat_routes_to_chat_append_with_room_id() -> None:
 
 def test_steer_routes_to_steer_with_room_id() -> None:
     registry = _registry()
-    result = route(_input(Steer(text="move north", room_id="room-1"), registry))
+    result = route(
+        _input(
+            Steer(text="move north", room_id="room-1"),
+            registry,
+            conn=registry.register("conn-dm", identity="dm", role=Role.DM),
+        )
+    )
 
     assert result.action == DispatchAction.STEER
     assert result.room_id == "room-1"
     assert result.detail is None
+
+
+def test_steer_raises_from_player_conn() -> None:
+    """B5-U1: steer is DM-only; a PLAYER conn is refused at route level with the
+    same vocabulary as cancel/dm_tool_call."""
+    registry = _registry()
+    with pytest.raises(DispatchError) as excinfo:
+        route(
+            _input(
+                Steer(text="move north", room_id="room-1"),
+                registry,
+                conn=registry.register("conn-2", identity="player", role=Role.PLAYER),
+            )
+        )
+
+    assert str(excinfo.value) == "only the DM may steer"
+
+
+def test_steer_raises_when_conn_is_none() -> None:
+    """B5-U1: mirrors cancel's None-conn handling (route raises DispatchError)."""
+    registry = _registry()
+    with pytest.raises(DispatchError) as excinfo:
+        route(_input(Steer(text="move north", room_id="room-1"), registry, conn=None))
+
+    assert str(excinfo.value) == "only the DM may steer"
 
 
 def test_run_turn_routes_when_gate_is_closed() -> None:

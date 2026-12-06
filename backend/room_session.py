@@ -49,6 +49,7 @@ class RoomSessionManager:
     - _lock:     RoomLock                 (per-room single-invocation, 2-3)
     - _thinking: set[str]                 (rooms currently "DM is thinking")
     - _queued:   dict[str, list]          (room_id -> FIFO of queued run_turn tokens)
+    - _pending_steer: dict[str, str]      (room_id -> pending DM steer text, B5-U1)
     - _event_store: EventStore | None    (durable log; None = pure in-memory)
     """
 
@@ -58,6 +59,11 @@ class RoomSessionManager:
         self._lock: RoomLock = RoomLock()
         self._thinking: set[str] = set()
         self._queued: dict[str, list] = {}
+        # B5-U1: per-room pending DM steer slot (context-steer fold). Written by the
+        # host bridge's steer handler; read-and-cleared by the harness dispatcher at
+        # the next run's graph seed (folded into dm_instruction). Ephemeral by design:
+        # never persisted, never replayed.
+        self._pending_steer: dict[str, str] = {}
         self._event_store = event_store
         # No-store fallback seq tracking (B3-U2): room_id -> last assigned seq
         # and room_id -> [(seq, kind)] log, populated ONLY when no EventStore
@@ -239,6 +245,8 @@ class RoomSessionManager:
         self._thinking.discard(room_id)
         self._lock.release(room_id)
         self._buffers[room_id].clear()
+        # B5-U1: a closed room can never run another turn; drop any pending steer.
+        self._pending_steer.pop(room_id, None)
         self._append_event(room_id, "room_closed", {})
 
     # ------------------------------------------------------------------
@@ -262,6 +270,33 @@ class RoomSessionManager:
         self._append_event(
             room_id, "chat_appended", {"turn_request": turn_request}
         )
+
+    # ------------------------------------------------------------------
+    # B5-U1: pending DM steer slot (context-steer fold; last write wins)
+    # ------------------------------------------------------------------
+    def set_pending_steer(self, room_id: str, text: str) -> None:
+        """Store this room's pending DM steer text (last write wins).
+
+        The harness dispatcher reads it (and clears it) at the next run's graph
+        seed, folding it in as ``dm_instruction`` (request-lifecycle.md section
+        3.2: "Last steer wins"). Raise RoomNotFoundError if unknown; RoomClosedError
+        if CLOSED (same vocabulary as add_chat).
+        """
+        session = self._require_room(room_id)
+        if session.is_closed():
+            raise RoomClosedError(f"room {room_id} is closed")
+        self._pending_steer[room_id] = text
+
+    def take_pending_steer(self, room_id: str) -> str | None:
+        """Read-and-clear: return the pending steer text, or None when none is set.
+
+        Raise RoomNotFoundError if unknown. The value is consumed here, so a
+        SECOND run seeds ``dm_instruction`` empty again (per-turn fold; every steer
+        also remains a buffer line in ``recent_chat`` -- both deliveries are
+        intended per spec, see B5 brief RISK 8).
+        """
+        self._require_room(room_id)
+        return self._pending_steer.pop(room_id, None)
 
     def record_steer(self, room_id: str, payload: dict) -> None:
         """Record a steer as a log-only ``steer`` event (no in-memory state

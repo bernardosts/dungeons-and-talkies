@@ -10,6 +10,7 @@ Wire-contract gate rules enforced here:
 
 * ``run_turn`` requires the room's gate to be closed (``registry.has_gate``).
 * ``approval`` requires an open gate.
+* ``steer`` may only be issued by a connection whose role is ``DM``.
 * ``dm_tool_call`` may only be issued by a connection whose role is ``DM``.
 * ``cancel`` may only be issued by a connection whose role is ``DM``.
 * ``session_start`` may only be issued by a connection whose role is ``DM``.
@@ -148,6 +149,8 @@ def route(input: RouteInput) -> RouteResult:
             action=DispatchAction.CHAT_APPEND, room_id=room_id, detail=None
         )
     if mtype == "steer":
+        if conn is None or conn.role != Role.DM:
+            raise DispatchError("only the DM may steer")
         return RouteResult(action=DispatchAction.STEER, room_id=room_id, detail=None)
     if mtype == "run_turn":
         if registry.has_gate(room_id):

@@ -56,6 +56,65 @@ def test_add_chat_closed_room_rejected():
         manager.add_chat("room-1", {"turn": 1})
 
 
+def test_pending_steer_set_take_last_wins_and_clears():
+    """B5-U1 slot semantics: last write wins; take() is read-and-clear (a SECOND
+    take returns None, so the next run seeds dm_instruction empty again)."""
+    manager = RoomSessionManager()
+    manager.create_room("room-1", "inv-1")
+    manager.set_pending_steer("room-1", "first")
+    manager.set_pending_steer("room-1", "second")
+    assert manager.take_pending_steer("room-1") == "second"
+    assert manager.take_pending_steer("room-1") is None
+
+
+def test_pending_steer_is_per_room():
+    manager = RoomSessionManager()
+    manager.create_room("room-1", "inv-1")
+    manager.create_room("room-2", "inv-2")
+    manager.set_pending_steer("room-1", "only room one")
+    assert manager.take_pending_steer("room-2") is None
+    assert manager.take_pending_steer("room-1") == "only room one"
+
+
+def test_pending_steer_unknown_room_raises():
+    """Same error vocabulary as the rest of the class: unknown room -> RoomNotFoundError."""
+    manager = RoomSessionManager()
+    with pytest.raises(RoomNotFoundError):
+        manager.set_pending_steer("nope", "x")
+    with pytest.raises(RoomNotFoundError):
+        manager.take_pending_steer("nope")
+
+
+def test_pending_steer_closed_room_rejected():
+    manager = RoomSessionManager()
+    manager.create_room("room-1", "inv-1")
+    manager.close_room("room-1")
+    with pytest.raises(RoomClosedError):
+        manager.set_pending_steer("room-1", "x")
+
+
+def test_close_room_clears_pending_steer():
+    """A closed room can never run another turn; close drops the pending steer."""
+    manager = RoomSessionManager()
+    manager.create_room("room-1", "inv-1")
+    manager.set_pending_steer("room-1", "x")
+    manager.close_room("room-1")
+    # take() still works on a CLOSED room (room exists) but yields nothing.
+    assert manager.take_pending_steer("room-1") is None
+
+
+def test_pending_steer_is_not_persisted(tmp_path):
+    """The slot is ephemeral: no event kind is appended for it, so a rebuild from
+    the store replays nothing and the fold does not survive a restart."""
+    store = JsonlEventStore(tmp_path)
+    manager = RoomSessionManager(store)
+    manager.create_room("room-1", "inv-1")
+    manager.set_pending_steer("room-1", "secret")
+    assert manager.take_pending_steer("room-1") == "secret"
+    rebuilt = RoomSessionManager(store)
+    assert rebuilt.take_pending_steer("room-1") is None
+
+
 def test_begin_turn_holds_and_thinks():
     manager = RoomSessionManager()
     manager.create_room("room-1", "inv-1")
