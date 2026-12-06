@@ -23,7 +23,26 @@ from backend.wire.session_registry import Role
 
 
 class FakeEngine:
-    """Stand-in engine: a plain object, never entered when injected into the app."""
+    """Stand-in engine: a plain object, never entered when injected into the app.
+
+    U8: now records call_tool calls and answers deterministically so the built wiring path
+    (lifespan -> HostBridge engine) can be exercised end to end. Backward compatible: the
+    no-arg constructor and "plain object when unused" behaviour of earlier tests is unchanged.
+    """
+
+    WORLD_ID = "world-u8"
+    SESSION_ID = "session-u8"
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict | None]] = []
+
+    async def call_tool(self, name: str, arguments: dict | None = None) -> object:
+        self.calls.append((name, arguments))
+        if name == "world.create":
+            return {"world_id": self.WORLD_ID}
+        if name == "session.create":
+            return {"session_id": self.SESSION_ID}
+        return {}
 
 
 class FakeAdapter:
@@ -168,6 +187,85 @@ def test_sse_round_trip_room_create() -> None:
         room = client.app.state.room_mgr.get_room(payload["room_id"])
         assert room.phase == Phase.OPEN
         assert room.invite_code == payload["invite_code"]
+
+
+def test_u8_built_path_room_create_and_session_start_round_trip() -> None:
+    """(U8) Built-path regression: drive the app like a client (SSE stream + /inbound POSTs) so a
+    room.create goes through the REAL wiring message -> route -> registered handler -> bridge ->
+    engine, with NO mocking or swapping of the dispatcher/handler tables. Proves the lifespan
+    actually passes the engine into HostBridge (the fake records world.create / session.create and
+    the room gets a world_id bound -- impossible with the legacy None-engine default), then a
+    session_start flips the room to ACTIVE with the session binding."""
+    from backend.session_state import Phase
+    from backend.wire.messages import from_json
+
+    engine = FakeEngine()
+    app = create_app(engine=engine, saver=InMemorySaver(), adapter=FakeAdapter())
+    conn_id = "conn-u8"
+    with TestClient(app) as client, client.stream("GET", f"/sse/{conn_id}") as sse:
+        assert sse.status_code == 200
+        # Step 1: room.create through the built inbound path; read frames until room_created.
+        post_resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": conn_id},
+            content=b'{"type":"room.create","name":"DM"}',
+        )
+        assert post_resp.status_code == 200
+        # One iterator for BOTH phases: the response body can only be streamed once (a second
+        # sse.iter_text() after consumption raises StreamConsumed), so both read loops share it.
+        stream = sse.iter_text()
+        frame = None
+        for _ in range(50):
+            try:
+                candidate = next(stream)
+            except StopIteration:
+                break
+            if "\"kind\":\"room_created\"" in candidate:
+                frame = candidate
+                break
+        assert frame is not None, "expected the room_created event on the SSE stream"
+        data_line = next(
+            line for line in frame.splitlines() if "\"kind\":\"room_created\"" in line
+        )
+        created = from_json(data_line.split("data: ", 1)[1])
+        assert created.kind == "room_created"
+        room_id = created.payload["room_id"]
+        # The injected fake engine recorded the world.create call: the bridge in the BUILT stack
+        # holds this engine (not the None default), wired by the lifespan.
+        assert ("world.create", {"name": "DM", "description": "DM"}) in engine.calls
+        room = client.app.state.room_mgr.get_room(room_id)
+        assert room.world_id == FakeEngine.WORLD_ID, "room must carry the world binding"
+
+        # Step 2: session_start as the DM (same conn, role DM) through the SAME built path;
+        # keep reading the same stream until session_started arrives.
+        post_resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": conn_id},
+            content=f'{{"type":"session_start","room_id":"{room_id}"}}'.encode("ascii"),
+        )
+        assert post_resp.status_code == 200
+        frame = None
+        for _ in range(50):
+            try:
+                candidate = next(stream)
+            except StopIteration:
+                break
+            if "\"kind\":\"session_started\"" in candidate:
+                frame = candidate
+                break
+        assert frame is not None, "expected the session_started event on the SSE stream"
+        data_line = next(
+            line for line in frame.splitlines() if "\"kind\":\"session_started\"" in line
+        )
+        started = from_json(data_line.split("data: ", 1)[1])
+        assert started.kind == "session_started"
+        assert started.payload["session_id"] == FakeEngine.SESSION_ID
+        assert started.payload["world_id"] == FakeEngine.WORLD_ID
+        # The engine fake recorded session.create with the bound world: the bridge's engine is the
+        # one the lifespan wired, and the handler table is the REAL one (nothing swapped).
+        assert ("session.create", {"world_id": FakeEngine.WORLD_ID}) in engine.calls
+        assert room.phase == Phase.ACTIVE
+        assert room.session_id == FakeEngine.SESSION_ID
 
 
 def test_sse_round_trip_room_join() -> None:

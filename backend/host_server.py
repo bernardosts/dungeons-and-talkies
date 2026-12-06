@@ -246,7 +246,9 @@ def create_app(
         sink = WirePushSink()
         room_manager = RoomSessionManager()
         registry = ConnectionRegistry()
-        bridge = HostBridge(dispatcher, room_manager, registry, sink)
+        # U8 / D1: ROOM_CREATE (world.create) and SESSION_START (session.create) need the engine
+        # handle; pass the same client the dispatcher got (injected fake in tests, spawned in prod).
+        bridge = HostBridge(dispatcher, room_manager, registry, sink, engine=engine_client)
         # HB1: graph-produced output flows host -> sink -> transport through the registered emitter.
         dispatcher.register_emitter(bridge.emit)
 
