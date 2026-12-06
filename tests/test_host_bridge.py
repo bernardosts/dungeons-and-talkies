@@ -100,6 +100,7 @@ def test_register_wires_all_control_actions() -> None:
         DispatchAction.ROOM_LEAVE,
         DispatchAction.SESSION_START,
         DispatchAction.STEER,
+        DispatchAction.DM_TOOL_CALL,
     }
 
 
@@ -843,8 +844,9 @@ def test_register_wires_steer() -> None:
     bridge.register(session)
     assert DispatchAction.STEER in session.handlers
     assert session.handlers[DispatchAction.STEER] == bridge._on_steer
-    # (U7: SESSION_START joined the table, so the count grew from 9 to 10.)
-    assert len(session.handlers) == 10
+    # (U7: SESSION_START joined the table, so the count grew from 9 to 10;
+    # HB3-8: DM_TOOL_CALL joined, so the count is now 11.)
+    assert len(session.handlers) == 11
 
 
 # --------------------------------------------------------------------------- #
@@ -1510,3 +1512,213 @@ def test_register_wires_session_start() -> None:
     bridge.register(session)
     assert DispatchAction.SESSION_START in session.handlers
     assert session.handlers[DispatchAction.SESSION_START] == bridge._on_session_start
+
+
+# --------------------------------------------------------------------------- #
+# HB3-8 (dm_tool_call, request-lifecycle.md section 3.5): DM direct tool calls.
+# Idle-window lock wait (non-blocking poll), direct commit with no self-gate (D4),
+# U6/U7 engine error taxonomy, dm_tool_result success event.
+# --------------------------------------------------------------------------- #
+
+
+def _bridge_with_engine(engine: object) -> tuple[HostBridge, ConnectionRegistry, RoomSessionManager]:
+    """A bridge over a fresh in-memory manager plus an optional engine handle."""
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    manager = RoomSessionManager()
+    bridge = HostBridge(FakeDispatcher(), manager, registry, sink, engine)
+    return bridge, registry, manager
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_call_success_returns_one_dm_tool_result_event() -> None:
+    """Happy path: the fake engine records the (tool, args) call; the handler returns exactly ONE
+    Event of kind dm_tool_result carrying the verbatim result, and the lock is released after."""
+    engine = FakeEngine(result={"character_id": "ch-1", "name": "Aldric"})
+    bridge, registry, manager = _bridge_with_engine(engine)
+    rid = _room()
+    manager.create_room(rid, "code")
+    conn = registry.register("c-dm", None, Role.DM)
+    msg = DmToolCall(tool="character.create", args={"name": "Aldric"}, room_id=rid)
+    events = await bridge._on_dm_tool_call(msg, registry, conn)
+    assert len(events) == 1 and isinstance(events[0], Event)
+    assert events[0].kind == "dm_tool_result"
+    assert events[0].payload == {
+        "tool": "character.create",
+        "result": {"character_id": "ch-1", "name": "Aldric"},
+    }
+    assert engine.calls == [("character.create", {"name": "Aldric"})]
+    assert manager.is_locked(rid) is False
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_call_passes_tool_and_args_verbatim() -> None:
+    """Tool name and args reach the engine EXACTLY as they arrived: nested values preserved,
+    no whitelist filtering, no mutation (no role injection)."""
+    nested = {"npc": {"stats": {"hp": 7, "tags": ["boss", "flying"]}, "flags": {"aggressive": True}}}
+    engine = FakeEngine(result={"ok": True})
+    bridge, registry, manager = _bridge_with_engine(engine)
+    rid = _room()
+    manager.create_room(rid, "code")
+    conn = registry.register("c-dm", None, Role.DM)
+    msg = DmToolCall(tool="scene.spawn_npc", args=nested, room_id=rid)
+    await bridge._on_dm_tool_call(msg, registry, conn)
+    assert len(engine.calls) == 1
+    name, args = engine.calls[0]
+    assert name == "scene.spawn_npc"
+    assert args == nested
+    # The recorded args must be value-equal to the original and NOT carry any injected key.
+    assert "role" not in args
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_call_error_envelope_returns_one_error_and_releases_lock() -> None:
+    """Engine-level error envelope (dict with 'error') -> ONE Error, no dm_tool_result, lock freed."""
+    engine = FakeEngine(result={"error": {"code": "E1", "message": "bad tool"}})
+    bridge, registry, manager = _bridge_with_engine(engine)
+    rid = _room()
+    manager.create_room(rid, "code")
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_dm_tool_call(
+        DmToolCall(tool="character.create", args={}, room_id=rid), registry, conn
+    )
+    assert len(events) == 1 and isinstance(events[0], Error)
+    assert not any(isinstance(e, Event) for e in events)
+    assert manager.is_locked(rid) is False
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_call_engine_error_raises_one_error_and_releases_lock() -> None:
+    """A raised EngineError (transport failure) becomes exactly ONE Error event; lock freed."""
+    engine = FakeEngine(raises=EngineError("transport down"))
+    bridge, registry, manager = _bridge_with_engine(engine)
+    rid = _room()
+    manager.create_room(rid, "code")
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_dm_tool_call(
+        DmToolCall(tool="character.create", args={}, room_id=rid), registry, conn
+    )
+    assert len(events) == 1 and isinstance(events[0], Error)
+    assert manager.is_locked(rid) is False
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_call_arbitrary_exception_propagates_and_releases_lock() -> None:
+    """Fail loud: any exception OTHER than EngineError propagates out of the handler, and the
+    finally block still releases the room lock."""
+    engine = FakeEngine(raises=ValueError("bug in the bridge, not the engine"))
+    bridge, registry, manager = _bridge_with_engine(engine)
+    rid = _room()
+    manager.create_room(rid, "code")
+    conn = registry.register("c-dm", None, Role.DM)
+    with pytest.raises(ValueError):
+        await bridge._on_dm_tool_call(
+            DmToolCall(tool="character.create", args={}, room_id=rid), registry, conn
+        )
+    assert manager.is_locked(rid) is False
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_call_engine_none_returns_one_error() -> None:
+    """No engine configured -> ONE Error, nothing else happens (no lock held afterwards)."""
+    bridge, registry, manager = _bridge_with_engine(None)
+    rid = _room()
+    manager.create_room(rid, "code")
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_dm_tool_call(
+        DmToolCall(tool="character.create", args={}, room_id=rid), registry, conn
+    )
+    assert len(events) == 1 and isinstance(events[0], Error)
+    assert manager.is_locked(rid) is False
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_call_unknown_room_returns_error_without_engine() -> None:
+    """Unknown room -> ONE Error; the engine is never called."""
+    engine = FakeEngine(result={"ok": True})
+    bridge, registry, _ = _bridge_with_engine(engine)
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_dm_tool_call(
+        DmToolCall(tool="character.create", args={}, room_id="room-nope"), registry, conn
+    )
+    assert len(events) == 1 and isinstance(events[0], Error)
+    assert engine.calls == []
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_call_closed_room_returns_error_without_engine() -> None:
+    """CLOSED room -> ONE Error; the engine is never called (close via manager.close_room)."""
+    engine = FakeEngine(result={"ok": True})
+    bridge, registry, manager = _bridge_with_engine(engine)
+    rid = _room()
+    manager.create_room(rid, "code")
+    manager.close_room(rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_dm_tool_call(
+        DmToolCall(tool="character.create", args={}, room_id=rid), registry, conn
+    )
+    assert len(events) == 1 and isinstance(events[0], Error)
+    assert engine.calls == []
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_call_waits_for_lock_then_times_out_with_room_busy(monkeypatch) -> None:
+    """Idle window (spec 3.5 items 1-2): with the lock held (a running turn), the handler WAITS
+    (non-blocking poll) and gives up only after DM_TOOL_LOCK_TIMEOUT_SECONDS with ONE 'room busy'
+    Error; the engine is NOT called."""
+    monkeypatch.setattr("backend.host_bridge.DM_TOOL_LOCK_TIMEOUT_SECONDS", 0.2)
+    engine = FakeEngine(result={"ok": True})
+    bridge, registry, manager = _bridge_with_engine(engine)
+    rid = _room()
+    manager.create_room(rid, "code")
+    conn = registry.register("c-dm", None, Role.DM)
+    # Simulate a running graph turn holding the SAME per-room lock.
+    assert manager._lock.try_acquire(rid, "run_turn") is True
+    try:
+        events = await bridge._on_dm_tool_call(
+            DmToolCall(tool="character.create", args={}, room_id=rid), registry, conn
+        )
+    finally:
+        manager._lock.release(rid)
+    assert len(events) == 1 and isinstance(events[0], Error)
+    assert "busy" in events[0].message
+    assert engine.calls == []
+    assert manager.is_locked(rid) is False
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_call_proceeds_when_lock_frees_mid_wait(monkeypatch) -> None:
+    """Proof the handler WAITS rather than rejecting instantly: a second task releases the lock
+    mid-wait (after 0.1s, inside the 0.2s timeout) and the call then proceeds and succeeds."""
+    monkeypatch.setattr("backend.host_bridge.DM_TOOL_LOCK_TIMEOUT_SECONDS", 0.2)
+    engine = FakeEngine(result={"ok": True})
+    bridge, registry, manager = _bridge_with_engine(engine)
+    rid = _room()
+    manager.create_room(rid, "code")
+    conn = registry.register("c-dm", None, Role.DM)
+    assert manager._lock.try_acquire(rid, "run_turn") is True
+
+    async def release_later() -> None:
+        await asyncio.sleep(0.1)
+        manager._lock.release(rid)
+
+    releaser = asyncio.create_task(release_later())
+    try:
+        events = await bridge._on_dm_tool_call(
+            DmToolCall(tool="character.create", args={}, room_id=rid), registry, conn
+        )
+    finally:
+        await releaser
+    assert len(events) == 1 and isinstance(events[0], Event)
+    assert events[0].kind == "dm_tool_result"
+    assert engine.calls == [("character.create", {})]
+    assert manager.is_locked(rid) is False
+
+
+def test_register_wires_dm_tool_call() -> None:
+    """register() maps DispatchAction.DM_TOOL_CALL to the bridge's _on_dm_tool_call handler."""
+    bridge, _, _ = _bridge()
+    session = FakeSession()
+    bridge.register(session)
+    assert DispatchAction.DM_TOOL_CALL in session.handlers
+    assert session.handlers[DispatchAction.DM_TOOL_CALL] == bridge._on_dm_tool_call

@@ -44,6 +44,7 @@ from backend.room_session import RoomClosedError, RoomNotFoundError, RoomSession
 from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction
 from backend.wire.messages import (
+    DmToolCall,
     Error,
     Event,
     Narration,
@@ -61,6 +62,13 @@ from backend.wire.ws_transport import WirePushSink
 
 # A handler maps (message, registry, sender connection) -> awaitable server events to push. Matches the transport seam.
 Handler = Callable[[WireMessage, ConnectionRegistry, Connection], Awaitable[list[WireMessage]]]
+
+# HB3-8 (dm_tool_call, spec 3.5): the call waits for the per-room lock to free (a running
+# graph turn holds the SAME RoomLock) but must never block the event loop, so the wait is a
+# non-blocking poll (DM_TOOL_LOCK_POLL_SECONDS) bounded by this module-level deadline
+# (monkeypatchable in tests). On timeout the engine is NOT called and one Error is returned.
+DM_TOOL_LOCK_TIMEOUT_SECONDS = 30.0
+DM_TOOL_LOCK_POLL_SECONDS = 0.05
 
 
 class _RegistrableSession(Protocol):
@@ -121,6 +129,7 @@ class HostBridge:
         self._register(session, DispatchAction.APPROVAL, self._on_approval)
         self._register(session, DispatchAction.CANCEL, self._on_cancel)
         self._register(session, DispatchAction.CHAT_APPEND, self._on_chat)
+        self._register(session, DispatchAction.DM_TOOL_CALL, self._on_dm_tool_call)
         self._register(session, DispatchAction.UNKNOWN, self._on_unknown)
 
     def _register(self, session: _RegistrableSession, action: DispatchAction, fn: Handler) -> None:
@@ -371,6 +380,64 @@ class HostBridge:
                         "world_id": room.world_id,
                         "phase": room.phase.value,
                     },
+                )
+            ]
+        finally:
+            self._room_manager._lock.release(room_id)
+
+    async def _on_dm_tool_call(
+        self, msg: DmToolCall, registry: ConnectionRegistry, conn: Connection
+    ) -> list[WireMessage]:
+        # HB3-8 (request-lifecycle.md section 3.5): DM direct tool calls. The DM is the
+        # authority, so the call commits DIRECTLY with no self-gate (D4); players are
+        # excluded upstream (dispatch.py DM-gates the route). Order of guards:
+        # 1. unknown room / CLOSED room -> one Error event each. No phase requirement
+        #    beyond non-closed (OPEN and ACTIVE both allowed; the spec imposes no session
+        #    requirement on DM direct calls).
+        # 2. lock-serialized: a running graph turn holds the SAME per-room RoomLock, so
+        #    WAIT for the lock to free -- but non-blockingly for the event loop: poll
+        #    is_locked with a short sleep, bounded by DM_TOOL_LOCK_TIMEOUT_SECONDS. On
+        #    timeout -> one Error, engine NOT called. The race between the poll and the
+        #    acquire is covered by the same Error path. The lock is released in the
+        #    finally on EVERY exit path.
+        # 3. engine call with the U6/U7 error taxonomy (EngineError / error envelope ->
+        #    one Error event); ANY other exception propagates (fail loud). No tool-name
+        #    whitelist, no args mutation (no role injection: the engine logs its own
+        #    events; attribution is out of scope).
+        # 4. success: ONE Event dm_tool_result with the verbatim result. ASSUMPTION: the
+        #    docs pin no success response contract; kind/payload is this unit's convention.
+        #    Sender-only delivery is automatic via the handler return path.
+        room_id = msg.room_id
+        try:
+            room = self._room_manager.get_room(room_id)
+        except RoomNotFoundError:
+            return [Error(message=f"unknown room: {room_id}")]
+        if room.is_closed():
+            return [Error(message=f"room is closed: {room_id}")]
+        # Non-blocking idle wait: poll the manager's lock view while a turn may hold it.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + DM_TOOL_LOCK_TIMEOUT_SECONDS
+        while self._room_manager.is_locked(room_id):
+            if loop.time() >= deadline:
+                return [Error(message=f"room busy: {room_id}")]
+            await asyncio.sleep(DM_TOOL_LOCK_POLL_SECONDS)
+        if not self._room_manager._lock.try_acquire(room_id, "dm_tool_call"):
+            # Race: the lock was re-taken between the poll and the acquire -> same path.
+            return [Error(message=f"room busy: {room_id}")]
+        try:
+            if self._engine is None:
+                return [Error(message="engine not configured")]
+            try:
+                result = await self._engine.call_tool(msg.tool, msg.args)
+            except EngineError as exc:
+                return [Error(message=f"{msg.tool} failed: {exc}")]
+            if isinstance(result, dict) and "error" in result:
+                return [Error(message=f"{msg.tool} failed: {result['error']}")]
+            return [
+                Event(
+                    seq=self._next_seq(),
+                    kind="dm_tool_result",
+                    payload={"tool": msg.tool, "result": result},
                 )
             ]
         finally:
