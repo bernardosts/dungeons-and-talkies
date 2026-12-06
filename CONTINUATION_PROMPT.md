@@ -72,10 +72,10 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Status: the engine, wire layer, harness loop, CANCEL flow, host/dispatcher, HB2 bootstrap, HB3 room handlers (HB3-1..HB3-6 + HB3-8 + HB3-9 + HB3-10 + S1), B1 session kickoff (U1-U8), and B2 (`dm_tool_call`) are DONE and merged. B1 landed via fast-forward merge of `feature/b1-session-kickoff` and B2 via fast-forward merge of `feature/b2-dm-tool-call` (branches deleted after merge in both cases); master tip is `0605d7f`. See the "B1 session kickoff -- DONE" and "B2 dm_tool_call -- DONE" sections below for details.
+## Status: the engine, wire layer, harness loop, CANCEL flow, host/dispatcher, HB2 bootstrap, HB3 room handlers (HB3-1..HB3-6 + HB3-8 + HB3-9 + HB3-10 + S1), B1 session kickoff (U1-U8), B2 (`dm_tool_call`), and B3 (resume/replay, U1-U3) are DONE and merged. All three landed via fast-forward merges (branches deleted after merge); master tip is `d661877`. See the "B1 session kickoff -- DONE", "B2 dm_tool_call -- DONE", and "B3 resume/replay -- DONE" sections below for details.
 
 The engine (MCP server) is complete (see above). The backend has been built from
-scratch in ordered Units, all merged to `master` (current HEAD `0605d7f`):
+scratch in ordered Units, all merged to `master` (current HEAD `d661877`):
 
 - **Unit 1 (shared helpers)** and **Unit 2 (state machine: room/session/turn-buffer)** - DONE, committed, reviewed.
 - **Unit 3 (wire layer - WebSocket/SSE)** - DONE, committed (U3-1..U3-6), reviewed PASS-WITH-FIXES. Wire layer complete.
@@ -187,19 +187,24 @@ scratch in ordered Units, all merged to `master` (current HEAD `0605d7f`):
   registry gate, so `route()` always raised "approval requires an open gate".
 - **P2 (CRITICAL, FIXED by HB3-9)**: nobody was ever assigned `Role.DM`, so `DM_TOOL_CALL` always raised
   "only the DM may call tools".
-- **P3 (MEDIUM, OPEN)**: `Resume`'s wire field is `seq`, not `last_seq` (`WireValidationError: resume
-  requires a non-null integer 'seq'`). Must be handled in any resume work.
-- **P4 (BLOCKER, OPEN)**: no event store is wired into the host. `backend/wire/replay.py` `EventLog` is
-  unused dead code; `HostBridge._seq` is a single process-global counter that restarts at 1.
-- **P5 (BLOCKER, OPEN)**: `narration` is never persisted. P4+P5 block a real `resume` (HB3-7).
+- **P3 (MEDIUM, FIXED by B3-U3)**: RESOLVED by DECISION, not rename: the wire field stays `seq`
+  (last-seen, EXCLUSIVE). No doc ever pinned `last_seq`; the only concrete schema was the code
+  validation. B3-U3 added the missing `resume` rows to both wire tables documenting the semantics.
+- **P4 (BLOCKER, FIXED by B3)**: event store now wired into the host lifecycle (B3-U1, durable
+  `JsonlEventStore` by default, `DNT_EVENT_ROOT`); `HostBridge._seq`/`_next_seq` REMOVED -- one
+  per-room durable seq space, wire Event.seq == store seq (B3-U2). `backend/wire/replay.py` `EventLog`
+  remains dead code (the store supersedes it; deletion is a cleanup candidate).
+- **P5 (BLOCKER, OPEN)**: `narration` is never persisted. B3's resume is an honest PARTIAL resume
+  (events only, no narration/history); full resume honesty lands with B4.
 
 ### Remaining HB3 + flags
 - **HB3-8 (`dm_tool_call`)**: DONE as B2 (merge `0605d7f`) -- see the "B2 dm_tool_call -- DONE" section below.
-- **HB3-7 (`resume`)**: cannot be built honestly until P4 (event store + replay) and P5 (narration
-  persistence) are resolved; resplit into HB3-7a (event store + replay) / HB3-7b (history snapshot).
+- **HB3-7a (`resume` event replay)**: DONE as B3 (merge `d661877`) -- see the "B3 resume/replay --
+  DONE" section below. **HB3-7b (history snapshot)** remains, as B4, pending P5 (narration persistence).
   Unregistered actions are silently skipped (`host_server.py:99-100`, `ws_transport.py:176-177`).
 - Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code);
-  stale `host_bridge.py:86` seq comment; harness.md:36 world.create reconciliation; HB3-6b steer folding.
+  harness.md:36 world.create reconciliation; HB3-6b steer folding. (The stale `host_bridge.py:86`
+  seq comment flag is CLOSED -- the whole `_seq` mechanism was removed in B3-U2.)
 
 ## What Was Done Just Now
 
@@ -311,7 +316,7 @@ The remaining backend work to carry the DoD:
 |---|---|---|
 | **B1 session kickoff** | **DONE** -- implemented as U1-U8 and merged to `master` (tip `d63454e`, branch deleted after fast-forward merge). See the "B1 session kickoff -- DONE" section below. | Full suite 506 tests (was 448 before B1); every unit independently adversarially reviewed. Accepted costs documented in the completion section. Folds in the harness.md:36 world.create reconciliation flag (via U6, with the RoomCreate description wire field deferred). |
 | **B2 HB3-8 `dm_tool_call`** | **DONE** -- single commit merged to `master` at `0605d7f` (branch `feature/b2-dm-tool-call` deleted after fast-forward merge). See the "B2 dm_tool_call -- DONE" section below. | Full suite **517 tests** (was 506 before B2). Independently adversarially reviewed: verdict **PASS**, 14 break-tests (`/tmp/b2-review.md`, `/tmp/b2_break_test.py` -- `/tmp` ephemeral). |
-| **B3 HB3-7a resume/replay** | event store wired + durable seq (fix P4) + resume handler incl. P3 `seq`-vs-`last_seq` fix. | `replay.py` EventLog dead; `HostBridge._seq` restarts at 1. LARGEST unit with B4. |
+| **B3 HB3-7a resume/replay** | **DONE** -- U1-U3 merged to `master` (tip `d661877`, branch `feature/b3-resume-replay` deleted after fast-forward merge). Fixes P3 + P4. See the "B3 resume/replay -- DONE" section below. | Full suite **546 tests** (was 519 pre-B3 baseline arc: 517 -> 519 (U1) -> 535 (U2) -> 539 (U2 fixes) -> 546 (U3)). Independently adversarially reviewed per unit; U3 review BLOCKED on a real leak (DM steer text replayed to players), fixed and re-verified. |
 | **B4 HB3-7b history** | narration persistence (P5) + `history` snapshot on join. | `History` (messages.py:231) never constructed; cold start / reconnect renders nothing. |
 | **B5 steer completion (HB3-6b)** | dm_instruction folding + DM-role gate + steer-as-gate-decision semantics. | `_on_steer` is minimal-v1 (buffer append only); steer-during-gate is REFUSED, spec wants it consumed as a decision. |
 | **B6 room_status + close** | emit `room_status` on transitions + a room-close trigger/endpoint. | Mapping exists (host_bridge.py:170) but NO producer; no close path. Trivial. |
@@ -378,21 +383,64 @@ Non-blocking reviewer notes, carried as flags:
 3. Non-dict engine results pass through verbatim as `result`.
 4. Role attribution remains engine-side; the backend never injects `role` into tool args.
 
+### B3 resume/replay -- DONE (merged)
+
+Merged to `master` at `d661877` via fast-forward; branch `feature/b3-resume-replay` deleted.
+Three units, each brief -> implement -> independent adversarial review -> coordinator commit:
+
+- **U1 (`1e3b919`) store wiring**: `create_app` gains an injectable `event_store` param; production
+  default is a durable `JsonlEventStore` (DNT_EVENT_ROOT / default root) handed to the
+  `RoomSessionManager`; all test call sites hermetic via tmp-rooted stores. Review PASS.
+- **U2 (`9b7c1b1`) seq unification**: ONE per-room durable seq space. `HostBridge._seq`/`_next_seq`
+  REMOVED (kills the restarts-at-1 defect and closes **P4**). Manager gains
+  `record_event(room_id, kind, payload) -> int` (sole store writer; unknown room -> RoomNotFoundError,
+  CLOSED -> RoomClosedError) and `last_seq_for(room_id, kind)`; no-op fold arms added for the
+  wire-only kinds (`turn_complete`, `dm_tool_result`, `room_joined`, `room_left`). All 7 bridge
+  emission sites rewired persist-before-emit; wire Event.seq == store seq. D5 idempotent
+  session_started echo reuses the ORIGINAL store seq. Review PASS, 19 break-tests.
+- **U2 follow-up (`97c9213`)** closed three latent reviewer defects: `emit()` refuses kinds with no
+  fold arm (fail loud before any store write -- a kindless line would brick every rebuild);
+  `room.leave` in a CLOSED room unbinds cleanly instead of raising (harness.md section 12);
+  `_build_event` requires explicit `seq`.
+- **U3 (`d661877`) resume handler**: `_on_resume` replays `store.replay(room_id, msg.seq + 1)`
+  (exclusive last-seen semantics) to the resuming connection only -- sender-only via the transport
+  push path, no fan-out. Unknown room -> one Error; CLOSED rooms MAY resume (read-only, `room_closed`
+  included); storeless manager -> one Error (interim `manager._event_store` private-attr read,
+  matching the existing `manager._lock` precedent). Replay EXCLUDES DM steer lines (kind `steer`
+  AND `chat_appended` with `role: dm_steer` at top level or nested in `turn_request` -- production
+  steers persist as `chat_appended` via `add_chat`; `record_steer` has no production caller) and
+  connection-lifecycle kinds (`room_joined`, `room_left`). Registration 11 -> **12 actions**.
+  Closes **P3** by DECISION: field stays `seq`; both doc tables gained the `resume` row.
+
+U3 review verdict was **BLOCK** on DEF-1 (DM steer text leaked into replay because the `steer`
+kind exclusion was dead in production) -- fixed with the payload-level filter, the leak probe in the
+reviewer's break-tests flipped as expected (`.venv/bin/python -m pytest /tmp/b3-u3_break_test.py -q`
+-> 1 failed = the leak probe, 8 passed), full suite 546 green, then merged.
+
+B3 coordinator decisions (recorded for future units):
+- Replay is sender-only; `dm_tool_result` IS persisted and IS replayed to the resuming connection
+  (privacy caveat accepted -- resolve before wire-freeze if it matters).
+- B3's resume is an honest PARTIAL resume: events only, no narration/history (B4 / P5).
+- `backend/wire/replay.py` `EventLog` is confirmed dead code superseded by the store; deletion is a
+  cleanup candidate, not a blocker.
+- `last_seq_for` in store mode replays the room log per call (O(n) + file re-read); fine for MVP,
+  revisit in B4 if history grows.
+
 ## Next Session Focus (NEXT SESSION)
 
 **Strategy: BACKEND-FIRST (locked -- see the Strategy decision under Architecture above).** The
 frontend is DEFERRED until the backend is 100% ready. The next work is the backend units that carry the
 DoD (B1-B7 above), NOT the frontend.
 
-**HB3-1..HB3-6 + HB3-8 + HB3-9 + HB3-10 + S1, B1 (U1-U8), and B2 are DONE and merged.** Preflight
-**P1 and P2 are FIXED**; **P3 remains OPEN**; **P4 is PARTIALLY closed by B1** (durable per-room EventStore exists, but
-wire Event seq still comes from `HostBridge._next_seq()` -- revisit in a later unit, likely B3);
-**P5 remains OPEN** (folds into B4).
+**HB3-1..HB3-6 + HB3-8 + HB3-9 + HB3-10 + S1, B1 (U1-U8), B2, and B3 (U1-U3) are DONE and merged.**
+Preflight **P1-P4 are FIXED**; **P5 remains OPEN** (narration persistence, folds into B4).
 
 **Next immediate step:** read the backlog table above and pick the next unit per the recommended order --
-that is **B3 (HB3-7a resume/replay)**: event store wired + durable seq (fixing preflight **P4**) +
-resume handler incl. the P3 `seq`-vs-`last_seq` fix; flagged as the largest unit together with B4.
-Environment: `.venv/bin/python` (517-test baseline), `.venv/bin/ruff`, ASCII-only
+that is **B4 (HB3-7b history)**: narration persistence (fixing preflight **P5**) + a `history` snapshot
+on join/reconnect (`History` wire message exists at `backend/wire/messages.py:231` but is never
+constructed; a cold client currently renders nothing). B4 makes resume fully honest. It likely needs
+the same design pass B3 got (what goes in the snapshot, which kinds, dedupe against resume replay).
+Environment: `.venv/bin/python` (546-test baseline), `.venv/bin/ruff`, ASCII-only
 hard, co-author convention per AGENTS.md (`-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)", no
 `--trailer`, `</dev/null>`). Workflow per unit: brief -> implement -> independent adversarial review ->
 commit on PASS.
@@ -413,9 +461,8 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `0605d7f` (B2: dm_tool_call handler -- lock-serialized DM direct
-  tool calls). `master` is at `0605d7f`. Recent history: `0605d7f` (B2), `54f8f17` (docs: B1 DONE),
-  `d63454e` (B1 U8), `c34bc73` (U7), `5ab7cc5` (U6), `093aa75` (U5), `8642d95` (U4), `dd5cf41` (U3),
-  `6567600` (U2), `e543938` (U1).
+- Latest commit at time of handoff: `d661877` (B3 U3: resume handler). `master` is at `d661877`.
+  Recent history: `d661877` (B3 U3), `97c9213` (B3 U2 follow-up), `9b7c1b1` (B3 U2), `1e3b919`
+  (B3 U1), `e885c27` (docs: B2 DONE), `0605d7f` (B2), `54f8f17` (docs: B1 DONE).
   `master` is ahead of `origin/master` (NOT pushed). Working tree clean except this CONTINUATION_PROMPT.md
   update.
