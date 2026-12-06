@@ -18,7 +18,7 @@ import pytest
 from backend.engine_client import EngineError
 from backend.event_store import JsonlEventStore
 from backend.harness.cancel import ROOM_MANAGER, RunState
-from backend.host_bridge import HostBridge
+from backend.host_bridge import NARRATION_HISTORY_TAIL, HostBridge
 from backend.room_session import RoomClosedError, RoomNotFoundError, RoomSessionManager
 from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction, DispatchError, RouteInput, route
@@ -29,6 +29,7 @@ from backend.wire.messages import (
     DmToolCall,
     Error,
     Event,
+    History,
     Narration,
     PendingApproval,
     Resume,
@@ -629,9 +630,10 @@ async def test_room_join_by_invite_code_binds_and_responds() -> None:
     code = uuid.uuid4().hex[:8]
     ROOM_MANAGER.create_room(rid, code)
     conn = registry.register("c-test", None, Role.PLAYER)
-    events = await bridge._on_room_join(RoomJoin(name="P1", invite_code=code), registry, conn)
-    assert len(events) == 1
-    event = events[0]
+    result = await bridge._on_room_join(RoomJoin(name="P1", invite_code=code), registry, conn)
+    assert len(result) == 2  # B4-U2: [History, Event(room_joined)]
+    assert isinstance(result[0], History)
+    event = result[1]
     assert isinstance(event, Event)
     assert event.kind == "room_joined"
     assert set(event.payload.keys()) == {"room_id"}
@@ -652,9 +654,10 @@ async def test_room_join_by_explicit_room_id() -> None:
     code = uuid.uuid4().hex[:8]
     ROOM_MANAGER.create_room(rid, code)
     conn = registry.register("c-test", None, Role.PLAYER)
-    events = await bridge._on_room_join(RoomJoin(name="P1", invite_code=code, room_id=rid), registry, conn)
-    assert len(events) == 1
-    event = events[0]
+    result = await bridge._on_room_join(RoomJoin(name="P1", invite_code=code, room_id=rid), registry, conn)
+    assert len(result) == 2  # B4-U2: [History, Event(room_joined)]
+    assert isinstance(result[0], History)
+    event = result[1]
     assert isinstance(event, Event)
     assert event.kind == "room_joined"
     assert set(event.payload.keys()) == {"room_id"}
@@ -715,7 +718,8 @@ async def test_room_join_event_roundtrips() -> None:
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code")
     conn = registry.register("c-test", None, Role.PLAYER)
-    event = (await bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, conn))[0]
+    # B4-U2: index 1 -- the join response is [History, Event(room_joined)].
+    event = (await bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, conn))[1]
     assert isinstance(event, Event)
     reparsed = from_json(event.to_json())  # must not raise WireValidationError
     assert reparsed.kind == "room_joined"
@@ -732,12 +736,13 @@ async def test_room_join_wire_seq_equals_room_joined_store_seq(tmp_path) -> None
     rid = _room()
     manager.create_room(rid, "code")
     conn = registry.register("c-test", None, Role.PLAYER)
-    first = (await bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, conn))[0]
+    # B4-U2: index 1 -- the join response is [History, Event(room_joined)].
+    first = (await bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, conn))[1]
     assert isinstance(first, Event)
     joined = [e.seq for e in list(store.replay(rid)) if e.kind == "room_joined"]
     assert joined == [3]
     assert first.seq == 3
-    second = (await bridge._on_room_join(RoomJoin(name="P2", invite_code="code"), registry, conn))[0]
+    second = (await bridge._on_room_join(RoomJoin(name="P2", invite_code="code"), registry, conn))[1]
     assert isinstance(second, Event)
     joined = [e.seq for e in list(store.replay(rid)) if e.kind == "room_joined"]
     assert joined == [3, 5]
@@ -1023,7 +1028,7 @@ async def test_room_join_does_not_demote_creator_dm() -> None:
     room_id = created.payload["room_id"]
     invite_code = created.payload["invite_code"]
     events = await bridge._on_room_join(RoomJoin(name="DMName", invite_code=invite_code), registry, conn)
-    assert events[0].kind == "room_joined"
+    assert events[1].kind == "room_joined"  # B4-U2: index 1 (index 0 is History)
     assert registry.role("c-creator") == Role.DM
     assert registry.get("c-creator").identity == "DMName"
     # mark_pending recorded the name (pending = no character bound yet).
@@ -1056,9 +1061,10 @@ async def test_dm_stays_dm_after_leave_and_rejoin() -> None:
     left = (await bridge._on_room_leave(RoomLeave(room_id=room_id), registry, conn))[0]
     assert left.kind == "room_left"
     assert registry.get("c-creator").room_id is None
+    # B4-U2: index 1 -- the join response is [History, Event(room_joined)].
     joined = (await bridge._on_room_join(
         RoomJoin(name="DMName", invite_code=invite_code), registry, conn
-    ))[0]
+    ))[1]
     assert joined.kind == "room_joined"
     assert registry.role("c-creator") == Role.DM
     assert any(c.conn_id == "c-creator" for c in registry.lookup_by_room(room_id))
@@ -2322,3 +2328,147 @@ async def test_resume_never_replays_production_dm_steer(tmp_path) -> None:
         role = e.payload.get("role") if isinstance(e.payload, dict) else None
         assert role != "dm_steer"
         assert not (isinstance(tr, dict) and tr.get("role") == "dm_steer")
+
+
+# --------------------------------------------------------------------------- #
+# B4-U2: History snapshot on join (JOIN only; resume stays event-only)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_room_join_returns_history_then_room_joined(tmp_path) -> None:
+    """B4-U2: a successful join returns EXACTLY [History, Event(room_joined)] in
+    that order. History.narration carries the stored narration texts in seq
+    order (chat lines are NOT history -- History has no chat field), roster
+    mirrors the membership map, encounter is the {} placeholder (B7), and the
+    room_joined Event carries the highest store seq (the client's resume
+    anchor -- History itself has no seq)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")  # seq 1: room_created
+    manager.record_event(rid, "narration", {"text": "line one", "speaker": None})  # 2
+    manager.record_event(rid, "narration", {"text": "line two", "speaker": None})  # 3
+    manager.record_event(rid, "narration", {"text": "line three", "speaker": None})  # 4
+    manager.add_chat(rid, {"role": "player", "text": "hello"})  # 5: chat_appended
+    conn = registry.register("c-test", None, Role.PLAYER)
+    result = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn
+    )
+    assert len(result) == 2
+    history, joined = result
+    assert isinstance(history, History)
+    assert isinstance(joined, Event)
+    assert joined.kind == "room_joined"
+    assert history.narration == ["line one", "line two", "line three"]
+    # The joiner is marked pending BEFORE the snapshot is built: roster is the
+    # membership map with the newcomer's None character_id.
+    assert history.roster == {"P1": None}
+    assert history.encounter == {}
+    # Ordering proof: room_joined's seq is the highest store seq after the join.
+    assert joined.seq == max(e.seq for e in store.replay(rid))
+
+
+@pytest.mark.asyncio
+async def test_room_join_history_tail_is_bounded(tmp_path, monkeypatch) -> None:
+    """B4-U2: History carries at most NARRATION_HISTORY_TAIL narration lines --
+    the MOST RECENT ones, in seq order (monkeypatched bound: 5 of 8 lines)."""
+    monkeypatch.setattr("backend.host_bridge.NARRATION_HISTORY_TAIL", 5)
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")
+    for i in range(8):
+        manager.record_event(rid, "narration", {"text": f"line {i}", "speaker": None})
+    conn = registry.register("c-test", None, Role.PLAYER)
+    result = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn
+    )
+    assert isinstance(result[0], History)
+    assert result[0].narration == [f"line {i}" for i in range(3, 8)]
+
+
+@pytest.mark.asyncio
+async def test_room_join_history_tail_default_bound_is_100(tmp_path) -> None:
+    """B4-U2 default pin: NARRATION_HISTORY_TAIL is 100 and a 150-line log
+    yields exactly the LAST 100 narration texts in seq order."""
+    assert NARRATION_HISTORY_TAIL == 100
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")
+    for i in range(150):
+        manager.record_event(rid, "narration", {"text": f"line {i}", "speaker": None})
+    conn = registry.register("c-test", None, Role.PLAYER)
+    result = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn
+    )
+    assert isinstance(result[0], History)
+    assert result[0].narration == [f"line {i}" for i in range(50, 150)]
+
+
+@pytest.mark.asyncio
+async def test_room_join_empty_history_roundtrips(tmp_path) -> None:
+    """RISK 2 trap test: a room with NO narration yields History(narration=[]).
+    to_json must KEEP the empty list (only None-valued fields are stripped) and
+    from_json's non-null trio validation must pass -- a None fill here would
+    serialize to a frame that fails its own validation."""
+    from backend.wire.messages import from_json
+
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")  # room_created only, zero narration events
+    conn = registry.register("c-test", None, Role.PLAYER)
+    result = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn
+    )
+    history = result[0]
+    assert isinstance(history, History)
+    assert history.narration == []
+    reparsed = from_json(history.to_json())  # must not raise WireValidationError
+    assert isinstance(reparsed, History)
+    assert reparsed.narration == []
+    assert reparsed.roster == history.roster
+    assert reparsed.encounter == {}
+
+
+@pytest.mark.asyncio
+async def test_room_join_history_roster_includes_pending_and_is_not_aliased(
+    tmp_path,
+) -> None:
+    """B4-U2: roster mirrors members() (identity -> character_id or None,
+    pending included) and is a plain COPY: mutating the returned roster dict
+    does not touch the live room state."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")
+    manager.set_character(rid, "DM", "char-dm")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    result = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn
+    )
+    history = result[0]
+    assert isinstance(history, History)
+    assert history.roster == {"DM": "char-dm", "P1": None}
+    history.roster["HACKER"] = "char-x"
+    history.roster.pop("P1")
+    assert manager.get_room(rid).members() == {"DM": "char-dm", "P1": None}
+
+
+@pytest.mark.asyncio
+async def test_resume_returns_events_only_never_history(tmp_path) -> None:
+    """B4-U2: History rides JOIN only; resume stays event-only -- every message
+    in the resume return list is a wire Event, never a History (refactor of the
+    B3-U3 interim store read must not change the resume contract)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")  # seq 1
+    manager.record_event(rid, "narration", {"text": "once", "speaker": None})  # 2
+    conn = registry.register("c-test", None, Role.PLAYER)
+    replayed = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
+    assert all(isinstance(e, Event) for e in replayed)
+    assert not any(isinstance(e, History) for e in replayed)
+    assert [e.kind for e in replayed] == ["room_created", "narration"]

@@ -306,9 +306,13 @@ def test_sse_round_trip_room_join() -> None:
             )
             assert post_resp.status_code == 200
             frame_a = None
+            # B4-U2: iterate ONCE -- iter_text() returns a fresh iterator each call, and a
+            # second call on the consumed stream raises httpx StreamConsumed. The loop used
+            # to break on the first frame by luck; B4-U2 made join emit [History, room_joined].
+            text_a = sse_a.iter_text()
             for _ in range(50):
                 try:
-                    candidate = next(sse_a.iter_text())
+                    candidate = next(text_a)
                 except StopIteration:
                     break
                 if "\"kind\":\"room_created\"" in candidate:
@@ -346,9 +350,13 @@ def test_sse_round_trip_room_join() -> None:
 
             # Step 2 (cont.): read frames until the room_joined event arrives on conn-B's stream.
             frame_b = None
+            # B4-U2: iterate ONCE (same StreamConsumed trap as conn-A above); the join
+            # response now carries [History, Event(room_joined)], so the loop really does
+            # iterate more than once.
+            text_b = sse_b.iter_text()
             for _ in range(50):
                 try:
-                    candidate = next(sse_b.iter_text())
+                    candidate = next(text_b)
                 except StopIteration:
                     break
                 if "\"kind\":\"room_joined\"" in candidate:

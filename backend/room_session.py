@@ -295,6 +295,33 @@ class RoomSessionManager:
             raise RoomClosedError(f"room {room_id} is closed")
         return self._append_event(room_id, kind, payload)
 
+    def replay_events(self, room_id: str, start_from_seq: int = 0) -> list[Event]:
+        """Replay the room's durable log in seq order (B4-U2, public accessor).
+
+        Ends the HostBridge interim of reading ``manager._event_store`` directly
+        (the B3-U3 store read path). Thin delegation to the configured
+        EventStore, mirroring EventStore.replay semantics: events come back
+        ordered strictly by seq, ``start_from_seq`` is INCLUSIVE-FROM, and an
+        unknown room simply yields [] (the store has no per-room state to fail
+        on). A storeless manager has NO replayable log -- its in-memory kind
+        log (``_mem_kinds``) carries (seq, kind) pairs only, no payloads -- so
+        this returns []. Callers that must distinguish "no store" from "empty
+        log" use :meth:`has_event_store` (the HostBridge resume guard does).
+        """
+        if self._event_store is None:
+            return []
+        return list(self._event_store.replay(room_id, start_from_seq=start_from_seq))
+
+    def has_event_store(self) -> bool:
+        """True iff a durable EventStore is configured (B4-U2).
+
+        Public view over the private ``_event_store`` attribute so the HostBridge
+        can refuse resume on a storeless manager WITHOUT reaching into private
+        state (the replay_events [] return cannot distinguish "no store" from
+        "empty log" on its own).
+        """
+        return self._event_store is not None
+
     def last_seq_for(self, room_id: str, kind: str) -> int:
         """Return the seq of the LATEST event of ``kind`` for this room.
 

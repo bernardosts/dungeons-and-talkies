@@ -11,7 +11,8 @@ What this unit covers (control path, harness-independent):
 
 - ROOM_CREATE-> create an OPEN room and return room_id + invite_code to the creator.
 - ROOM_JOIN  -> resolve the room (room_id-first, then invite_code), register the joiner's
-                identity, bind the connection to the room, and return a room_joined event.
+                identity, bind the connection to the room, and return the History snapshot
+                followed by the room_joined event (B4-U2: [History, Event(room_joined)]).
 - RESUME     -> replay the room's durable log after the last-seen wire seq (exclusive),
                 excluding log-only and connection-lifecycle kinds, to the sender only.
 - SESSION_START -> per-room lock + engine session.create + start_session flip (OPEN -> ACTIVE)
@@ -49,6 +50,7 @@ from backend.wire.messages import (
     DmToolCall,
     Error,
     Event,
+    History,
     Narration,
     PendingApproval,
     Resume,
@@ -91,6 +93,12 @@ def _is_dm_steer_chat(kind: str, payload: object) -> bool:
 # (monkeypatchable in tests). On timeout the engine is NOT called and one Error is returned.
 DM_TOOL_LOCK_TIMEOUT_SECONDS = 30.0
 DM_TOOL_LOCK_POLL_SECONDS = 0.05
+
+# B4-U2: tail bound for the join-time History snapshot -- History.narration carries
+# at MOST the NARRATION_HISTORY_TAIL most recent stored "narration" lines (in seq
+# order); older lines are dropped from the snapshot (they remain in the durable
+# log). Module constant, monkeypatchable in tests.
+NARRATION_HISTORY_TAIL = 100
 
 # B3-U2 follow-up (D1): the ONLY event kinds emit("event", ...) may persist through
 # RoomSessionManager.record_event. This must stay in sync with the wire-only no-op fold
@@ -396,12 +404,41 @@ class HostBridge:
         seq = self._room_manager.record_event(
             room.room_id, "room_joined", {"room_id": room.room_id}
         )
+        # B4-U2 (Q3): the History snapshot rides the join response BEFORE the
+        # room_joined Event -- the client renders the room from History, then
+        # anchors its resume seq on room_joined (History itself carries no seq).
+        # Fill rules:
+        # - narration = the "text" of stored "narration" events in seq order,
+        #   tail-bounded to NARRATION_HISTORY_TAIL (the replay filter drops every
+        #   other kind, including the room_joined just appended and chat lines --
+        #   History has no chat field).
+        # - roster = the membership map (identity -> character_id-or-None;
+        #   members() already returns a copy, dict() re-copies defensively so the
+        #   wire frame can never alias live state).
+        # - encounter = {} placeholder (real encounter data is B7).
+        # All three fields are NON-NULL BY CONSTRUCTION (RISK 2: to_json strips
+        # None fields but from_json rejects them -- [] and {} survive the
+        # round-trip, None would not).
+        # Storeless manager (RISK 7): replay_events returns [] (the in-memory kind
+        # log carries no payloads), so narration is silently empty; the
+        # host_server wiring always configures a store.
+        narration = [
+            ev.payload.get("text", "")
+            for ev in self._room_manager.replay_events(room.room_id)
+            if ev.kind == "narration" and isinstance(ev.payload, dict)
+        ]
+        history = History(
+            narration=narration[-NARRATION_HISTORY_TAIL:],
+            roster=dict(room.members()),
+            encounter={},
+        )
         return [
+            history,
             Event(
                 seq=seq,
                 kind="room_joined",
                 payload={"room_id": room.room_id},
-            )
+            ),
         ]
 
     async def _on_room_leave(
@@ -679,14 +716,14 @@ class HostBridge:
         #   and resume is a read; the room_closed event (the room's final log entry)
         #   IS part of the replay. No error for closed rooms.
         #
-        # Store read path (EXPLICIT INTERIM): RoomSessionManager exposes no public
-        # replay accessor and room_session.py is out of scope for this unit, so the
-        # handler reaches into manager._event_store directly -- matching the existing
-        # manager._lock precedent in _on_session_start / _on_dm_tool_call. Replace
-        # with a public manager accessor when one is added. A storeless manager
-        # (in-memory fallback) has no replayable log (its in-memory kind log carries
-        # no payloads), so resume is refused with one Error; the host_server wiring
-        # (B3-U1) always configures a store.
+        # Store read path (B4-U2: the interim is ENDED): replay goes through the
+        # public manager accessor RoomSessionManager.replay_events (thin delegation
+        # to the EventStore, mirroring its inclusive-from replay semantics) -- no
+        # more private _event_store reach-in for the replay itself. A storeless
+        # manager (in-memory fallback) still has no replayable log (its in-memory
+        # kind log carries no payloads), so resume is still refused with one Error;
+        # that guard now uses the public has_event_store() view. The host_server
+        # wiring (B3-U1) always configures a store.
         #
         # Replay exclusions (B3-U3 ruling + DEF-1 fix): kind "steer" (log-only;
         # kept for the day record_steer gains a production caller) and the
@@ -711,8 +748,7 @@ class HostBridge:
         room_id = msg.room_id
         if not self._room_manager.has_room(room_id):
             return [Error(message=f"unknown room: {room_id}")]
-        store = self._room_manager._event_store  # interim, see above
-        if store is None:
+        if not self._room_manager.has_event_store():
             return [
                 Error(
                     message=f"resume unavailable: room {room_id} has no event store"
@@ -720,7 +756,7 @@ class HostBridge:
             ]
         excluded = {"steer", "room_joined", "room_left"}
         replayed: list[WireMessage] = []
-        for ev in store.replay(room_id, start_from_seq=msg.seq + 1):
+        for ev in self._room_manager.replay_events(room_id, start_from_seq=msg.seq + 1):
             if ev.kind in excluded:
                 continue
             if _is_dm_steer_chat(ev.kind, ev.payload):
