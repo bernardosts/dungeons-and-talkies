@@ -968,20 +968,81 @@ async def test_steer_returns_no_events() -> None:
 
 
 @pytest.mark.asyncio
-async def test_steer_paused_at_gate_refuses_and_does_not_append() -> None:
+async def test_steer_at_open_gate_becomes_decline_decision() -> None:
+    """B5-U2 (flipped from the B5-U1 refusal test): a steer at an OPEN gate is consumed
+    as a decision, never refused. Rulings: (1) no intent classification -- the steer
+    ALWAYS maps to the veto read {"action": "decline", "approval_id": None} (edit intent
+    is not supported, wire-freeze revisit item); (2) approval_id None decides ALL pending
+    approvals (apply_dm_decision semantics, turn_graph.py -- the None-id-to-all-pendings
+    match itself is graph-level and covered in the turn_graph unit tests, out of this
+    unit's touch scope, so the bridge seam asserts the None-id decision is delivered).
+    Gate detection keys on the REGISTRY gate, NOT run_state: this test deliberately keeps
+    run_state IDLE while the gate is open, so a run_state-keyed check would take the
+    wrong branch. No buffer append, no slot write, zero wire frames (RISK 9)."""
     registry = ConnectionRegistry()
     sink = WirePushSink()
     dispatcher = FakeDispatcher()
-    dispatcher.run_state = RunState.PAUSED_AT_GATE
+    dispatcher.run_state = RunState.IDLE  # registry gate, not run_state, decides
     bridge = HostBridge(dispatcher, ROOM_MANAGER, registry, sink)
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code")
+    registry.open_gate(rid)  # the pending_approval emit would have opened it
     conn = registry.register("c-dm", None, Role.DM)  # B5-U1: steer is DM-only (route() gate)
     events = await bridge._on_steer(Steer(text="veto it", room_id=rid), registry, conn)
-    assert len(events) == 1
-    assert isinstance(events[0], Error)
+    assert events == []
+    assert dispatcher.decisions == [(rid, {"action": "decline", "approval_id": None})]
+    # The decision branch performs NEITHER context delivery.
     assert ROOM_MANAGER.flush_buffer(rid) == []
-    # B5-U1: the refusal path writes NEITHER delivery -- no slot write either.
+    assert ROOM_MANAGER.take_pending_steer(rid) is None
+
+
+@pytest.mark.asyncio
+async def test_steer_paused_at_gate_state_but_gate_closed_folds_as_context() -> None:
+    """B5-U2 / ruling 3 + RISK 3: gate_resolved is emitted while run_state is still
+    PAUSED_AT_GATE (the RUNNING reset comes after, dispatcher.py), and the reaper race
+    closes the gate the same way. A steer keyed on run_state would misclassify in that
+    window; keying on the registry gate makes it fall through to the CONTEXT path
+    (buffer + slot) instead of being dropped or wrongly turned into a decision."""
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    dispatcher = FakeDispatcher()
+    dispatcher.run_state = RunState.PAUSED_AT_GATE  # stale: gate already resolved
+    bridge = HostBridge(dispatcher, ROOM_MANAGER, registry, sink)
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_steer(Steer(text="still steering", room_id=rid), registry, conn)
+    assert events == []
+    assert dispatcher.decisions == []  # no gate -> no decision
+    assert ROOM_MANAGER.flush_buffer(rid) == [{"role": "dm_steer", "text": "still steering"}]
+    assert ROOM_MANAGER.take_pending_steer(rid) == "still steering"
+
+
+@pytest.mark.asyncio
+async def test_steer_with_resolved_waiter_is_noop_not_resurrect() -> None:
+    """B5-U2 / ruling 4 + RISK 1 (cancel race): gate open, but the decision waiter is
+    ALREADY resolved (handle_cancel marks the turn aborted and resolves the waiter with
+    decline BEFORE releasing, and the future stays in _decision_waiters until the parked
+    coroutine wakes). The steer's set_room_decision must be a NO-OP via the done() guard:
+    no crash, no override of the decline result, no resurrect, no buffer/slot write."""
+    from backend.harness.dispatcher import HarnessDispatcher
+
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    disp = HarnessDispatcher(None, _RecordingAdapter(), {}, None)
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    # Mirror the cancel-resolved waiter: done future still parked in the dict.
+    waiter = asyncio.get_running_loop().create_future()
+    waiter.set_result({"action": "decline", "approval_id": None})
+    disp._decision_waiters[rid] = waiter
+    registry.open_gate(rid)
+    bridge = HostBridge(disp, ROOM_MANAGER, registry, sink)
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_steer(Steer(text="too late", room_id=rid), registry, conn)
+    assert events == []  # zero wire frames, no error
+    assert waiter.done() and waiter.result() == {"action": "decline", "approval_id": None}
+    assert ROOM_MANAGER.flush_buffer(rid) == []
     assert ROOM_MANAGER.take_pending_steer(rid) is None
 
 

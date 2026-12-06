@@ -41,7 +41,6 @@ from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from backend.engine_client import EngineClient, EngineError
-from backend.harness.cancel import RunState
 from backend.harness.dispatcher import HarnessDispatcher
 from backend.room_session import RoomClosedError, RoomNotFoundError, RoomSessionManager
 from backend.session_state import Phase
@@ -674,30 +673,42 @@ class HostBridge:
         return []
 
     async def _on_steer(self, msg: Steer, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
-        # B5-U1 (request-lifecycle.md section 3.2, "Gate CLOSED" branch): a steer is a
-        # turn_request tagged {role: "dm_steer"} appended to the room buffer AND written
-        # to the room's pending-steer slot (RoomSessionManager.set_pending_steer), which
-        # the dispatcher folds into dm_instruction at the NEXT run_turn's graph seed
-        # (harness.md:179, read-and-clear, last-write-wins). Both deliveries are intended
-        # per spec: a superseded steer still reaches the model as a recent_chat buffer
-        # line (request-lifecycle.md:99 "enqueue it as a turn_request" AND fold, RISK 8).
+        # B5-U2 (harness.md section 9, request-lifecycle.md section 3.2): steer at an OPEN
+        # gate is consumed as a DECISION on the pending approval. COORDINATOR RULINGS:
+        # (1) intent classification is NOT built -- a steer at a gate ALWAYS maps to the
+        # veto read {"action": "decline", "approval_id": None}; edit intent is not
+        # supported (wire-freeze revisit item). (2) approval_id None decides ALL pending
+        # approvals (apply_dm_decision semantics, turn_graph.py), matching how the reaper
+        # and the cancel path decline. No new wire fields: the steer stays text-only.
+        # Gate-open detection keys on the REGISTRY gate (has_gate), NOT run_state:
+        # gate_resolved is emitted while run_state is still PAUSED_AT_GATE and the
+        # RUNNING reset comes after (dispatcher.py), so a run_state-keyed check would
+        # misclassify in that window.
         # The DM-role gate lives in route() (wire/dispatch.py); this handler stays
-        # role-free by design.
-        # Gate-OPEN steers are NOT interpreted as approvals: Steer carries no approval_id
-        # (messages.py) so any decision would hit ALL pending approvals, and veto-vs-edit
-        # intent is unspecified. Refuse loudly instead of silently vetoing (the
-        # steer-as-decision path lands in B5-U2; this refusal stays until then).
+        # role-free by design. Either branch returns ZERO wire frames (RISK 9).
         room_id = msg.room_id
+        if registry.has_gate(room_id):
+            # set_room_decision carries a done() guard (dispatcher.py), so if the turn
+            # was aborted or the decision waiter is otherwise gone (e.g. cancel resolved
+            # it first with decline -- the abort-then-resolve ordering of handle_cancel),
+            # this is a deliberate NO-OP: the steer is lost by design while the gate is
+            # closing. No resurrect, no crash, no buffer/slot write.
+            self._dispatcher.set_room_decision(
+                room_id, {"action": "decline", "approval_id": None}
+            )
+            return []
+        # Context-steer path (B5-U1, unchanged; request-lifecycle.md section 3.2, "Gate
+        # CLOSED" branch): with no live gate, a steer is a turn_request tagged
+        # {role: "dm_steer"} appended to the room buffer AND written to the room's
+        # pending-steer slot (RoomSessionManager.set_pending_steer), which the dispatcher
+        # folds into dm_instruction at the NEXT run_turn's graph seed (harness.md:179,
+        # read-and-clear, last-write-wins). Both deliveries are intended per spec: a
+        # superseded steer still reaches the model as a recent_chat buffer line
+        # (request-lifecycle.md:99 "enqueue it as a turn_request" AND fold, RISK 8).
+        # This fall-through ALSO covers the reaper race (RISK 2): a steer arriving
+        # after the 30s auto-decline finds the gate already closed by the
+        # gate_resolved emit and folds as context instead of being silently dropped.
         try:
-            if self._dispatcher.run_state_for(room_id) == RunState.PAUSED_AT_GATE:
-                return [
-                    Error(
-                        message=(
-                            f"room {room_id} is paused at an approval gate: send an 'approval' "
-                            "message, not a steer"
-                        )
-                    )
-                ]
             self._room_manager.add_chat(room_id, {"role": "dm_steer", "text": msg.text})
             # B5-U1: also slot the steer for the next run's dm_instruction fold
             # (inside the same try: same room, same unknown/closed error vocabulary).

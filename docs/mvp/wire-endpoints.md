@@ -31,7 +31,7 @@ All travel over WebSocket and route through `dispatch.route()` to a `DispatchAct
 | `room.join` | `name`, `invite_code`, `room_id?` | `ROOM_JOIN` | stub (not wired) |
 | `resume` | `room_id`, `seq` | `RESUME` | wired (B3): replays the durable log to the sender |
 | `chat` | `text`; `room_id` | `CHAT_APPEND` | stub (not wired) |
-| `steer` | `text`; `room_id` | `STEER` | stub (not wired) |
+| `steer` | `text`; `room_id` | `STEER` | wired (B5): DM-only (route() gate). Open gate -> consumed as a veto/decline decision `{"action": "decline", "approval_id": None}` (ALL pending approvals; NO intent classification is built -- steer at a gate = veto/decline, edit intent is not supported, wire-freeze revisit item). Closed gate -> context steer: buffer append + `dm_instruction` fold at the next turn. Zero wire frames on success. |
 | `run_turn` | `room_id` only | `RUN_TURN` | stub (not wired) |
 | `cancel` | `room_id` only | `CANCEL` | stub (not wired) |
 | `dm_tool_call` | `tool`, `args`, `room_id` | `DM_TOOL_CALL` | stub (not wired) |
