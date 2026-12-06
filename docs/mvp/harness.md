@@ -212,6 +212,16 @@ A backend endpoint marks the room as CLOSED. After CLOSED:
 
 Session end is loose for v1 but a room must close cleanly.
 
+v1 mechanism (B6, implemented): the trigger is the DM-only `room.close` client message (`room_id` field; `route()` raises for non-DM connections). The backend close is ordered:
+1. If the room's registry gate is open, decline the parked gate waiter (veto shape `{"action": "decline", "approval_id": None}`) and close the gate, so no approval can resolve against a closing room.
+2. If a run is live (RUNNING or PAUSED_AT_GATE), cancel it through the dispatcher and AWAIT the cancel BEFORE the close (an IDLE room skips this).
+3. `close_room`: force-close from ANY phase (OPEN included), clear the thinking flag, release the room lock, clear the turn buffer, drop any pending steer, and append the durable `room_closed` store event.
+4. Fan a room-wide, LIVE-ONLY `room_status` frame (`status: "CLOSED"`, never persisted, no `seq`) to every bound connection. That fan-out IS the ack: there is no direct response frame.
+
+Semantics: closing an already-CLOSED room is a silent no-op (idempotent: no second `room_closed`, no re-cancel, no second fan-out); an unknown `room_id` returns one `Error`. Membership and connections are NOT unbound by the close; CLOSED rooms are resume-only (section 13: read-only replay including the `room_closed` event; `room.join` refuses them).
+
+v1 limitation (CLOSED is terminal): the phase transition table only allows OPEN -> ACTIVE and ACTIVE -> CLOSED, so a CLOSED room can never be reopened (`CLOSED -> ACTIVE` is illegal; `session_start` on a CLOSED room is refused). Note the tension with langgraph-design.md section 5, which describes an `ACTIVE -> CLOSED -> ACTIVE` multi-session room lifecycle: that shape is NOT implementable against the current machine (langgraph-design.md is deliberately not edited here). Conversely, `close_room` deliberately bypasses the transition guard and force-closes from any phase, so an OPEN room CAN close (a phase the table alone would forbid).
+
 ## 13. Wire contract (frontend <-> backend)
 
 The frontend is a dumb pipe; the backend is the only piece that talks to the engine. The wire contract defines how they exchange messages. This is a new spec for v1.
@@ -235,6 +245,7 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 | `session_start` | `room_id`, `title?` | DM-only. Starts the session: backend calls engine `session.create`, binds `session_id` into the room record, room OPEN -> ACTIVE. Idempotent re-issue returns the existing binding. See [session-kickoff.md](session-kickoff.md). |
 | `approval` | `approval_id`, `decision` (`approve`|`reject`|`edit`), `edits?` | Respond to a pending approval. |
 | `room.leave` | - | Leave the room. |
+| `room.close` | `room_id` | DM-only. Close the room (section 12): ordered close (gate decline + gate close, live-run cancel awaited first, `close_room` force-close + `room_closed` store event), acked by a room-wide LIVE-ONLY `room_status` (`CLOSED`) fan-out; no direct response frame. Idempotent on already-CLOSED rooms; unknown room -> `Error`. |
 
 ### Backend -> frontend (server events)
 

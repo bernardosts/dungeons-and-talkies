@@ -21,7 +21,7 @@ Every wire message is exactly one JSON object with a fixed envelope plus type-sp
 - Both transports reuse the identical `WirePushSink` (in-memory per-connection fan-out / FIFO). Logical frames are therefore byte-identical across WS and SSE; only the transport framing differs.
 - Framing/routing failures on inbound frames are reported to the client as an `error` event via the registered error handler (falling back to a default `Error(message=...)` if no handler is registered).
 
-## 3. Client -> Backend (10 messages)
+## 3. Client -> Backend (11 messages)
 
 All travel over WebSocket and route through `dispatch.route()` to a `DispatchAction`.
 
@@ -37,6 +37,7 @@ All travel over WebSocket and route through `dispatch.route()` to a `DispatchAct
 | `dm_tool_call` | `tool`, `args`, `room_id` | `DM_TOOL_CALL` | stub (not wired) |
 | `approval` | `approval_id`, `decision`, `room_id`, `edits?` | `APPROVAL` | stub (not wired) |
 | `room.leave` | `room_id` only | `ROOM_LEAVE` | stub (not wired) |
+| `room.close` | `room_id` only | `ROOM_CLOSE` | wired (B6): DM-only (`route()` gate). Ordered close: decline any parked gate waiter + close the registry gate, cancel a live run (awaited BEFORE `close_room`), then `close_room` (force-close from ANY phase; clears thinking/lock/turn buffer, drops the pending steer, appends the durable `room_closed` store event), then a room-wide LIVE-ONLY `RoomStatus("CLOSED")` fan-out. Idempotent on already-CLOSED rooms (silent no-op ack, no second `room_closed`); unknown room -> `Error`. No direct response frame -- the fan-out IS the ack. |
 
 Field notes:
 
@@ -63,13 +64,13 @@ Unknown wire `type` values are not errors: they route to `UNKNOWN`, letting the 
 
 ## 5. Backend -> Frontend (6 events)
 
-All stream over SSE (and WS). Schemas are implemented and validated in `messages.py`; the host bridge emits `narration`, `event`, `error` and `history` frames at runtime (B3/B4) -- the per-row Emission status column below tracks the remaining producer wiring, which is pending for the rest.
+All stream over SSE (and WS). Schemas are implemented and validated in `messages.py`; the host bridge emits `narration`, `event`, `error`, `history` and `room_status` frames at runtime (B3/B4/B6) -- the per-row Emission status column below tracks the remaining producer wiring, which is pending for the rest.
 
 | wire `type` | on-wire fields | Purpose | Emission status |
 |---|---|---|---|
-| `narration` | `text`, `speaker?` | A spoken narration line from the room/engine. | not emitted |
-| `event` | `seq`, `kind`, `payload` | A state event with a backend-assigned monotonic `seq`. | not emitted |
-| `room_status` | `status` | The room's current status / phase. | not emitted |
+| `narration` | `text`, `speaker?` | A spoken narration line from the room/engine. | wired (B4-U1): emitted live as a seq-less `Narration`, and persisted as store kind `narration` (payload `{text, speaker}`) BEFORE fan-out -- the stored entry carries the store seq, the live frame does not. |
+| `event` | `seq`, `kind`, `payload` | A state event with a backend-assigned monotonic `seq`. | wired (B3): `event` frames are the resume replay payload (stored events replay with their store seqs); the generic "event" emit branch persists allowlisted kinds (with a fold arm) BEFORE fan-out and the wire `Event.seq` equals the manager-assigned store seq. |
+| `room_status` | `status` | The room's current status / phase. | wired (B6): emitted on `session_start` success (room-wide, `ACTIVE`), on `room.join` (sender-only, the room's current phase), and on `room.close` (room-wide, `CLOSED`). LIVE-ONLY: never persisted, carries no `seq`. |
 | `pending_approval` | `approval_id`, `tool`, `summary` | A pending DM approval request (raised when the graph gates on a tool call). | not emitted |
 | `error` | `message` | An error event. | partial - only the transport default path emits it; harness-recorded errors are not yet pushed |
 | `history` | `narration[]`, `roster`, `encounter` | A room snapshot (narration tail + roster + encounter). Emitted on room join ONLY; resume replays events, not history. Carries no `seq`. | emitted on `room.join` (host bridge, B4) |
