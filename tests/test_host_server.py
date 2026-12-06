@@ -16,6 +16,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from starlette.testclient import TestClient
 from test_host_bridge import FakeSession
 
+from backend.event_store import JsonlEventStore
 from backend.harness.llm_adapter import LLMAdapter
 from backend.host_server import create_app
 from backend.wire.dispatch import DispatchAction
@@ -49,9 +50,20 @@ class FakeAdapter:
     """Stand-in adapter: the default adapter needs a model env and fails without one, so tests inject it."""
 
 
+def _hermetic_store() -> JsonlEventStore:
+    """Event store rooted in a fresh temp dir (B3-U1): hermetic, so no test ever writes to
+    ./dnt-data/ or picks up stale logs."""
+    return JsonlEventStore(root=os.path.join(tempfile.mkdtemp(prefix="dnt-events-"), "rooms"))
+
+
 def _app() -> object:
     """Build the HB2 app with injected components (no model env, no real checkpoint db needed)."""
-    return create_app(engine=FakeEngine(), saver=InMemorySaver(), adapter=FakeAdapter())
+    return create_app(
+        engine=FakeEngine(),
+        saver=InMemorySaver(),
+        adapter=FakeAdapter(),
+        event_store=_hermetic_store(),
+    )
 
 
 def test_routes_expose_sse_inbound_health() -> None:
@@ -201,7 +213,12 @@ def test_u8_built_path_room_create_and_session_start_round_trip() -> None:
     from backend.wire.messages import from_json
 
     engine = FakeEngine()
-    app = create_app(engine=engine, saver=InMemorySaver(), adapter=FakeAdapter())
+    app = create_app(
+        engine=engine,
+        saver=InMemorySaver(),
+        adapter=FakeAdapter(),
+        event_store=_hermetic_store(),
+    )
     conn_id = "conn-u8"
     with TestClient(app) as client, client.stream("GET", f"/sse/{conn_id}") as sse:
         assert sse.status_code == 200
@@ -360,7 +377,11 @@ def test_built_adapter_path_degrades_gracefully_at_boot() -> None:
     injected-path tests never cover."""
     # engine + saver injected (no real subprocess / checkpoint db), but adapter NOT injected ->
     # _build_adapter() runs default_adapter() -> LLMError -> env-less fallback.
-    with TestClient(create_app(engine=FakeEngine(), saver=InMemorySaver())) as client:
+    with TestClient(
+        create_app(
+            engine=FakeEngine(), saver=InMemorySaver(), event_store=_hermetic_store(),
+        )
+    ) as client:
         adapter = client.app.state.adapter
         assert isinstance(adapter, LLMAdapter)
         assert adapter.chat_model.model_name == "env-less-fallback"
@@ -439,7 +460,12 @@ def test_built_saver_path_enters_async_context_manager() -> None:
     # TemporaryDirectory auto-cleans the db file, so no repo artifact is left behind.
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = os.path.join(tmpdir, "checkpoints.db")
-        with TestClient(create_app(engine=FakeEngine(), adapter=FakeAdapter(), db=db_path)) as client:
+        with TestClient(
+            create_app(
+                engine=FakeEngine(), adapter=FakeAdapter(), db=db_path,
+                event_store=_hermetic_store(),
+            )
+        ) as client:
             from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
             # Built + entered via enter_async_context (no TypeError at boot).
@@ -502,3 +528,71 @@ def test_inbound_register_if_absent_preserves_identity_and_role() -> None:
         assert ghost is not None
         assert ghost.role == Role.PLAYER
         assert ghost.identity is None
+
+
+def test_b3u1_injected_event_store_receives_room_created() -> None:
+    """(B3-U1a) An injected event store is the store the app's room manager uses: drive
+    room.create through the real inbound path (SSE stream + /inbound POST, U8 style) and assert
+    the store's replay of the new room contains a room_created event carrying that room_id."""
+    from backend.wire.messages import from_json
+
+    store = _hermetic_store()
+    app = create_app(
+        engine=FakeEngine(),
+        saver=InMemorySaver(),
+        adapter=FakeAdapter(),
+        event_store=store,
+    )
+    conn_id = "conn-b3u1"
+    with TestClient(app) as client, client.stream("GET", f"/sse/{conn_id}") as sse:
+        assert sse.status_code == 200
+        post_resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": conn_id},
+            content=b'{"type":"room.create","name":"DM"}',
+        )
+        assert post_resp.status_code == 200
+        stream = sse.iter_text()
+        frame = None
+        for _ in range(50):
+            try:
+                candidate = next(stream)
+            except StopIteration:
+                break
+            if "\"kind\":\"room_created\"" in candidate:
+                frame = candidate
+                break
+        assert frame is not None, "expected the room_created event on the SSE stream"
+        data_line = next(
+            line for line in frame.splitlines() if "\"kind\":\"room_created\"" in line
+        )
+        created = from_json(data_line.split("data: ", 1)[1])
+        assert created.kind == "room_created"
+        room_id = created.payload["room_id"]
+        # The INJECTED store (not a fresh production-default one) received the event.
+        events = list(store.replay(room_id))
+        assert any(e.kind == "room_created" and e.payload["room_id"] == room_id for e in events)
+
+
+def test_b3u1_restart_rebuilds_rooms_from_event_store() -> None:
+    """(B3-U1b) Restart style: a store already holding a room_created event (appended directly,
+    i.e. simulating a previous run) is injected into create_app; at boot the room manager replays
+    the log and the manager knows the room (get_room works) without any live traffic."""
+    room_id = "room-restarted"
+    store = _hermetic_store()
+    store.append(
+        room_id,
+        "room_created",
+        {"room_id": room_id, "invite_code": "INV1"},
+    )
+    app = create_app(
+        engine=FakeEngine(),
+        saver=InMemorySaver(),
+        adapter=FakeAdapter(),
+        event_store=store,
+    )
+    with TestClient(app) as client:
+        room = client.app.state.room_mgr.get_room(room_id)
+        assert room is not None, "manager must rebuild the room from the injected store at boot"
+        assert room.room_id == room_id
+        assert room.invite_code == "INV1"

@@ -27,6 +27,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from backend.engine_client import EngineClient
+from backend.event_store import JsonlEventStore
 from backend.harness.dispatcher import HarnessDispatcher
 from backend.harness.llm_adapter import LLMAdapter, LLMError, default_adapter
 from backend.harness.tiers import HARNESS_TIERS
@@ -198,6 +199,7 @@ def create_app(
     engine: object | None = None,
     adapter: object | None = None,
     saver: object | None = None,
+    event_store: object | None = None,
     db: str | None = None,
     tiers: Any = HARNESS_TIERS,
 ) -> Starlette:
@@ -244,7 +246,9 @@ def create_app(
         # dispatcher, room manager, registry, and sink).
         dispatcher = HarnessDispatcher(engine_client, app.state.adapter, tiers, app.state.saver)
         sink = WirePushSink()
-        room_manager = RoomSessionManager()
+        # B3-U1: event store for room persistence. Injected (tests) or the production default
+        # JsonlEventStore(), which resolves its root from env DNT_EVENT_ROOT or ./dnt-data/rooms/.
+        room_manager = RoomSessionManager(event_store if event_store is not None else JsonlEventStore())
         registry = ConnectionRegistry()
         # U8 / D1: ROOM_CREATE (world.create) and SESSION_START (session.create) need the engine
         # handle; pass the same client the dispatcher got (injected fake in tests, spawned in prod).
