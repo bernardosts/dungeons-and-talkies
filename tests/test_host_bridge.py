@@ -2211,6 +2211,59 @@ async def test_resume_seq_is_exclusive_and_tail_is_empty(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_resume_dm_tool_result_replays_only_for_dm(tmp_path) -> None:
+    """B4-U3 (RISK 8 ruling): dm_tool_result is excluded from the resume replay
+    UNLESS the resuming connection's role is Role.DM. A player resume gets the
+    full replay MINUS dm_tool_result; a DM resume gets it including
+    dm_tool_result. Non-DM (player) conns are the default: everything that is
+    not Role.DM fails the check (fail-closed)."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"world_id": "world-x"})
+    bridge, registry, _manager = _bridge_with_store(store, engine)
+    # room.create re-registers the creator conn as Role.DM (HB3-9, Creator = DM).
+    dm_conn = registry.register("c-dm", None, Role.PLAYER)
+    created = (await bridge._on_room_create(RoomCreate(name="DM"), registry, dm_conn))[0]
+    rid = created.payload["room_id"]
+    # A second conn joins as a PLAYER (existing role PLAYER stays PLAYER).
+    player_conn = registry.register("c-player", None, Role.PLAYER)
+    joined = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code=created.payload["invite_code"], room_id=rid),
+        registry,
+        player_conn,
+    )
+    assert [e.seq for e in joined if isinstance(e, Event)]  # room_joined ack exists
+    assert registry.role("c-player") is Role.PLAYER
+    assert registry.role("c-dm") is Role.DM
+    # The DM issues a direct tool call: dm_tool_result lands in the durable log.
+    dm = await bridge._on_dm_tool_call(
+        DmToolCall(tool="dice.roll", args={"sides": 6}, room_id=rid), registry, dm_conn
+    )
+    tool_seqs = [e.seq for e in dm if isinstance(e, Event)]
+    assert [e.kind for e in dm if isinstance(e, Event)] == ["dm_tool_result"]
+    assert any(e.kind == "dm_tool_result" for e in store.replay(rid))
+    # Player resume: everything except dm_tool_result, in store order.
+    player_replay = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, player_conn)
+    assert all(isinstance(e, Event) for e in player_replay)
+    # room_joined is a connection-lifecycle exclusion (B3-U3); the remainder is
+    # the full log minus dm_tool_result.
+    assert [e.kind for e in player_replay] == [
+        "room_created",
+        "world_bound",
+        "membership_changed",
+    ]
+    assert all(e.seq not in tool_seqs for e in player_replay)
+    # DM resume: dm_tool_result IS included.
+    dm_replay = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, dm_conn)
+    assert all(isinstance(e, Event) for e in dm_replay)
+    assert [e.kind for e in dm_replay] == [
+        "room_created",
+        "world_bound",
+        "membership_changed",
+        "dm_tool_result",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_resume_unknown_room_returns_error(tmp_path) -> None:
     """B3-U3: an unknown room yields exactly one Error with the standard vocabulary."""
     store = JsonlEventStore(tmp_path)

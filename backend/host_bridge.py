@@ -741,10 +741,20 @@ class HostBridge:
         # other events pass through in store order with their store seq
         # (wire Event.seq == store seq since B3-U2).
         #
+        # Role filter (B4-U3, RISK 8 ruling): dm_tool_result is DM-only machinery
+        # (results of DM-authority tool calls). Delivery is sender-only, but the
+        # SENDER may itself be a PLAYER connection, so sender-only delivery alone
+        # does not protect it: exclude kind "dm_tool_result" from the replay
+        # UNLESS the resuming connection's role is Role.DM. Everything that is not
+        # Role.DM is treated as a player (the transport pre-registers conns as
+        # PLAYER, HB3-9, so the role is always set; a None/unknown role would also
+        # fail this check and fall on the player side -- fail-closed).
+        #
         # Delivery: returning the list is enough -- the transport pushes handler
         # results to the SENDER's conn only, so the replay reaches the resuming
         # client with NO fan-out (sender-only kinds like dm_tool_result never leak
         # to other connections).
+        is_dm = conn.role is Role.DM
         room_id = msg.room_id
         if not self._room_manager.has_room(room_id):
             return [Error(message=f"unknown room: {room_id}")]
@@ -760,6 +770,9 @@ class HostBridge:
             if ev.kind in excluded:
                 continue
             if _is_dm_steer_chat(ev.kind, ev.payload):
+                continue
+            # B4-U3 (RISK 8 ruling): DM tool results replay to DMs only.
+            if not is_dm and ev.kind == "dm_tool_result":
                 continue
             replayed.append(Event(seq=ev.seq, kind=ev.kind, payload=ev.payload))
         return replayed

@@ -43,7 +43,7 @@ The "room" (backend) and "session" (engine entity) are distinct. The mapping:
 
 | Room state | Session state (engine) | Meaning |
 |------------|------------------------|---------|
-| OPEN | no active session (or a paused session) | Roster building / players joining. World exists; no session running. Characters are created only after the session starts (they require `session_id`), so they land in the ACTIVE row below (see §5). |
+| OPEN | no active session (or a paused session) | Roster building / players joining. World exists; no session running. Characters are created only after the session starts (they require `session_id`), so they land in the ACTIVE row below (see section 5). |
 | ACTIVE | `active` | A session is running; the roster is complete (characters created) and the first turn is underway. |
 | CLOSED | `completed` (or `archived`); room read-only | Session ended; room is a read-only archive. |
 
@@ -226,7 +226,7 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 |------|--------|---------|
 | `room.create` | `name` | Create a room; backend returns `room_id` + invite code. |
 | `room.join` | `name`, `invite_code` | Join a room; backend returns `room_id`. |
-| `resume` | `room_id`, `seq` | Reconnect. `seq` = last-seen wire seq (exclusive); backend replays events with `seq > seq` (store order) to the resuming connection only, excluding DM steer lines (`steer` and `chat_appended` with `role: dm_steer`) and the connection-lifecycle kinds (`room_joined`, `room_left`). CLOSED rooms may resume (read-only replay). |
+| `resume` | `room_id`, `seq` | Reconnect. `seq` = last-seen wire seq (exclusive); backend replays events with `seq > seq` (store order) to the resuming connection only, excluding DM steer lines (`steer` and `chat_appended` with `role: dm_steer`), the connection-lifecycle kinds (`room_joined`, `room_left`), and `dm_tool_result` for non-DM connections (B4-U3 role ruling). CLOSED rooms may resume (read-only replay; `room.join` refuses them). |
 | `chat` | `text` | Player text; backend attributes by identity and APPENDS to the per-room turn BUFFER (NOT a turn). |
 | `steer` | `text` | DM-directed message to the LLM (invisible to players). |
 | `run_turn` | - | DM trigger; flushes the per-room turn BUFFER into ONE turn (round). Only valid when no gate is open for the room. |
@@ -245,12 +245,15 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 | `room_status` | `status` | Room OPEN/ACTIVE/CLOSED change. |
 | `pending_approval` | `approval_id`, `tool`, `summary` | DM gate awaiting a decision. |
 | `error` | `message` | User-facing error (unknown invite code, room closed, etc.). |
-| `history` | `narration[]`, `roster`, `encounter` | State snapshot on cold start or reconnect. |
+| `history` | `narration[]`, `roster`, `encounter` | State snapshot sent on room join ONLY (never re-sent on resume). Carries NO `seq`. `narration[]` = the room's persisted narration strings in order, tail-capped at the last 100 lines; `roster` = the membership map (identity -> character_id-or-null); `encounter` = `{}` placeholder pending B7. There is no chat field: player chat is never in `history`. |
 
 ### Cold start and reconnection
 
-- On join, the backend sends a `history` event with the room's current narration tail, roster, and active encounter so the UI renders immediately.
-- On reconnect, the frontend re-sends `room.join` (or a `resume` with the room_id and last-seen `seq`); the backend re-sends `history` and replays only the state events whose `seq` is greater than the last-seen `seq`, so replay is exact and idempotent.
+- On join, the backend sends `[history, event(room_joined)]` in that order: the `history` snapshot (narration tail, roster, encounter placeholder -- see the table above) so the UI renders immediately, followed by the `room_joined` event whose `seq` is the client's anchor.
+- Client anchoring rule: last-seen = the highest `seq` received from any `event`. `history` carries no `seq` and must never be used to derive it.
+- On reconnect, the frontend sends a `resume` (room_id + last-seen `seq`); the backend replays EVENTS ONLY -- every stored event whose `seq` is greater than last-seen (exclusive) -- and does NOT re-send `history`, so replay is exact and idempotent. The replay excludes: DM steer lines (kind `steer`, and `chat_appended` events whose payload carries role `dm_steer`), the connection-lifecycle kinds `room_joined` / `room_left`, and `dm_tool_result` for non-DM connections (the resuming connection's role is checked; anything that is not DM is treated as a player).
+- Narration has a dual wire shape: live narration is a `narration` message (no `seq`), while narration re-delivered by a resume replay arrives as an `event` with `kind: "narration"` and its store `seq`. Clients must handle both shapes.
+- Known v1 limitations: player chat is NOT in `history` (the wire shape has no chat field), so players only see chat from their join onward; a mid-run join can interleave live narration lines before the `[history, room_joined]` response (accepted for v1); narration emitted before a cancelled turn is persisted and appears in `history`/replay by ruling (the words were said); CLOSED rooms are resume-only (`room.join` refuses them, `resume` does not); a storeless manager yields an empty narration tail in `history` and refuses `resume`.
 
 ### Approval round-trip
 

@@ -63,7 +63,7 @@ Unknown wire `type` values are not errors: they route to `UNKNOWN`, letting the 
 
 ## 5. Backend -> Frontend (6 events)
 
-All stream over SSE (and WS). Schemas are implemented and validated in `messages.py`; **none is currently emitted by backend runtime code** (producer layer pending).
+All stream over SSE (and WS). Schemas are implemented and validated in `messages.py`; the host bridge emits `narration`, `event`, `error` and `history` frames at runtime (B3/B4) -- the per-row Emission status column below tracks the remaining producer wiring, which is pending for the rest.
 
 | wire `type` | on-wire fields | Purpose | Emission status |
 |---|---|---|---|
@@ -72,14 +72,15 @@ All stream over SSE (and WS). Schemas are implemented and validated in `messages
 | `room_status` | `status` | The room's current status / phase. | not emitted |
 | `pending_approval` | `approval_id`, `tool`, `summary` | A pending DM approval request (raised when the graph gates on a tool call). | not emitted |
 | `error` | `message` | An error event. | partial - only the transport default path emits it; harness-recorded errors are not yet pushed |
-| `history` | `narration[]`, `roster`, `encounter` | A room snapshot (narration tail + roster + encounter). Emitted on join / reconnect. | not emitted |
+| `history` | `narration[]`, `roster`, `encounter` | A room snapshot (narration tail + roster + encounter). Emitted on room join ONLY; resume replays events, not history. Carries no `seq`. | emitted on `room.join` (host bridge, B4) |
 
 Field notes:
 
 - `narration.speaker` - optional speaker label; omitted when unset.
 - `event.seq` - monotonic, backend-assigned sequence number, authoritative end-to-end in the wire layer (see O2). The wire-`seq` to engine-event-id mapping is a host-bridge concern (pending).
 - `event.kind` - a free-form string carrying the engine's own event-log kind; mapping to wire semantics is a host-bridge concern (pending, see O3).
-- `history.narration` - a list of narration strings; `roster` and `encounter` are opaque objects.
+- `history.narration` - a list of narration strings (tail-capped at the last 100 lines); `roster` and `encounter` are opaque objects (the bridge fills roster with the membership map, identity -> character_id-or-null, and encounter with a `{}` placeholder pending B7).
+- `history` carries NO `seq`: a client's last-seen anchor must come from the highest `seq` received from any `event`, never from `history`.
 
 ## 6. Status matrix
 
@@ -96,8 +97,8 @@ Field notes:
 ## 7. Open protocol items
 
 - ~~O1 - `room.join` requires `room_id` on the wire.~~ **RESOLVED (commit `a67188d`, Design 2).** `RoomJoin.room_id` is now optional (`str | None = None`); `from_json` accepts a join by `name` + `invite_code` with an absent/null `room_id`, matching harness.md section 13. The backend resolves `invite_code` -> `room_id` in the host bridge (pending) and returns it on join. `dispatch.route()` is unchanged (it echoes `room_id`, which is `null` on an invite-code join).
-- **O2 - `event.seq` vs engine event id.** RESOLVED (doc). The wire layer is engine-agnostic by design: `seq` is a backend-assigned monotonic number owned end-to-end by the wire layer (`replay.py` / `EventLog`), so it already matches the `seq` carried by `event` and `history`. No mismatch exists within the wire contract. The mapping between the wire `seq` and the engine event-log id is a host-bridge concern (pending) where engine events are ingested and assigned a wire `seq`.
+- **O2 - `event.seq` vs engine event id.** RESOLVED (doc). The wire layer is engine-agnostic by design: `seq` is a backend-assigned monotonic number owned end-to-end by the wire layer (`replay.py` / `EventLog`), so it already matches the `seq` carried by `event`. `history` carries NO `seq` (an earlier revision of this note claimed otherwise -- it was wrong); clients anchor last-seen from events only. No mismatch exists within the wire contract. The mapping between the wire `seq` and the engine event-log id is a host-bridge concern (pending) where engine events are ingested and assigned a wire `seq`.
 - **O3 - `event.kind` is unconstrained.** RESOLVED (doc). The wire layer is engine-agnostic by design, so `kind` is intentionally a free-form string that carries the engine's own event-log kind (`session_started`, `encounter_started`, ...). No enum belongs in the wire layer; mapping engine kinds to wire semantics is a host-bridge concern (pending). Free-form is correct here, not a gap.
 - **O4 - approval decision vocabulary.** Wire uses `approve | reject | edit`; the harness graph/reaper use `approve | decline | edit`. `apply_dm_decision` now treats `reject` as `decline` (commit `3f65db2`), so a rejected approval resolves deterministically once wired. No separate intake layer is required.
-- **O5 - reconnect / `resume` message.** RESOLVED (commit `dc31d62`). The `resume` client message (`room_id` + last-seen `seq`) is now implemented in `messages.py`, routed by `dispatch.route()` (DispatchAction.RESUME), and validated. On reconnect the frontend sends `resume`; the backend re-sends `history` and replays events with `seq > last-seen`. The host-bridge handler is WIRED (B3, U3): `_on_resume` replays the durable log with store seqs, sender-only, excluding DM steer lines and connection-lifecycle kinds; CLOSED rooms may resume.
+- **O5 - reconnect / `resume` message.** RESOLVED (commit `dc31d62`). The `resume` client message (`room_id` + last-seen `seq`) is now implemented in `messages.py`, routed by `dispatch.route()` (DispatchAction.RESUME), and validated. On reconnect the frontend sends `resume`; the backend replays EVENTS ONLY with `seq > last-seen` (exclusive) -- `history` is join-only and is NOT re-sent. The host-bridge handler is WIRED (B3, U3): `_on_resume` replays the durable log with store seqs, sender-only, excluding DM steer lines (kind `steer` and `chat_appended` payloads with role `dm_steer`), connection-lifecycle kinds (`room_joined` / `room_left`), and `dm_tool_result` for non-DM connections (B4-U3 role ruling); CLOSED rooms may resume (`room.join` refuses them, so they are resume-only).
 - **O6 - multi-identity future-proofing.** TRACKED (not needed now). harness.md notes multi-identity rooms "would carry an `identity_id` on `chat`," but `Chat` has no such field; adding it later needs a schema change. Deferred until multi-identity is required.
