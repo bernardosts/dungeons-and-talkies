@@ -661,7 +661,7 @@ async def test_room_join_by_invite_code_binds_and_responds() -> None:
     ROOM_MANAGER.create_room(rid, code)
     conn = registry.register("c-test", None, Role.PLAYER)
     result = await bridge._on_room_join(RoomJoin(name="P1", invite_code=code), registry, conn)
-    assert len(result) == 2  # B4-U2: [History, Event(room_joined)]
+    assert len(result) == 3  # B6-U1: [History, Event(room_joined), RoomStatus]
     assert isinstance(result[0], History)
     event = result[1]
     assert isinstance(event, Event)
@@ -685,7 +685,7 @@ async def test_room_join_by_explicit_room_id() -> None:
     ROOM_MANAGER.create_room(rid, code)
     conn = registry.register("c-test", None, Role.PLAYER)
     result = await bridge._on_room_join(RoomJoin(name="P1", invite_code=code, room_id=rid), registry, conn)
-    assert len(result) == 2  # B4-U2: [History, Event(room_joined)]
+    assert len(result) == 3  # B6-U1: [History, Event(room_joined), RoomStatus]
     assert isinstance(result[0], History)
     event = result[1]
     assert isinstance(event, Event)
@@ -1706,6 +1706,10 @@ async def test_session_start_engine_failure_shapes_leave_room_open(tmp_path, bad
     rid = _room()
     _open_room(manager, rid)
     conn = registry.register("c-dm", None, Role.DM)
+    # B6-U1 failure-path proof: bind + subscribe so a room_status emission WOULD be
+    # observable at the sink if the failure path ever emitted one.
+    registry.bind_connection("c-dm", rid)
+    bridge._sink.subscribe("c-dm")
     events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
     assert len(events) == 1, bad_result
     assert isinstance(events[0], Error), bad_result
@@ -1714,6 +1718,8 @@ async def test_session_start_engine_failure_shapes_leave_room_open(tmp_path, bad
     assert room.session_id is None, bad_result
     assert "session_started" not in [e.kind for e in list(store.replay(rid))], bad_result
     assert manager.is_locked(rid) is False, bad_result
+    # B6-U1 (ruling 6): a failed session_start emits NOTHING -- no room_status frame.
+    assert bridge._sink.all_frames() == [], bad_result
 
 
 @pytest.mark.asyncio
@@ -1725,6 +1731,10 @@ async def test_session_start_engine_error_exception_leaves_room_open(tmp_path) -
     rid = _room()
     _open_room(manager, rid)
     conn = registry.register("c-dm", None, Role.DM)
+    # B6-U1 failure-path proof: bind + subscribe so a room_status emission WOULD be
+    # observable at the sink if the failure path ever emitted one.
+    registry.bind_connection("c-dm", rid)
+    bridge._sink.subscribe("c-dm")
     events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
     assert len(events) == 1
     assert isinstance(events[0], Error)
@@ -1733,6 +1743,8 @@ async def test_session_start_engine_error_exception_leaves_room_open(tmp_path) -
     assert room.session_id is None
     assert "session_started" not in [e.kind for e in list(store.replay(rid))]
     assert manager.is_locked(rid) is False
+    # B6-U1 (ruling 6): a failed session_start emits NOTHING -- no room_status frame.
+    assert bridge._sink.all_frames() == []
 
 
 @pytest.mark.asyncio
@@ -2541,8 +2553,8 @@ async def test_resume_never_replays_production_dm_steer(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_room_join_returns_history_then_room_joined(tmp_path) -> None:
-    """B4-U2: a successful join returns EXACTLY [History, Event(room_joined)] in
-    that order. History.narration carries the stored narration texts in seq
+    """B4-U2/B6-U1: a successful join returns EXACTLY [History, Event(room_joined),
+    RoomStatus] in that order. History.narration carries the stored narration texts in seq
     order (chat lines are NOT history -- History has no chat field), roster
     mirrors the membership map, encounter is the {} placeholder (B7), and the
     room_joined Event carries the highest store seq (the client's resume
@@ -2559,11 +2571,13 @@ async def test_room_join_returns_history_then_room_joined(tmp_path) -> None:
     result = await bridge._on_room_join(
         RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn
     )
-    assert len(result) == 2
-    history, joined = result
+    assert len(result) == 3
+    history, joined, room_status = result
     assert isinstance(history, History)
     assert isinstance(joined, Event)
     assert joined.kind == "room_joined"
+    assert isinstance(room_status, RoomStatus)  # B6-U1: joiner sees the current phase
+    assert room_status.status == "OPEN"
     assert history.narration == ["line one", "line two", "line three"]
     # The joiner is marked pending BEFORE the snapshot is built: roster is the
     # membership map with the newcomer's None character_id.
@@ -2676,3 +2690,135 @@ async def test_resume_returns_events_only_never_history(tmp_path) -> None:
     assert all(isinstance(e, Event) for e in replayed)
     assert not any(isinstance(e, History) for e in replayed)
     assert [e.kind for e in replayed] == ["room_created", "narration"]
+
+
+# --------------------------------------------------------------------------- #
+# B6-U1: room_status producer on existing transitions (LIVE-ONLY).
+#
+# Emission point A: _on_session_start success -> room-wide RoomStatus("ACTIVE")
+# via _emit_to_room (sink fan-out). Emission point B: _on_room_join -> the
+# joiner's handler return gains RoomStatus(<current phase>) LAST. Rulings:
+# uppercase OPEN/ACTIVE vocabulary; LIVE-ONLY (never persisted, no seq);
+# failure paths emit NOTHING; no emission on room.create / room.leave.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_session_start_success_emits_room_status_active_room_wide(tmp_path) -> None:
+    """Emission point A: session_start success fans RoomStatus("ACTIVE") to EVERY bound
+    connection at the sink, while the handler return stays sender-only session_started."""
+    from backend.wire.messages import from_json
+
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-1", "world_id": "w-1"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    registry.register("c-player", None, Role.PLAYER)
+    registry.bind_connection("c-dm", rid)
+    registry.bind_connection("c-player", rid)
+    bridge._sink.subscribe("c-dm")
+    bridge._sink.subscribe("c-player")
+    events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    # Return contract unchanged: the handler still returns ONLY the sender-only event.
+    assert len(events) == 1
+    assert isinstance(events[0], Event)
+    assert events[0].kind == "session_started"
+    # Room-wide proof: BOTH members observe exactly one frame at the sink, and it is
+    # the ACTIVE status (uppercase vocabulary pinned here, ruling 2).
+    for cid in ("c-dm", "c-player"):
+        frames = bridge._sink.drain(cid)
+        assert len(frames) == 1, cid
+        parsed = from_json(frames[0])
+        assert isinstance(parsed, RoomStatus), cid
+        assert parsed.status == "ACTIVE", cid
+
+
+@pytest.mark.asyncio
+async def test_room_join_returns_room_status_to_joiner_only() -> None:
+    """Emission point B: the joiner receives [History, Event(room_joined), RoomStatus]
+    in that order (sender-only via the handler return); OTHER room members receive
+    NOTHING new -- the join handler pushes nothing to the sink."""
+    bridge, registry, sink = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    registry.register("c-existing", None, Role.PLAYER)
+    registry.bind_connection("c-existing", rid)
+    joiner = registry.register("c-joiner", None, Role.PLAYER)
+    sink.subscribe("c-existing")
+    sink.subscribe("c-joiner")
+    result = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, joiner
+    )
+    assert len(result) == 3
+    assert isinstance(result[0], History)
+    assert isinstance(result[1], Event)
+    assert result[1].kind == "room_joined"
+    assert isinstance(result[2], RoomStatus)
+    # The room is OPEN (never started): the joiner is told so (uppercase, ruling 2).
+    assert result[2].status == "OPEN"
+    # Sender-only proof: neither the existing member nor the joiner sees any sink frame.
+    assert sink.drain("c-existing") == []
+    assert sink.drain("c-joiner") == []
+
+
+@pytest.mark.asyncio
+async def test_room_join_room_status_reflects_current_phase() -> None:
+    """Joiner status correctness: an OPEN room (pre-session_start) reports "OPEN";
+    an ACTIVE room reports "ACTIVE". (CLOSED rooms refuse join -- existing tests.)"""
+    bridge, registry, _sink = _bridge()
+    rid_open = _room()
+    ROOM_MANAGER.create_room(rid_open, "code-open")
+    conn = registry.register("c-open", None, Role.PLAYER)
+    result = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code-open", room_id=rid_open), registry, conn
+    )
+    assert isinstance(result[-1], RoomStatus)
+    assert result[-1].status == "OPEN"
+
+    rid_active = _room()
+    ROOM_MANAGER.create_room(rid_active, "code-active")
+    ROOM_MANAGER.bind_world(rid_active, "w-1")  # start_session requires a bound world
+    ROOM_MANAGER.start_session(rid_active, "s-1")  # OPEN -> ACTIVE, no engine needed
+    conn2 = registry.register("c-active", None, Role.PLAYER)
+    result2 = await bridge._on_room_join(
+        RoomJoin(name="P2", invite_code="code-active", room_id=rid_active), registry, conn2
+    )
+    assert isinstance(result2[-1], RoomStatus)
+    assert result2[-1].status == "ACTIVE"
+
+
+@pytest.mark.asyncio
+async def test_room_status_is_live_only_never_persisted(tmp_path) -> None:
+    """Persistence guard (ruling 1): room_status is LIVE-ONLY -- neither the room-wide
+    session_start emission nor the joiner's status frame writes ANY store event; the
+    hermetic store stays free of room_status kinds."""
+    from backend.wire.messages import from_json
+
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-1", "world_id": "w-1"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    registry.bind_connection("c-dm", rid)
+    bridge._sink.subscribe("c-dm")
+    events = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(events) == 1 and isinstance(events[0], Event)
+    # The wire frame went out (live-only), the store did not move.
+    frame = from_json(bridge._sink.drain("c-dm")[0])
+    assert isinstance(frame, RoomStatus) and frame.status == "ACTIVE"
+    kinds_after_start = [e.kind for e in store.replay(rid)]
+    assert "room_status" not in kinds_after_start
+    assert kinds_after_start == ["room_created", "world_bound", "session_started"]
+    # A join on the ACTIVE room: the joiner's status frame is a handler return,
+    # so the store gains only its own join kinds -- never room_status.
+    conn2 = registry.register("c-p2", None, Role.PLAYER)
+    result = await bridge._on_room_join(
+        RoomJoin(name="P2", invite_code="code", room_id=rid), registry, conn2
+    )
+    assert isinstance(result[-1], RoomStatus) and result[-1].status == "ACTIVE"
+    kinds_after_join = [e.kind for e in store.replay(rid)]
+    assert "room_status" not in kinds_after_join
+    assert kinds_after_join == kinds_after_start + ["membership_changed", "room_joined"]

@@ -12,11 +12,14 @@ What this unit covers (control path, harness-independent):
 - ROOM_CREATE-> create an OPEN room and return room_id + invite_code to the creator.
 - ROOM_JOIN  -> resolve the room (room_id-first, then invite_code), register the joiner's
                 identity, bind the connection to the room, and return the History snapshot
-                followed by the room_joined event (B4-U2: [History, Event(room_joined)]).
+                followed by the room_joined event and a room_status frame with the room's
+                current phase (B6-U1: [History, Event(room_joined), RoomStatus], sender-only).
 - RESUME     -> replay the room's durable log after the last-seen wire seq (exclusive),
                 excluding log-only and connection-lifecycle kinds, to the sender only.
 - SESSION_START -> per-room lock + engine session.create + start_session flip (OPEN -> ACTIVE)
-                and a session_started event to the sender (U7 / D2 / D5).
+                and a session_started event to the sender (U7 / D2 / D5); on success a
+                room-wide RoomStatus("ACTIVE") is fanned out to every bound connection
+                (B6-U1, LIVE-ONLY: never persisted, no seq).
 - RUN_TURN   -> schedule HarnessDispatcher.run_turn as a task; a non-ACTIVE room is refused
                 with an Error event (D7: session_start SOLELY owns the OPEN -> ACTIVE flip).
 - APPROVAL   -> resolve a held gate via HarnessDispatcher.set_room_decision (SYNC primitive).
@@ -438,6 +441,12 @@ class HostBridge:
                 kind="room_joined",
                 payload={"room_id": room.room_id},
             ),
+            # B6-U1 (emission point B): History carries no phase field, so tell the joiner
+            # the room's current status. Sender-only via the handler return is CORRECT here
+            # (other members see nothing new). Uppercase OPEN/ACTIVE vocabulary per the wire
+            # spec (Phase enum values); CLOSED rooms are refused above, so only OPEN/ACTIVE
+            # can reach this point. LIVE-ONLY: returned as a typed frame, never persisted.
+            RoomStatus(status=room.phase.value),
         ]
 
     async def _on_room_leave(
@@ -548,6 +557,13 @@ class HostBridge:
             # Success: the manager is the ONLY store writer -- start_session flips OPEN ->
             # ACTIVE and appends the session_started store event with the binding.
             self._room_manager.start_session(room_id, candidate)
+            # B6-U1 (emission point A): the OPEN -> ACTIVE flip is a phase change ALL room
+            # members must see, so fan RoomStatus("ACTIVE") out via the sink (room-scoped);
+            # the handler-return path below is sender-only and stays as-is. LIVE-ONLY by
+            # coordinator ruling: room_status is never persisted and carries no seq (the
+            # generic _build_event tail maps it). Every failure path above returns before
+            # this point, so a failed session_start emits NOTHING and the status is unchanged.
+            self._emit_to_room(room_id, RoomStatus(status="ACTIVE"))
             # The wire Event carries the seq the manager assigned to the session_started
             # store event it just appended (B3-U2) -- no second append.
             seq = self._room_manager.last_seq_for(room_id, "session_started")
