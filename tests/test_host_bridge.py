@@ -1894,3 +1894,108 @@ async def test_restart_rebuild_keeps_wire_seqs_durable(tmp_path) -> None:
     conn2 = registry.register("c-dm2", None, Role.DM)
     echo = await second_bridge._on_session_start(SessionStart(room_id=rid), registry, conn2)
     assert echo[0].seq == 3
+
+
+# --------------------------------------------------------------------------- #
+# B3-U2 fix-ups: D1 (emit allowlist), D2 (leave on CLOSED room), N1 (_build_event seq)
+# --------------------------------------------------------------------------- #
+
+
+def test_emit_allowlisted_kind_persists_and_carries_store_seq(tmp_path) -> None:
+    """D1: an allowlisted kind (turn_complete) persists through record_event and the
+    wire Event carries exactly the store seq assigned (create=1, emit=2)."""
+    from backend.wire.messages import from_json
+
+    store = JsonlEventStore(tmp_path)
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    manager = RoomSessionManager(store)
+    bridge = HostBridge(FakeDispatcher(), manager, registry, sink)
+    rid = _room()
+    manager.create_room(rid, "code")
+    registry.register("c-a", None, Role.PLAYER)
+    registry.bind_connection("c-a", rid)
+    sink.subscribe("c-a")
+
+    bridge.emit(rid, "event", {"kind": "turn_complete"})
+
+    assert [(e.seq, e.kind) for e in store.replay(rid)] == [
+        (1, "room_created"),
+        (2, "turn_complete"),
+    ]
+    wire = from_json(sink.drain("c-a")[0])
+    assert wire.seq == 2 and wire.kind == "turn_complete"
+
+
+def test_emit_non_allowlisted_kind_raises_and_pushes_nothing(tmp_path) -> None:
+    """D1: a kind WITHOUT a fold arm (here: a made-up kind, and the empty kind of a
+    kindless payload) is a programmer error: emit raises ValueError BEFORE persisting
+    or pushing anything -- no un-foldable line ever lands in the durable log."""
+    store = JsonlEventStore(tmp_path)
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    manager = RoomSessionManager(store)
+    bridge = HostBridge(FakeDispatcher(), manager, registry, sink)
+    rid = _room()
+    manager.create_room(rid, "code")
+    registry.register("c-a", None, Role.PLAYER)
+    registry.bind_connection("c-a", rid)
+    sink.subscribe("c-a")
+
+    with pytest.raises(ValueError):
+        bridge.emit(rid, "event", {"kind": "future_kind", "payload": {}})
+    # Kindless payload: kind coerces to "" -- also refused (the D1 brick reproducer).
+    with pytest.raises(ValueError):
+        bridge.emit(rid, "event", {"payload": {}})
+
+    # Nothing persisted beyond room_created; nothing pushed to the wire.
+    assert [(e.seq, e.kind) for e in store.replay(rid)] == [(1, "room_created")]
+    assert sink.drain("c-a") == []
+
+
+def test_build_event_event_branch_requires_seq() -> None:
+    """N1: the generic Event branch of _build_event REQUIRES an explicit seq; omitting
+    it raises ValueError instead of silently shipping a bogus seq 0."""
+    bridge, _, _ = _bridge()
+    with pytest.raises(ValueError):
+        bridge._build_event("event", {"kind": "turn_complete"})
+    with pytest.raises(ValueError):
+        bridge._build_event("event", {"kind": "turn_complete"}, seq=None)
+    # The non-Event branches are unaffected (they carry no wire seq field).
+    assert bridge._build_event("narration", {"text": "hi"}).text == "hi"
+
+
+@pytest.mark.asyncio
+async def test_room_leave_closed_room_unbinds_without_room_left_event(tmp_path) -> None:
+    """D2 (harness.md section 12 read-only ruling): leaving a CLOSED room succeeds --
+    the connection is unbound and the normal room_left ack is returned, but NO room_left
+    store event is appended (room_closed is already the room's last log entry). The ack's
+    seq reuses the room_closed store event's seq."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    await bridge._on_room_join(RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn)
+    manager.close_room(rid)
+    assert manager.get_room(rid).is_closed()
+
+    events = await bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn)
+
+    assert len(events) == 1
+    ack = events[0]
+    assert isinstance(ack, Event)
+    assert ack.kind == "room_left"
+    assert ack.payload == {"room_id": rid}
+    # Conn unbound (the fix: pre-D2 the RoomClosedError left the ack undelivered).
+    assert not any(c.conn_id == "c-test" for c in registry.lookup_by_room(rid))
+    # No room_left appended; the log ends at room_closed and the ack seq points at it.
+    replayed = list(store.replay(rid))
+    assert [e.kind for e in replayed] == [
+        "room_created",
+        "membership_changed",  # join marks the newcomer pending (manager-side append)
+        "room_joined",
+        "room_closed",
+    ]
+    closed_seq = next(e.seq for e in replayed if e.kind == "room_closed")
+    assert ack.seq == closed_seq

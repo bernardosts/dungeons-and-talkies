@@ -70,6 +70,17 @@ Handler = Callable[[WireMessage, ConnectionRegistry, Connection], Awaitable[list
 DM_TOOL_LOCK_TIMEOUT_SECONDS = 30.0
 DM_TOOL_LOCK_POLL_SECONDS = 0.05
 
+# B3-U2 follow-up (D1): the ONLY event kinds emit("event", ...) may persist through
+# RoomSessionManager.record_event. This must stay in sync with the wire-only no-op fold
+# arms in RoomSessionManager._fold_event (room_session.py): a kind WITHOUT a fold arm
+# persisted here would raise ValueError on EVERY future rebuild (_rebuild iterates all
+# rooms), bricking host boot. Kinds outside this set are a PROGRAMMER error (a graph
+# node shipping a new kind without adding a fold arm), so emit() fails loud with a
+# ValueError BEFORE anything is persisted or pushed -- see the emit() docstring.
+_EMIT_PERSISTABLE_KINDS = frozenset(
+    {"turn_complete", "dm_tool_result", "room_joined", "room_left"}
+)
+
 
 class _RegistrableSession(Protocol):
     """The transport seam: a session that accepts (action, handler) registration."""
@@ -160,6 +171,12 @@ class HostBridge:
         through the manager BEFORE emitting and carry the manager-assigned per-room seq (B3-U2); an
         unknown room_id PROPAGATES RoomNotFoundError from record_event (fail loud -- the dispatcher
         only emits for live runs).
+        Defensive allowlist (D1 follow-up): the generic "event" branch ONLY persists kinds in
+        _EMIT_PERSISTABLE_KINDS (the wire-only fold arms of RoomSessionManager._fold_event).
+        A kind outside the allowlist -- including the empty string produced by a kindless
+        payload -- is a PROGRAMMER error (a new kind shipped without a fold arm), so emit
+        RAISES ValueError naming the kind BEFORE persisting or pushing anything: a persisted
+        kindless/unfoldable line would raise on every future rebuild and brick host boot.
         Gate lifecycle: "pending_approval" OPENS the room gate (idempotent, one call per held
         approval); "gate_resolved" CLOSES it and pushes nothing (host-internal control plane).
         """
@@ -181,6 +198,14 @@ class HostBridge:
             # dispatcher only emits for live runs. CLOSED room: RoomClosedError the same.
             data = payload if isinstance(payload, dict) else {}
             kind = str(data.get("kind", ""))
+            # D1 guard: refuse to persist a kind without a fold arm (fail loud, before any
+            # store write or wire push). See _EMIT_PERSISTABLE_KINDS and the docstring.
+            if kind not in _EMIT_PERSISTABLE_KINDS:
+                raise ValueError(
+                    f"emit: event kind {kind!r} has no fold arm; refusing to persist "
+                    "(add a fold arm in RoomSessionManager._fold_event and extend "
+                    "_EMIT_PERSISTABLE_KINDS first)"
+                )
             wire_payload = data.get("payload")
             if not isinstance(wire_payload, dict):
                 wire_payload = {}
@@ -189,9 +214,11 @@ class HostBridge:
             return
         self._emit_to_room(room_id, self._build_event(event_type, payload))
 
-    def _build_event(self, event_type: str, payload: object, *, seq: int = 0) -> WireMessage:
+    def _build_event(self, event_type: str, payload: object, *, seq: int | None = None) -> WireMessage:
         """Map (event_type, payload) to a typed server event. The generic Event type carries the
-        caller-provided seq (the manager-assigned per-room store seq, B3-U2).
+        caller-provided seq (the manager-assigned per-room store seq, B3-U2) and REQUIRES it:
+        omitting seq for event_type "event" raises ValueError (N1 follow-up -- a silent default
+        would ship a bogus wire seq 0).
 
         The other typed events (Narration/PendingApproval/RoomStatus) carry no seq field -- this matches the
         existing Error pattern and the wire schema; see backend/wire/messages.py.
@@ -208,6 +235,11 @@ class HostBridge:
         if event_type == "room_status":
             return RoomStatus(status=str(data.get("status", "")))
         if event_type == "event":
+            if seq is None:
+                raise ValueError(
+                    "_build_event: event_type 'event' requires an explicit seq "
+                    "(the manager-assigned per-room store seq)"
+                )
             # The wire contract mandates a non-null 'payload' on Event (from_json validates it), so an
             # event emitted without a nested payload must still carry one. Default to an empty object;
             # this keeps turn_complete (and any future generic event) able to round-trip through from_json.
@@ -319,10 +351,26 @@ class HostBridge:
         # membership is an identity->character_id roster binding (roster is
         # engine-derived, request-lifecycle.md section 3.1 step 3), and the specs never
         # say leave drops it. Flagged as an assumption.
+        # CLOSED rooms (D2 follow-up, harness.md section 12 read-only ruling): a client
+        # in a CLOSED room may still LEAVE -- the connection is unbound and the normal
+        # room_left ack is returned, but NO room_left store event is appended (a closed
+        # room admits no new events; room_closed is already the room's last log entry).
+        # The ack's seq reuses the room_closed store event's seq (the room's final
+        # durable event; nothing can be appended after close, so no fresh seq exists).
         room_id = msg.room_id
         if not self._room_manager.has_room(room_id):
             return [Error(message=f"unknown room_id: {room_id}")]
+        room = self._room_manager.get_room(room_id)
         registry.unbind_connection(conn.conn_id)
+        if room.is_closed():
+            seq = self._room_manager.last_seq_for(room_id, "room_closed")
+            return [
+                Event(
+                    seq=seq,
+                    kind="room_left",
+                    payload={"room_id": room_id},
+                )
+            ]
         # Idempotent: a conn that was never bound still gets the ack (leaving twice is
         # not an error), so the frontend can treat room_left as "I am out".
         # Persist BEFORE emitting (B3-U2): wire Event.seq == store seq.
