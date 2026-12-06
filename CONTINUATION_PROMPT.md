@@ -329,12 +329,12 @@ The remaining backend work to carry the DoD:
 | **B3 HB3-7a resume/replay** | **DONE** -- U1-U3 merged to `master` (tip `d661877`, branch `feature/b3-resume-replay` deleted after fast-forward merge). Fixes P3 + P4. See the "B3 resume/replay -- DONE" section below. | Full suite **546 tests** (was 519 pre-B3 baseline arc: 517 -> 519 (U1) -> 535 (U2) -> 539 (U2 fixes) -> 546 (U3)). Independently adversarially reviewed per unit; U3 review BLOCKED on a real leak (DM steer text replayed to players), fixed and re-verified. |
 | **B4 HB3-7b history** | **DONE** -- U1-U3 merged to `master` (tip `4050bf7`, branch `feature/b4-history` deleted after fast-forward merge). Closes P5. See the "B4 history snapshot -- DONE" section below. | Full suite **560 tests** (was 553 pre-B4; 546 -> 553 (U1) -> 559 (U2) -> 560 (U3)). Independently adversarially reviewed per unit; U2's implementer was interrupted mid-run (coordinator completed the diff + fixed a latent SSE test bug) and the finished diff passed the normal review gate. |
 | **B5 steer completion (HB3-6b)** | **DONE** -- U1-U2 merged to `master` (tip `61a718b`, branch `feature/b5-steer` deleted after fast-forward merge). Closes HB3-6b. See the "B5 steer completion -- DONE" section below. | Full suite **572 tests** (was 570 after U1, 560 pre-B5). Independently adversarially reviewed per unit (16 + 9 break-tests). U2 review flagged W1 (manager/dispatcher composition split) as pre-existing, tracked above. |
-| **B6 room_status + close** | emit `room_status` on transitions + a room-close trigger/endpoint. | Mapping exists (host_bridge.py:170) but NO producer; no close path. Trivial. |
+| **B6 room_status + close** | **DONE** -- U1-U3 merged to `master` (tip `c0415ee`, branch `feature/b6-room-status-close` deleted after fast-forward merge). See the "B6 room_status + close -- DONE" section below. | Full suite **588 tests** (was 576 after U1, 572 pre-B6). Independently adversarially reviewed per unit (6 + 14 break-tests + docs audit). U2 needed a coordinator hand-fix in test_host_server.py (12 -> 13 action count; the implementer's allowed files did not include it). |
 | **B7 roster/character data path** | roster/character data to clients + public-field filtering. | Roster lives only in graph state; no wire feed. |
 
 Plus an **end-to-end integration pass** (real engine subprocess + real LLM env -- the built path was
 historically under-tested; see the "Two defects" lesson). B3+B4+B5 were the largest and are DONE; B1
-carried the most design risk and is DONE. Recommended order now: **B6 -> B7 -> integration pass
+carried the most design risk and is DONE. Recommended order now: **B7 -> integration pass
 (absorb W1)**.
 
 **Do not start the frontend until B1-B7 + the integration pass are done** (backend-first). When the
@@ -500,14 +500,43 @@ pendings; (c) post-reaper arrival folds as context; (d) mid-turn context injecti
 (spec says next turn, harness.md:179; request-lifecycle.md:267 "routed to the running graph"
 read as covering the decision path only).
 
-**Next immediate step:** **B6 (room_status + close)**: emit `room_status` on transitions + a
-room-close trigger/endpoint (mapping exists at host_bridge.py:170 but no producer; no close path).
-Then B7 (roster/character data path), then the integration pass -- which MUST absorb **W1** (the
-manager/dispatcher composition split; until fixed, the B5-U1 fold is prod-inert). Wire-freeze sweep
-carries: the `messages.py:185-186` Resume docstring (still claims history carries seq -- false,
-`History` has no seq field), the `wire-endpoints.md:70-74` emission-status rows (stale "not
-emitted" for narration/event), and the steer veto-only revisit item. Environment:
-`.venv/bin/python` (572-test baseline), `.venv/bin/ruff`, ASCII-only
+### B6 room_status + close -- DONE (2026-07-29)
+
+Design brief `/tmp/b6-design-brief.md` found the close trigger GENUINELY UNSPEC'D (one sentence,
+harness.md:209; no wire message, no DispatchAction, no in-flight semantics). Stakeholder ruling:
+build the sensible default now. Three units (`/tmp/b6-u1-review.md`, `/tmp/b6-u2-review.md`,
+`/tmp/b6-u3-review.md`):
+
+- **U1 `62f942c`** -- room_status producer: session_start success fans out `RoomStatus("ACTIVE")`
+  room-wide; join returns the current phase to the joiner sender-only (order: History,
+  room_joined, room_status). LIVE-ONLY: never persisted, no seq, not in _EMIT_PERSISTABLE_KINDS.
+  Uppercase vocabulary pinned. No emission on create/leave (docs do not spec those).
+- **U2 `3ca6bc7`** -- close path: new `room.close` client message (`RoomClose`, room_id only),
+  `DispatchAction.ROOM_CLOSE` + DM-only route guard, `_on_room_close` (13th action) with the
+  ordered sequence: unknown -> Error; already-CLOSED -> silent idempotent ack; open gate ->
+  decline waiter + close registry gate; live run -> dispatcher cancel; THEN `close_room`; THEN
+  room-wide `RoomStatus("CLOSED")`. No unbinds (closed rooms stay resume-only, B4). Handler
+  returns [] (the fan-out is the ack). Coordinator hand-fix: test_host_server.py action count
+  12 -> 13 + ROOM_CLOSE in the expected set.
+- **U3 `c0415ee`** -- docs: wire-endpoints room_status/narration/event rows now match reality
+  (closes the carried narration/event drift flag) + room.close client row; harness.md section 12
+  records the v1 close mechanism + the CLOSED-terminal tension with langgraph-design.md:73 as a
+  recorded limitation (not edited -- out of scope).
+
+Rulings recorded: (a) close trigger = DM-only `room.close` (stakeholder-approved); (b) idempotent
+re-close acks silently; (c) close ordering cancel/waiter/gate BEFORE close_room (close_room
+mutates lock/phase; post-close record_event raises); (d) membership survives close; (e) no
+connection unbinds.
+
+**Next immediate step:** **B7 (roster/character data path)**: roster/character data to clients +
+public-field filtering (roster lives only in graph state; no wire feed). Then the integration pass
+-- which MUST absorb **W1** (the manager/dispatcher composition split; until fixed, the B5-U1 fold
+is prod-inert) and the end-to-end run with the real engine + real LLM. Wire-freeze sweep carries:
+the `messages.py:185-186` Resume docstring (still claims history carries seq -- false), the steer
+veto-only revisit item, the request-lifecycle.md:271-272 in-flight-marker request (unimplemented,
+needs a schema change), and the B6 reviewer's non-blocking notes (session_start absent from
+WIRE_CLIENT_TYPES; error-intro drift). Environment: `.venv/bin/python` (588-test baseline),
+`.venv/bin/ruff`, ASCII-only
 hard, co-author convention per AGENTS.md (`-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)", no
 `--trailer`, `</dev/null>`). Workflow per unit: brief -> implement -> independent adversarial review ->
 commit on PASS.
