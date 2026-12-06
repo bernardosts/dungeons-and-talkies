@@ -72,10 +72,10 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Status: the engine, wire layer, harness loop, CANCEL flow, host/dispatcher, HB2 bootstrap, and HB3 room handlers (HB3-1..HB3-6 + HB3-9 + HB3-10 + S1) are DONE and merged. B1 session kickoff is now the lead unit: its design docs are LOCKED and staged on branch `feature/b1-session-kickoff` (D1-D7 reviewed twice, second pass PASS at `/tmp/b1-docs-resweep.md`, notes N1-N4 cosmetic only). The docs commit lands immediately after this file update; no code yet.
+## Status: the engine, wire layer, harness loop, CANCEL flow, host/dispatcher, HB2 bootstrap, HB3 room handlers (HB3-1..HB3-6 + HB3-9 + HB3-10 + S1), and B1 session kickoff (U1-U8) are DONE and merged. B1 landed on `master` via fast-forward merge of `feature/b1-session-kickoff` (branch deleted after merge); master tip is `d63454e`. See the "B1 session kickoff -- DONE" section below for the unit/commit list and accepted costs.
 
 The engine (MCP server) is complete (see above). The backend has been built from
-scratch in ordered Units, all merged to `master` (current HEAD `a50752e`):
+scratch in ordered Units, all merged to `master` (current HEAD `d63454e`):
 
 - **Unit 1 (shared helpers)** and **Unit 2 (state machine: room/session/turn-buffer)** - DONE, committed, reviewed.
 - **Unit 3 (wire layer - WebSocket/SSE)** - DONE, committed (U3-1..U3-6), reviewed PASS-WITH-FIXES. Wire layer complete.
@@ -308,7 +308,7 @@ The remaining backend work to carry the DoD:
 
 | Unit | Scope | Status / evidence |
 |---|---|---|
-| **B1 session kickoff** | DESIGN COMPLETE and adversarially reviewed; D1-D7 locked, docs staged on `feature/b1-session-kickoff`. Implementation is U1-U8 (section 7) -- NOT yet coded. | `start_session` (session_state.py:43) still called ONLY in tests; session_id never binds; `assemble_context` never loads roster/encounter; the DoD cannot run until U1-U8 land. Folds in the harness.md:36 world.create reconciliation flag. |
+| **B1 session kickoff** | **DONE** -- implemented as U1-U8 and merged to `master` (tip `d63454e`, branch deleted after fast-forward merge). See the "B1 session kickoff -- DONE" section below. | Full suite 506 tests (was 448 before B1); every unit independently adversarially reviewed. Accepted costs documented in the completion section. Folds in the harness.md:36 world.create reconciliation flag (via U6, with the RoomCreate description wire field deferred). |
 | **B2 HB3-8 `dm_tool_call`** | scoping brief (engine handle in bridge, async shape, approval interaction) + handler. | Routed + role-gated but NO handler -- silently dropped (host_server.py `if handler is None: return`). |
 | **B3 HB3-7a resume/replay** | event store wired + durable seq (fix P4) + resume handler incl. P3 `seq`-vs-`last_seq` fix. | `replay.py` EventLog dead; `HostBridge._seq` restarts at 1. LARGEST unit with B4. |
 | **B4 HB3-7b history** | narration persistence (P5) + `history` snapshot on join. | `History` (messages.py:231) never constructed; cold start / reconnect renders nothing. |
@@ -317,13 +317,39 @@ The remaining backend work to carry the DoD:
 | **B7 roster/character data path** | roster/character data to clients + public-field filtering. | Roster lives only in graph state; no wire feed. |
 
 Plus an **end-to-end integration pass** (real engine subprocess + real LLM env -- the built path was
-historically under-tested; see the "Two defects" lesson). B3+B4 are the largest; B1 carries the most
-design risk. Recommended order: **B1 (design first) -> B2 -> B3+B4 -> B5/B6/B7 -> integration pass**.
+historically under-tested; see the "Two defects" lesson). B3+B4 are the largest; B1 carried the most
+design risk and is DONE. Recommended order now: **B2 -> B3+B4 -> B5/B6/B7 -> integration pass**.
 
 **Do not start the frontend until B1-B7 + the integration pass are done** (backend-first). When the
 backend is 100% ready, freeze the wire contract, then any frontend (web chat, Telegram bot, etc.) can
 be built against it. Before frontend coding, run the AGENTS.md-mandated adversarial review of
 `docs/mvp/harness.md` against the engine's actual 16-tool surface.
+
+### B1 session kickoff -- DONE (merged)
+
+Merged to `master` by fast-forward; branch `feature/b1-session-kickoff` deleted after merge. Master tip
+`d63454e`. Full suite: **506 passed** (baseline was 448 before B1). Every unit passed an independent
+adversarial review (artifacts `/tmp/u1-review.md` ... `/tmp/u8-review.md` -- note `/tmp` is ephemeral).
+
+- **U1** `e543938` - session-state split: bind_world / start_session.
+- **U2** `6567600` - event-store: JSONL per-room log.
+- **U3** `dd5cf41` - room-session durable mutations + replay-fold rebuild.
+- **U4** `8642d95` - wire `session_start` message + DM-only route.
+- **U5** `093aa75` - async Handler seam.
+- **U6** `5ab7cc5` - ROOM_CREATE awaits engine world.create before room exists.
+- **U7** `c34bc73` - SESSION_START handler + run_turn flip removed.
+- **U8** `d63454e` - host_server wires engine into HostBridge + built-path regression.
+
+Accepted costs / notes from B1:
+1. `world.create` is called with `description=msg.name` because the RoomCreate wire message carries no
+   description field (U6 assumption; wire change deferred).
+2. `HostBridge._seq` still exists -- the durable per-room EventStore seq replaces it only partially; wire
+   Event seq still comes from `_next_seq()` (preflight P4 NOT fully closed; revisit in a later unit).
+3. The U7 handler reaches into `self._room_manager._lock` (private attribute) -- reviewer NOTE, not
+   BLOCK; refactor candidate.
+4. Orphaned engine world if the process dies between world.create success and the world_bound append
+   (documented failure mode 5).
+5. EventStore fsync default OFF.
 
 ## Next Session Focus (NEXT SESSION)
 
@@ -331,21 +357,17 @@ be built against it. Before frontend coding, run the AGENTS.md-mandated adversar
 frontend is DEFERRED until the backend is 100% ready. The next work is the backend units that carry the
 DoD (B1-B7 above), NOT the frontend.
 
-**HB3-1..HB3-6 + HB3-9 + HB3-10 + S1 are DONE and merged.** Preflight **P1 and P2 are FIXED**;
-**P3/P4/P5 remain OPEN** (they fold into B3/B4).
+**HB3-1..HB3-6 + HB3-9 + HB3-10 + S1 and B1 (U1-U8) are DONE and merged.** Preflight **P1 and P2 are
+FIXED**; **P3 remains OPEN**; **P4 is PARTIALLY closed by B1** (durable per-room EventStore exists, but
+wire Event seq still comes from `HostBridge._next_seq()` -- revisit in a later unit, likely B3);
+**P5 remains OPEN** (folds into B4).
 
-**Design phase is COMPLETE.** D1-D7 LOCKED and reviewed twice (PASS at `/tmp/b1-docs-resweep.md`, N1-N4
-cosmetic only); response contract = `session_started` {room_id, session_id, world_id, phase} to sender,
-Error on CLOSED/unknown. Implement U1-U8 in dependency order via the localdev skill pipeline (small model
-implements, independent adversarial review, commit on PASS). First unit: U1 session_state API (bind_world +
-start_session(session_id)). Micro-gap N2 (resweep): doc doesn't name the exception start_session raises with
-no bound world -- decide at U1 (recommend PhaseError), don't pre-decide.
-
-Next: U2 EventStore -> U3 RoomSession replay-fold -> U4 SessionStart wire -> U5 async Handler seam -> U6
-ROOM_CREATE world.create -> U7 SESSION_START handler + run_turn flip removal -> U8 host_server wiring +
-built-path regression. Environment: `.venv/bin/python` (425 baseline), `.venv/bin/ruff`, ASCII-only hard,
-co-author convention per AGENTS.md (`-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)", no `--trailer`,
-`</dev/null>`). Out of scope for B1 stays as section 6.
+**Next immediate step:** read the backlog table above and pick the next unit per the recommended order --
+that is **B2 (HB3-8 `dm_tool_call`)**: scoping brief (engine handle in bridge, async shape, approval
+interaction) + handler. Environment: `.venv/bin/python` (506-test baseline), `.venv/bin/ruff`, ASCII-only
+hard, co-author convention per AGENTS.md (`-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)", no
+`--trailer`, `</dev/null>`). Workflow per unit: brief -> implement -> independent adversarial review ->
+commit on PASS.
 
 Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code); stale
 `host_bridge.py:86` seq comment; S1 review flags (`gate_resolved` emit ordering, no try/finally
@@ -361,7 +383,8 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `a50752e` (docs refresh, on top of the S1 merge `1f492fd`).
-  `master` is at `a50752e`. Recent history: `a50752e` (docs), `1f492fd` (S1), `2d9cc05` (HB3-10),
-  `9a3c5d3` (HB3-9), `4ee5d0c` (HB3-6), `9cf19f0` (HB3-5), `a2bcc3a` (HB3-4). `master` is ~70+ commits
-  ahead of `origin/master` (NOT pushed). Working tree clean except this CONTINUATION_PROMPT.md update.
+- Latest commit at time of handoff: `d63454e` (B1 U8: host_server wires engine into HostBridge +
+  built-path regression). `master` is at `d63454e`. Recent B1 history: `d63454e` (U8), `c34bc73` (U7),
+  `5ab7cc5` (U6), `093aa75` (U5), `8642d95` (U4), `dd5cf41` (U3), `6567600` (U2), `e543938` (U1).
+  `master` is ahead of `origin/master` (NOT pushed). Working tree clean except this CONTINUATION_PROMPT.md
+  update.
