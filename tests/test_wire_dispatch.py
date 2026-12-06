@@ -31,10 +31,10 @@ from backend.wire import (
     route,
 )
 
-# SessionStart (U4) is not yet re-exported from the backend.wire package
-# (the package __init__ is out of U4's touch scope), so it is imported from
-# the defining module directly.
-from backend.wire.messages import SessionStart
+# SessionStart (U4) and RoomClose (B6-U2) are not yet re-exported from the
+# backend.wire package (the package __init__ is out of their touch scope), so
+# they are imported from the defining module directly.
+from backend.wire.messages import RoomClose, SessionStart
 
 
 def _registry() -> ConnectionRegistry:
@@ -261,6 +261,51 @@ def test_cancel_raises_when_conn_is_none() -> None:
         route(_input(Cancel(room_id="room-1"), registry, conn=None))
 
     assert str(excinfo.value) == "only the DM may cancel"
+
+
+def test_room_close_enum_member_value() -> None:
+    assert DispatchAction.ROOM_CLOSE.value == "room_close"
+
+
+def test_room_close_routes_when_conn_is_dm() -> None:
+    """B6-U2: room.close routes to ROOM_CLOSE for a DM conn, mirroring cancel."""
+    registry = _registry()
+    result = route(
+        _input(
+            RoomClose(room_id="room-1"),
+            registry,
+            conn=registry.register("conn-dm", identity="dm", role=Role.DM),
+        )
+    )
+
+    assert result.action == DispatchAction.ROOM_CLOSE
+    assert result.room_id == "room-1"
+    assert result.detail is None
+
+
+def test_room_close_raises_from_player_conn() -> None:
+    """B6-U2: close is DM-only; a PLAYER conn is refused at route level with the
+    same vocabulary as cancel."""
+    registry = _registry()
+    with pytest.raises(DispatchError) as excinfo:
+        route(
+            _input(
+                RoomClose(room_id="room-1"),
+                registry,
+                conn=registry.register("conn-2", identity="player", role=Role.PLAYER),
+            )
+        )
+
+    assert str(excinfo.value) == "only the DM may close the room"
+
+
+def test_room_close_raises_when_conn_is_none() -> None:
+    """B6-U2: mirrors cancel's None-conn handling (route raises DispatchError)."""
+    registry = _registry()
+    with pytest.raises(DispatchError) as excinfo:
+        route(_input(RoomClose(room_id="room-1"), registry, conn=None))
+
+    assert str(excinfo.value) == "only the DM may close the room"
 
 
 def test_session_start_enum_member_value() -> None:

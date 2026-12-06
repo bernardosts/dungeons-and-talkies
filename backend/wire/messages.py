@@ -177,6 +177,19 @@ class SessionStart(_WireMessageBase):
 
 
 @dataclass
+class RoomClose(_WireMessageBase):
+    """room.close: close the room (DM-only).
+
+    ``room_id`` identifies the room to close. Closing has NO direct server
+    response message: the close is acked by the room-wide
+    RoomStatus(status="CLOSED") fan-out (B6-U2 ruling).
+    """
+
+    _TYPE = "room.close"
+    room_id: str
+
+
+@dataclass
 class Resume(_WireMessageBase):
     """resume: reconnect and replay state events after last-seen seq.
 
@@ -267,6 +280,7 @@ WIRE_CLIENT_TYPES = frozenset(
         "dm_tool_call",
         "approval",
         "room.leave",
+        "room.close",
     }
 )
 
@@ -300,6 +314,7 @@ _DISPATCH: dict[str, type[WireMessage]] = {
     "dm_tool_call": DmToolCall,
     "approval": Approval,
     "room.leave": RoomLeave,
+    "room.close": RoomClose,
     "session_start": SessionStart,
     "narration": Narration,
     "event": Event,

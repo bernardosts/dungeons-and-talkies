@@ -24,6 +24,10 @@ What this unit covers (control path, harness-independent):
                 with an Error event (D7: session_start SOLELY owns the OPEN -> ACTIVE flip).
 - APPROVAL   -> resolve a held gate via HarnessDispatcher.set_room_decision (SYNC primitive).
 - CANCEL     -> schedule HarnessDispatcher.on_cancel as a task.
+- ROOM_CLOSE -> close the room (DM-only): decline any parked gate waiter, cancel a live run
+                through the dispatcher (awaited BEFORE close_room), then manager.close_room
+                (force-close + room_closed store event) and fan a room-wide, LIVE-ONLY
+                RoomStatus("CLOSED") out (B6-U2; the fan-out IS the ack, handler returns []).
 - CHAT_APPEND-> append the chat line to the room buffer (ROOM_MANAGER.add_chat, not a turn).
 - UNKNOWN    -> emit an error event to the room.
 
@@ -44,6 +48,7 @@ from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from backend.engine_client import EngineClient, EngineError
+from backend.harness.cancel import RunState
 from backend.harness.dispatcher import HarnessDispatcher
 from backend.room_session import RoomClosedError, RoomNotFoundError, RoomSessionManager
 from backend.session_state import Phase
@@ -56,6 +61,7 @@ from backend.wire.messages import (
     Narration,
     PendingApproval,
     Resume,
+    RoomClose,
     RoomCreate,
     RoomJoin,
     RoomLeave,
@@ -177,6 +183,7 @@ class HostBridge:
         self._register(session, DispatchAction.RUN_TURN, self._on_run_turn)
         self._register(session, DispatchAction.APPROVAL, self._on_approval)
         self._register(session, DispatchAction.CANCEL, self._on_cancel)
+        self._register(session, DispatchAction.ROOM_CLOSE, self._on_room_close)
         self._register(session, DispatchAction.CHAT_APPEND, self._on_chat)
         self._register(session, DispatchAction.DM_TOOL_CALL, self._on_dm_tool_call)
         self._register(session, DispatchAction.UNKNOWN, self._on_unknown)
@@ -677,6 +684,59 @@ class HostBridge:
 
     async def _on_cancel(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         self._schedule(asyncio.create_task(self._dispatcher.on_cancel(msg.room_id)))
+        return []
+
+    async def _on_room_close(self, msg: RoomClose, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+        # B6-U2 (harness.md section 12): close the room. DM-only -- the role gate lives in
+        # route() (wire/dispatch.py), like steer/cancel/session_start; this handler stays
+        # role-free by design. COORDINATOR RULINGS:
+        # a. Unknown room -> one Error, in the manager's unknown-room vocabulary (the same
+        #    RoomNotFoundError close_room itself raises for unknown rooms).
+        # b. Already CLOSED -> silent idempotent ack: return [], NO second room_closed store
+        #    event, no re-cancel, no second fan-out (a retried close is harmless).
+        # ORDER OF c/d/e IS LOAD-BEARING: cancel/waiter/gate steps happen BEFORE
+        # close_room, because close_room mutates the lock/phase and post-close
+        # record_event raises RoomClosedError -- a live run must cancel against a LIVE
+        # manager; do NOT rely on RoomClosedError as the close mechanism (it fires
+        # mid-graph on the fail-loud path instead).
+        # f. The close is acked by the room-wide RoomStatus("CLOSED") fan-out (LIVE-ONLY,
+        #    never persisted, no seq -- the B6-U1 seam); the handler returns [] (no direct
+        #    frames). Connections are NOT unbound (B4: closed rooms are resume-only;
+        #    membership survives).
+        # W1: every dispatcher interaction goes through self._dispatcher (the bridge's
+        #    injected reference); never reach for cancel.ROOM_MANAGER.
+        room_id = msg.room_id
+        try:
+            room = self._room_manager.get_room(room_id)
+        except RoomNotFoundError:
+            return [Error(message=f"unknown room_id: {room_id}")]
+        if room.is_closed():
+            # b. Idempotent: closing an already-CLOSED room is a no-op ack.
+            return []
+        # c. Open gate: decline the parked waiter with the same veto shape the steer and
+        #    cancel paths use (approval_id None decides ALL pending approvals), then close
+        #    the registry gate so no approval can resolve against a closing room. The
+        #    decision carries a done() guard in the dispatcher, so a missing/already-resolved
+        #    waiter is a deliberate no-op, never a crash.
+        if registry.has_gate(room_id):
+            self._dispatcher.set_room_decision(
+                room_id, {"action": "decline", "approval_id": None}
+            )
+            registry.close_gate(room_id)
+        # d. Live run (RUNNING or PAUSED_AT_GATE): cancel through the dispatcher and AWAIT
+        #    it, so the cancel path completes BEFORE close_room releases the lock and flips
+        #    the phase. IDLE rooms skip this (run_state_for defaults to IDLE for rooms the
+        #    dispatcher has never run).
+        if self._dispatcher.run_state_for(room_id) != RunState.IDLE:
+            await self._dispatcher.on_cancel(room_id)
+        # e. Force-close from ANY phase: clears thinking, releases the lock, clears the turn
+        #    buffer, drops the pending steer, and appends the room_closed store event (the
+        #    durable close fact; part of CLOSED-room resume replay by ruling).
+        self._room_manager.close_room(room_id)
+        # f. Room-wide CLOSED ack via the sink fan-out; LIVE-ONLY, no seq. Membership is
+        #    NOT unbound (B4 ruling).
+        self._emit_to_room(room_id, RoomStatus(status="CLOSED"))
+        # g. No direct frames: the fan-out above IS the ack.
         return []
 
     async def _on_chat(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:

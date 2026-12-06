@@ -14,6 +14,7 @@ Wire-contract gate rules enforced here:
 * ``dm_tool_call`` may only be issued by a connection whose role is ``DM``.
 * ``cancel`` may only be issued by a connection whose role is ``DM``.
 * ``session_start`` may only be issued by a connection whose role is ``DM``.
+* ``room.close`` may only be issued by a connection whose role is ``DM``.
 
 ``route`` returns a :class:`RouteResult` for every message type, including
 unknown types (``UNKNOWN``), so the caller can decide how to handle an
@@ -51,6 +52,7 @@ class DispatchAction(Enum):
     APPROVAL = "approval"
     RESUME = "resume"
     SESSION_START = "session_start"
+    ROOM_CLOSE = "room_close"
     UNKNOWN = "unknown"
 
 
@@ -175,6 +177,12 @@ def route(input: RouteInput) -> RouteResult:
             raise DispatchError("only the DM may start a session")
         return RouteResult(
             action=DispatchAction.SESSION_START, room_id=room_id, detail=None
+        )
+    if mtype == "room.close":
+        if conn is None or conn.role != Role.DM:
+            raise DispatchError("only the DM may close the room")
+        return RouteResult(
+            action=DispatchAction.ROOM_CLOSE, room_id=room_id, detail=None
         )
 
     # Unknown wire type: a routing decision, not an error.

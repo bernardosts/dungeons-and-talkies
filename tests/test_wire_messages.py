@@ -34,10 +34,10 @@ from backend.wire import (
 
 # SessionStart (U4) is not yet re-exported from the backend.wire package
 # (the package __init__ is out of U4's touch scope), so it is imported from
-# the defining module directly.
-from backend.wire.messages import SessionStart
+# the defining module directly. RoomClose (B6-U2) is imported the same way.
+from backend.wire.messages import RoomClose, SessionStart
 
-# The 16 message types: 10 client + 6 server.
+# The 17 message types: 11 client + 6 server.
 TYPES = [
     ("room.create", RoomCreate),
     ("room.join", RoomJoin),
@@ -49,6 +49,7 @@ TYPES = [
     ("dm_tool_call", DmToolCall),
     ("approval", Approval),
     ("room.leave", RoomLeave),
+    ("room.close", RoomClose),
     ("narration", Narration),
     ("event", Event),
     ("room_status", RoomStatus),
@@ -74,6 +75,7 @@ TYPE_FIELDS = {
         "room_id": "r1",
     },
     "room.leave": {"room_id": "r1"},
+    "room.close": {"room_id": "r1"},
     "resume": {"seq": 42, "room_id": "r1"},
     "narration": {"text": "hi"},
     "event": {"seq": 1, "kind": "state", "payload": {"x": 1}},
@@ -84,8 +86,8 @@ TYPE_FIELDS = {
 }
 
 
-def test_round_trip_for_all_16_types():
-    """from_json(msg.to_json()) == msg for every one of the 16 types."""
+def test_round_trip_for_all_17_types():
+    """from_json(msg.to_json()) == msg for every one of the 17 types."""
     for type_, cls in TYPES:
         msg = cls(**TYPE_FIELDS[type_])
         assert from_json(msg.to_json()) == msg
@@ -122,8 +124,8 @@ def test_approval_omits_and_includes_edits():
     assert data_with_edits["edits"] == {"e": 1}
 
 
-def test_from_json_maps_each_of_16_types_to_correct_dataclass():
-    """16 assertions: each known type string maps to its dataclass."""
+def test_from_json_maps_each_of_17_types_to_correct_dataclass():
+    """17 assertions: each known type string maps to its dataclass."""
     for type_, cls in TYPES:
         raw = {"type": type_, "room_id": "r1", **TYPE_FIELDS[type_]}
         # room.create is the bootstrap message and must NOT carry a room_id.
@@ -177,9 +179,9 @@ def test_deterministic_room_create_string():
 
 def test_all_types_cover_and_disjoint():
     assert ALL_TYPES == WIRE_CLIENT_TYPES | WIRE_SERVER_TYPES
-    assert len(WIRE_CLIENT_TYPES) == 10
+    assert len(WIRE_CLIENT_TYPES) == 11
     assert len(WIRE_SERVER_TYPES) == 6
-    assert len(ALL_TYPES) == 16
+    assert len(ALL_TYPES) == 17
     assert WIRE_CLIENT_TYPES.isdisjoint(WIRE_SERVER_TYPES)
 
 
@@ -314,6 +316,24 @@ def test_session_start_to_json_is_deterministic():
 def test_session_start_missing_room_id_raises():
     with pytest.raises(WireValidationError):
         from_json('{"type":"session_start"}')
+
+
+def test_room_close_minimal_round_trip():
+    """B6-U2: room.close carries only the room_id envelope (no payload fields)."""
+    msg = from_json('{"type":"room.close","room_id":"r1"}')
+    assert isinstance(msg, RoomClose)
+    assert msg.room_id == "r1"
+    assert msg.to_json() == '{"room_id":"r1","type":"room.close"}'
+
+
+def test_room_close_missing_room_id_raises():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"room.close"}')
+
+
+def test_room_close_null_room_id_raises():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"room.close","room_id":null}')
 
 
 def test_session_start_null_room_id_raises():

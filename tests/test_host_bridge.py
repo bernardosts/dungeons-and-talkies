@@ -33,6 +33,7 @@ from backend.wire.messages import (
     Narration,
     PendingApproval,
     Resume,
+    RoomClose,
     RoomCreate,
     RoomJoin,
     RoomLeave,
@@ -126,6 +127,7 @@ def test_register_wires_all_control_actions() -> None:
         DispatchAction.RUN_TURN,
         DispatchAction.APPROVAL,
         DispatchAction.CANCEL,
+        DispatchAction.ROOM_CLOSE,
         DispatchAction.CHAT_APPEND,
         DispatchAction.UNKNOWN,
         DispatchAction.ROOM_CREATE,
@@ -1138,8 +1140,9 @@ def test_register_wires_steer() -> None:
     assert session.handlers[DispatchAction.STEER] == bridge._on_steer
     # (U7: SESSION_START joined the table, so the count grew from 9 to 10;
     # HB3-8: DM_TOOL_CALL joined, so the count grew to 11; B3-U3: RESUME
-    # joined, so the count is now 12.)
-    assert len(session.handlers) == 12
+    # joined, so the count grew to 12; B6-U2: ROOM_CLOSE joined, so the
+    # count is now 13.)
+    assert len(session.handlers) == 13
 
 
 # --------------------------------------------------------------------------- #
@@ -2822,3 +2825,187 @@ async def test_room_status_is_live_only_never_persisted(tmp_path) -> None:
     kinds_after_join = [e.kind for e in store.replay(rid)]
     assert "room_status" not in kinds_after_join
     assert kinds_after_join == kinds_after_start + ["membership_changed", "room_joined"]
+
+
+# ---------------------------------------------------------------------------
+# B6-U2: room close path (room.close -> _on_room_close)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_room_close_happy_path_fans_out_closed_and_persists_once(tmp_path) -> None:
+    """Happy close: a DM closes an ACTIVE room. The handler returns [] (NO direct
+    frames -- the room-wide fan-out IS the ack); BOTH bound members observe exactly
+    one RoomStatus("CLOSED") frame at their sink; the store gains exactly ONE
+    room_closed event (the last log entry)."""
+    from backend.wire.messages import from_json
+
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")
+    manager.bind_world(rid, "w-1")
+    manager.start_session(rid, "s-1")  # ACTIVE room
+    dm = registry.register("c-dm", None, Role.DM)
+    registry.register("c-player", None, Role.PLAYER)
+    registry.bind_connection("c-dm", rid)
+    registry.bind_connection("c-player", rid)
+    bridge._sink.subscribe("c-dm")
+    bridge._sink.subscribe("c-player")
+
+    events = await bridge._on_room_close(RoomClose(room_id=rid), registry, dm)
+
+    # Ruling g: no direct frames from the handler.
+    assert events == []
+    # Ruling f: room-wide CLOSED ack observed at every bound member's sink.
+    for cid in ("c-dm", "c-player"):
+        frames = bridge._sink.drain(cid)
+        assert len(frames) == 1, cid
+        parsed = from_json(frames[0])
+        assert isinstance(parsed, RoomStatus), cid
+        assert parsed.status == "CLOSED", cid
+    # Ruling e: exactly ONE room_closed store event, appended by close_room.
+    kinds = [e.kind for e in store.replay(rid)]
+    assert kinds.count("room_closed") == 1
+    assert kinds[-1] == "room_closed"
+    assert manager.get_room(rid).is_closed()
+    # Ruling 4: no connection unbinding -- membership survives the close (B4).
+    assert registry.lookup_by_room(rid)  # still bound
+
+
+@pytest.mark.asyncio
+async def test_room_close_idempotent_second_close_is_silent_ack(tmp_path) -> None:
+    """Ruling b: a retried close on a CLOSED room is a silent idempotent ack --
+    [], NO second room_closed store event, no second fan-out."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")
+    dm = registry.register("c-dm", None, Role.DM)
+    registry.bind_connection("c-dm", rid)
+    bridge._sink.subscribe("c-dm")
+
+    first = await bridge._on_room_close(RoomClose(room_id=rid), registry, dm)
+    assert first == []
+    assert len(bridge._sink.drain("c-dm")) == 1  # the first close's CLOSED fan-out
+
+    second = await bridge._on_room_close(RoomClose(room_id=rid), registry, dm)
+    assert second == []
+    # No second fan-out...
+    assert bridge._sink.drain("c-dm") == []
+    # ...and no second room_closed event.
+    kinds = [e.kind for e in store.replay(rid)]
+    assert kinds.count("room_closed") == 1
+
+
+@pytest.mark.asyncio
+async def test_room_close_unknown_room_returns_one_error() -> None:
+    """Ruling a: unknown room -> exactly ONE Error in the manager's unknown-room
+    vocabulary (the same RoomNotFoundError close_room raises); nothing is fanned
+    out and no fan-out frame is pushed."""
+    bridge, registry, _sink = _bridge()
+    dm = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_room_close(
+        RoomClose(room_id="no-such-room"), registry, dm
+    )
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert events[0].message == "unknown room_id: no-such-room"
+    assert bridge._sink.all_frames() == []
+
+
+@pytest.mark.asyncio
+async def test_room_close_during_gate_declines_waiter_then_cancels(tmp_path) -> None:
+    """Ruling c (then d): with the registry gate OPEN and the run PAUSED_AT_GATE,
+    close declines the parked waiter with the cancel/steer veto vocabulary, closes
+    the registry gate, then cancels the run through the dispatcher -- all BEFORE
+    close_room. Ordering is observed via a shared call log spied on both dispatcher
+    seams (decline -> on_cancel -> close_room)."""
+    from backend.wire.messages import from_json
+
+    log: list[str] = []
+
+    class _GateSpyDispatcher(FakeDispatcher):
+        def set_room_decision(self, room_id: str, decision: dict) -> None:
+            log.append("decline")
+            super().set_room_decision(room_id, decision)
+
+        async def on_cancel(self, room_id: str) -> None:
+            log.append("on_cancel")
+            await super().on_cancel(room_id)
+
+    class _SpyCloseManager(RoomSessionManager):
+        def close_room(self, room_id: str) -> None:
+            log.append("close_room")
+            super().close_room(room_id)
+
+    store = JsonlEventStore(tmp_path)
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    manager = _SpyCloseManager(store)
+    dispatcher = _GateSpyDispatcher()
+    dispatcher.run_state = RunState.PAUSED_AT_GATE
+    bridge = HostBridge(dispatcher, manager, registry, sink)
+    rid = _room()
+    manager.create_room(rid, "code")
+    dm = registry.register("c-dm", None, Role.DM)
+    registry.bind_connection("c-dm", rid)
+    bridge._sink.subscribe("c-dm")
+    registry.open_gate(rid)  # what the pending_approval emit would have done
+
+    events = await bridge._on_room_close(RoomClose(room_id=rid), registry, dm)
+
+    assert events == []
+    # The parked waiter was declined (decision observed at the dispatcher seam)...
+    assert dispatcher.decisions == [
+        (rid, {"action": "decline", "approval_id": None})
+    ]
+    # ...and the registry gate is closed.
+    assert registry.has_gate(rid) is False
+    # Ruling order: decline -> on_cancel -> close_room (cancel/waiter/gate BEFORE
+    # close_room; close_room mutates lock/phase and post-close record_event raises).
+    assert log == ["decline", "on_cancel", "close_room"]
+    # Room CLOSED, acked by the fan-out; no crash anywhere on the path.
+    assert manager.get_room(rid).is_closed()
+    parsed = from_json(bridge._sink.drain("c-dm")[0])
+    assert isinstance(parsed, RoomStatus) and parsed.status == "CLOSED"
+
+
+@pytest.mark.asyncio
+async def test_room_close_running_room_cancels_before_close_room(tmp_path) -> None:
+    """Ruling d: a RUNNING room's close invokes dispatcher.on_cancel and AWAITs it
+    BEFORE manager.close_room (the run cancels against a LIVE manager; RoomClosedError
+    is NOT the close mechanism). Seam-level proof: the bridge harness cannot drive a
+    live graph, so ordering is observed via a shared call log spied on the
+    dispatcher and manager seams -- the same spies the real objects satisfy."""
+    log: list[str] = []
+
+    class _SpyDispatcher(FakeDispatcher):
+        async def on_cancel(self, room_id: str) -> None:
+            log.append("on_cancel")
+            await super().on_cancel(room_id)
+
+    class _SpyCloseManager(RoomSessionManager):
+        def close_room(self, room_id: str) -> None:
+            log.append("close_room")
+            super().close_room(room_id)
+
+    store = JsonlEventStore(tmp_path)
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    manager = _SpyCloseManager(store)
+    dispatcher = _SpyDispatcher()
+    dispatcher.run_state = RunState.RUNNING
+    bridge = HostBridge(dispatcher, manager, registry, sink)
+    rid = _room()
+    manager.create_room(rid, "code")
+    dm = registry.register("c-dm", None, Role.DM)
+    registry.bind_connection("c-dm", rid)
+    bridge._sink.subscribe("c-dm")
+
+    events = await bridge._on_room_close(RoomClose(room_id=rid), registry, dm)
+
+    assert events == []
+    assert dispatcher.cancel_calls == [rid]
+    assert log == ["on_cancel", "close_room"]
+    assert manager.get_room(rid).is_closed()

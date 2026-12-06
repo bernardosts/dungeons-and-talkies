@@ -83,8 +83,8 @@ def test_routes_expose_sse_inbound_health() -> None:
             assert resp.status_code == 200
 
 
-def test_hb1_emitter_wired_and_bridge_register_wires_twelve_actions() -> None:
-    """(b) The HB1 emitter seam is registered on the dispatcher; HostBridge.register wires exactly 12 actions."""
+def test_hb1_emitter_wired_and_bridge_register_wires_thirteen_actions() -> None:
+    """(b) The HB1 emitter seam is registered on the dispatcher; HostBridge.register wires exactly 13 actions."""
     # The stack lives on app.state only after the ASGI lifespan has run, so drive it through a
     # TestClient context (which enters the lifespan) rather than reading app.state directly.
     with TestClient(_app()) as client:
@@ -92,8 +92,8 @@ def test_hb1_emitter_wired_and_bridge_register_wires_twelve_actions() -> None:
         # bridge.emit is a bound method (a fresh object per attribute access), so compare with ==, not
         # identity; register_emitter stored exactly this callable and reads it live during turns.
         assert client.app.state.dispatcher._emitter == client.app.state.bridge.emit
-        # HostBridge.register wires exactly the 12 control-path actions (HB3-8 added
-        # DM_TOOL_CALL; B3-U3 added RESUME).
+        # HostBridge.register wires exactly the 13 control-path actions (HB3-8 added
+        # DM_TOOL_CALL; B3-U3 added RESUME; B6-U2 added ROOM_CLOSE).
         session = FakeSession()
         client.app.state.bridge.register(session)
         assert set(session.handlers.keys()) == {
@@ -109,6 +109,7 @@ def test_hb1_emitter_wired_and_bridge_register_wires_twelve_actions() -> None:
             DispatchAction.STEER,
             DispatchAction.DM_TOOL_CALL,
             DispatchAction.RESUME,
+            DispatchAction.ROOM_CLOSE,
         }
 
 
