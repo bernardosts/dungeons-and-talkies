@@ -194,13 +194,16 @@ scratch in ordered Units, all merged to `master` (current HEAD `d661877`):
   `JsonlEventStore` by default, `DNT_EVENT_ROOT`); `HostBridge._seq`/`_next_seq` REMOVED -- one
   per-room durable seq space, wire Event.seq == store seq (B3-U2). `backend/wire/replay.py` `EventLog`
   remains dead code (the store supersedes it; deletion is a cleanup candidate).
-- **P5 (BLOCKER, OPEN)**: `narration` is never persisted. B3's resume is an honest PARTIAL resume
-  (events only, no narration/history); full resume honesty lands with B4.
+- **P5 (FIXED by B4, 2026-07-29)**: narration is now persisted BEFORE fan-out (B4-U1, `64e1216`)
+  and the join-time `History` snapshot exists (B4-U2, `8c60849`): narration tail (cap 100),
+  roster = membership map, encounter = {} placeholder pending B7. Residue: the `messages.py:185-186`
+  Resume docstring still claims history carries seq (wire-freeze item).
 
 ### Remaining HB3 + flags
 - **HB3-8 (`dm_tool_call`)**: DONE as B2 (merge `0605d7f`) -- see the "B2 dm_tool_call -- DONE" section below.
 - **HB3-7a (`resume` event replay)**: DONE as B3 (merge `d661877`) -- see the "B3 resume/replay --
-  DONE" section below. **HB3-7b (history snapshot)** remains, as B4, pending P5 (narration persistence).
+  DONE" section below. **HB3-7b (history snapshot)**: DONE as B4 (merge `4050bf7`) -- see the
+  "B4 history snapshot -- DONE" section below.
   Unregistered actions are silently skipped (`host_server.py:99-100`, `ws_transport.py:176-177`).
 - Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code);
   harness.md:36 world.create reconciliation; HB3-6b steer folding. (The stale `host_bridge.py:86`
@@ -317,14 +320,14 @@ The remaining backend work to carry the DoD:
 | **B1 session kickoff** | **DONE** -- implemented as U1-U8 and merged to `master` (tip `d63454e`, branch deleted after fast-forward merge). See the "B1 session kickoff -- DONE" section below. | Full suite 506 tests (was 448 before B1); every unit independently adversarially reviewed. Accepted costs documented in the completion section. Folds in the harness.md:36 world.create reconciliation flag (via U6, with the RoomCreate description wire field deferred). |
 | **B2 HB3-8 `dm_tool_call`** | **DONE** -- single commit merged to `master` at `0605d7f` (branch `feature/b2-dm-tool-call` deleted after fast-forward merge). See the "B2 dm_tool_call -- DONE" section below. | Full suite **517 tests** (was 506 before B2). Independently adversarially reviewed: verdict **PASS**, 14 break-tests (`/tmp/b2-review.md`, `/tmp/b2_break_test.py` -- `/tmp` ephemeral). |
 | **B3 HB3-7a resume/replay** | **DONE** -- U1-U3 merged to `master` (tip `d661877`, branch `feature/b3-resume-replay` deleted after fast-forward merge). Fixes P3 + P4. See the "B3 resume/replay -- DONE" section below. | Full suite **546 tests** (was 519 pre-B3 baseline arc: 517 -> 519 (U1) -> 535 (U2) -> 539 (U2 fixes) -> 546 (U3)). Independently adversarially reviewed per unit; U3 review BLOCKED on a real leak (DM steer text replayed to players), fixed and re-verified. |
-| **B4 HB3-7b history** | narration persistence (P5) + `history` snapshot on join. | `History` (messages.py:231) never constructed; cold start / reconnect renders nothing. |
+| **B4 HB3-7b history** | **DONE** -- U1-U3 merged to `master` (tip `4050bf7`, branch `feature/b4-history` deleted after fast-forward merge). Closes P5. See the "B4 history snapshot -- DONE" section below. | Full suite **560 tests** (was 553 pre-B4; 546 -> 553 (U1) -> 559 (U2) -> 560 (U3)). Independently adversarially reviewed per unit; U2's implementer was interrupted mid-run (coordinator completed the diff + fixed a latent SSE test bug) and the finished diff passed the normal review gate. |
 | **B5 steer completion (HB3-6b)** | dm_instruction folding + DM-role gate + steer-as-gate-decision semantics. | `_on_steer` is minimal-v1 (buffer append only); steer-during-gate is REFUSED, spec wants it consumed as a decision. |
 | **B6 room_status + close** | emit `room_status` on transitions + a room-close trigger/endpoint. | Mapping exists (host_bridge.py:170) but NO producer; no close path. Trivial. |
 | **B7 roster/character data path** | roster/character data to clients + public-field filtering. | Roster lives only in graph state; no wire feed. |
 
 Plus an **end-to-end integration pass** (real engine subprocess + real LLM env -- the built path was
-historically under-tested; see the "Two defects" lesson). B3+B4 are the largest; B1 carried the most
-design risk and is DONE. Recommended order now: **B3+B4 -> B5/B6/B7 -> integration pass** (B2 is DONE).
+historically under-tested; see the "Two defects" lesson). B3+B4 were the largest and are DONE; B1
+carried the most design risk and is DONE. Recommended order now: **B5 -> B6/B7 -> integration pass**.
 
 **Do not start the frontend until B1-B7 + the integration pass are done** (backend-first). When the
 backend is 100% ready, freeze the wire contract, then any frontend (web chat, Telegram bot, etc.) can
@@ -420,7 +423,9 @@ reviewer's break-tests flipped as expected (`.venv/bin/python -m pytest /tmp/b3-
 B3 coordinator decisions (recorded for future units):
 - Replay is sender-only; `dm_tool_result` IS persisted and IS replayed to the resuming connection
   (privacy caveat accepted -- resolve before wire-freeze if it matters).
-- B3's resume is an honest PARTIAL resume: events only, no narration/history (B4 / P5).
+- B3's resume was an honest PARTIAL resume: events only, no narration/history (B4 / P5). NOW CLOSED:
+  narration persists (B4-U1) and joins get a `History` snapshot (B4-U2); resume itself stays
+  EVENTS-ONLY by ruling (history is join-only, Q3).
 - `backend/wire/replay.py` `EventLog` is confirmed dead code superseded by the store; deletion is a
   cleanup candidate, not a blocker.
 - `last_seq_for` in store mode replays the room log per call (O(n) + file re-read); fine for MVP,
@@ -432,15 +437,40 @@ B3 coordinator decisions (recorded for future units):
 frontend is DEFERRED until the backend is 100% ready. The next work is the backend units that carry the
 DoD (B1-B7 above), NOT the frontend.
 
-**HB3-1..HB3-6 + HB3-8 + HB3-9 + HB3-10 + S1, B1 (U1-U8), B2, and B3 (U1-U3) are DONE and merged.**
-Preflight **P1-P4 are FIXED**; **P5 remains OPEN** (narration persistence, folds into B4).
+**HB3-1..HB3-6 + HB3-8 + HB3-9 + HB3-10 + S1, B1 (U1-U8), B2, B3 (U1-U3), and B4 (U1-U3) are DONE and merged.**
+Preflight **P1-P5 are ALL FIXED**.
 
-**Next immediate step:** read the backlog table above and pick the next unit per the recommended order --
-that is **B4 (HB3-7b history)**: narration persistence (fixing preflight **P5**) + a `history` snapshot
-on join/reconnect (`History` wire message exists at `backend/wire/messages.py:231` but is never
-constructed; a cold client currently renders nothing). B4 makes resume fully honest. It likely needs
-the same design pass B3 got (what goes in the snapshot, which kinds, dedupe against resume replay).
-Environment: `.venv/bin/python` (546-test baseline), `.venv/bin/ruff`, ASCII-only
+### B4 history snapshot -- DONE (2026-07-29)
+
+Closes **P5**. Three units, each independently reviewed (`/tmp/b4-design-brief.md`,
+`/tmp/b4-u1-review.md`, `/tmp/b4-u2-review.md`, `/tmp/b4-u3-review.md`):
+
+- **U1 `64e1216`** -- `HostBridge.emit()` persists narration BEFORE fan-out as stored kind
+  `"narration"`, payload `{"text", "speaker"}` (speaker None when the emitter gives none);
+  live seq-less `Narration` wire message unchanged; matching fold arm; cancelled-turn
+  narration persists by ruling (the words were said).
+- **U2 `8c60849`** -- `_on_room_join` returns `[History, Event(room_joined)]` in that order:
+  narration tail bounded by `NARRATION_HISTORY_TAIL = 100` (module constant), roster = copy of
+  membership map, encounter = {} (B7 placeholder). Ends the B3 `manager._event_store` reach-in:
+  new public `RoomSessionManager.replay_events()` / `has_event_store()`; `_on_resume` refactored
+  onto them (behavior unchanged). Resume stays EVENTS-ONLY (ruling: history is join-only; no
+  `seq` field on `History`). Coordinator also fixed a latent test bug the 2-frame join exposed:
+  `sse.iter_text()` per loop iteration raises StreamConsumed on the second call.
+- **U3 `4050bf7`** -- resume replay excludes `dm_tool_result` unless the resuming conn's role is
+  `Role.DM`, fail-closed on unknown roles (closes RISK 8, a privacy hole live since B3 where a
+  resumed player could receive DM tool results). Doc close-out in `harness.md` +
+  `wire-endpoints.md`: join-only history, exclusive-seq anchoring (highest Event seq; History
+  carries no seq), v1 limitations recorded (chat not in History, dual narration shape -- live
+  `Narration` no-seq vs replayed `Event(kind="narration")` -- mid-run join interleaving,
+  closed rooms resume-only, storeless manager -> empty narration / resume refused).
+
+**Next immediate step:** **B5 (steer completion, HB3-6b)**: dm_instruction folding + DM-role gate +
+steer-as-gate-decision semantics (`_on_steer` is minimal-v1: buffer append only; steer-during-gate is
+REFUSED, spec wants it consumed as a decision). Then B6 (room_status + close), B7 (roster/character
+data path), then the integration pass. Wire-freeze sweep carries: the `messages.py:185-186` Resume
+docstring (still claims history carries seq -- false, `History` has no seq field) and the
+`wire-endpoints.md:70-74` emission-status rows (stale "not emitted" for narration/event, now in
+tension with the corrected preamble). Environment: `.venv/bin/python` (560-test baseline), `.venv/bin/ruff`, ASCII-only
 hard, co-author convention per AGENTS.md (`-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)", no
 `--trailer`, `</dev/null>`). Workflow per unit: brief -> implement -> independent adversarial review ->
 commit on PASS.
