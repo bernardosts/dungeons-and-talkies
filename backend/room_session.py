@@ -13,6 +13,14 @@ to an optional EventStore (UNIT U3); at construction with a store, all rooms
 are reconstructed by replaying and folding the per-room logs (D3). With no
 store the manager is pure in-memory, exactly as before.
 
+B3-U2 (seq source of truth): the manager is the SOLE writer and assigner of
+the per-room seq that also travels on the wire (``Event.seq``). Two accessors
+serve the host bridge: ``record_event`` (append a wire-only kind and return
+its seq) and ``last_seq_for`` (look up the seq of an event the manager
+already appended itself, e.g. room_created / session_started). With no store
+configured, an in-memory per-room counter assigns the SAME numbering (first
+event = 1, every room event consumes one seq); nothing is written to disk.
+
 Domain-neutral: this module owns no game logic and imports no engine package.
 All room/session state is delegated to the composed modules above.
 """
@@ -51,20 +59,32 @@ class RoomSessionManager:
         self._thinking: set[str] = set()
         self._queued: dict[str, list] = {}
         self._event_store = event_store
+        # No-store fallback seq tracking (B3-U2): room_id -> last assigned seq
+        # and room_id -> [(seq, kind)] log, populated ONLY when no EventStore
+        # is configured. With a store the store itself is the seq source, so
+        # these stay empty (and last_seq_for reads the store instead).
+        self._mem_seq: dict[str, int] = {}
+        self._mem_kinds: dict[str, list[tuple[int, str]]] = {}
         if event_store is not None:
             self._rebuild(event_store)
 
     # ------------------------------------------------------------------
     # EventStore integration (UNIT U3)
     # ------------------------------------------------------------------
-    def _append_event(self, room_id: str, kind: str, payload: dict) -> None:
-        """Append to the durable log when a store is configured; no-op otherwise.
+    def _append_event(self, room_id: str, kind: str, payload: dict) -> int:
+        """Append to the durable log when a store is configured and return the
+        store-assigned per-room seq; with no store, track the same numbering
+        in memory (first event per room = 1) and return that seq.
 
         Called AFTER the in-memory mutation succeeded, so a failed mutation
         persists nothing.
         """
         if self._event_store is not None:
-            self._event_store.append(room_id, kind, payload)
+            return self._event_store.append(room_id, kind, payload)
+        seq = self._mem_seq.get(room_id, 0) + 1
+        self._mem_seq[room_id] = seq
+        self._mem_kinds.setdefault(room_id, []).append((seq, kind))
+        return seq
 
     def _rebuild(self, event_store: EventStore) -> None:
         """Reconstruct in-memory state by replaying every room's log (D3).
@@ -118,6 +138,12 @@ class RoomSessionManager:
             self._buffers[room_id].append(payload["turn_request"])
         elif kind == "steer":
             # Log-only event: no in-memory state change.
+            pass
+        elif kind in ("turn_complete", "dm_tool_result", "room_joined", "room_left"):
+            # Wire-only kinds persisted by RoomSessionManager.record_event
+            # (B3-U2): replayable log entries with NO in-memory state change
+            # (log-only, like steer). Without these arms, a host restart that
+            # rebuilds from a log containing them would fail loud in fold.
             pass
         else:
             raise ValueError(
@@ -233,6 +259,48 @@ class RoomSessionManager:
         if session.is_closed():
             raise RoomClosedError(f"room {room_id} is closed")
         self._append_event(room_id, "steer", payload)
+
+    # ------------------------------------------------------------------
+    # B3-U2: seq source of truth (wire Event.seq == the per-room seq here)
+    # ------------------------------------------------------------------
+    def record_event(self, room_id: str, kind: str, payload: dict) -> int:
+        """Append a wire-only event (turn_complete, dm_tool_result,
+        room_joined, room_left, ...) and return the per-room seq assigned.
+
+        Keeps the manager the SOLE store writer: the host bridge persists
+        BEFORE emitting the wire Event, so wire Event.seq always equals the
+        seq of the store event. Unknown room raises RoomNotFoundError; a
+        CLOSED room raises RoomClosedError (can't-happen backstop: the bridge
+        handlers guard closed rooms before reaching this).
+        """
+        session = self._require_room(room_id)
+        if session.is_closed():
+            raise RoomClosedError(f"room {room_id} is closed")
+        return self._append_event(room_id, kind, payload)
+
+    def last_seq_for(self, room_id: str, kind: str) -> int:
+        """Return the seq of the LATEST event of ``kind`` for this room.
+
+        For kinds the manager already appends itself (room_created,
+        session_started): the bridge must NOT append a second event (a
+        duplicate room_created corrupts rebuild), so it looks the seq up here
+        instead. With a store, scans the replayed log; without one, scans the
+        in-memory kind log. Unknown room raises RoomNotFoundError; a room
+        with no event of that kind raises ValueError (fail loud).
+        """
+        self._require_room(room_id)
+        if self._event_store is not None:
+            last: int | None = None
+            for event in self._event_store.replay(room_id):
+                if event.kind == kind:
+                    last = event.seq  # replay is seq-ordered: last match wins
+            if last is None:
+                raise ValueError(f"no {kind!r} event for room {room_id!r}")
+            return last
+        for seq, logged_kind in reversed(self._mem_kinds.get(room_id, [])):
+            if logged_kind == kind:
+                return seq
+        raise ValueError(f"no {kind!r} event for room {room_id!r}")
 
     def flush_buffer(self, room_id: str) -> list[dict]:
         """Return the flushed turn_requests (FIFO) and CLEAR the buffer.

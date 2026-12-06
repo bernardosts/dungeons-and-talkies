@@ -295,23 +295,37 @@ async def test_room_create_returns_single_event() -> None:
 
 
 @pytest.mark.asyncio
-async def test_room_create_seq_shared_monotonic_with_emit() -> None:
-    """The handler's Event seq comes from the same counter as the emit path (cross-path monotonic).
+async def test_room_create_wire_seq_equals_room_created_store_seq(tmp_path) -> None:
+    """B3-U2: the handler's Event.seq IS the store seq of the room_created event (looked up via
+    last_seq_for, never re-appended), and the emit path appends turn_complete with the next store
+    seq -- one per-room seq space shared by both paths, asserted exactly via store replay."""
+    from backend.wire.messages import from_json
 
-    The handler return path pushes messages as-is, so the handler must assign seq itself; it shares
-    HostBridge._seq with _build_event so seq stays monotonic across both paths.
-    """
-    bridge, registry, _ = _bridge()
+    store = JsonlEventStore(tmp_path)
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    manager = RoomSessionManager(store)
+    bridge = HostBridge(FakeDispatcher(), manager, registry, sink)
     conn = registry.register("c-test", None, Role.PLAYER)
+    sink.subscribe("c-test")
     first = (await bridge._on_room_create(RoomCreate(name="DM"), registry, conn))[0]
     assert isinstance(first, Event)
-    assert first.seq == bridge._seq
-    # The emit path draws from the same counter (a generic event with no room bound still consumes seq).
-    bridge._build_event("event", {"kind": "turn_complete"})
-    second = (await bridge._on_room_create(RoomCreate(name="DM"), registry, conn))[0]
-    assert isinstance(second, Event)
-    assert second.seq > first.seq
-    assert second.seq == bridge._seq
+    rid = first.payload["room_id"]
+    # Exact store seq: a fresh room file numbers room_created as 1.
+    stored = list(store.replay(rid))
+    assert [(e.seq, e.kind) for e in stored] == [(1, "room_created")]
+    assert first.seq == stored[0].seq == 1
+    # Emit path: turn_complete persists via the manager and rides the store seq on the wire.
+    registry.bind_connection("c-test", rid)
+    bridge.emit(rid, "event", {"kind": "turn_complete"})
+    frames = sink.drain("c-test")
+    assert len(frames) == 1
+    wire = from_json(frames[0])
+    assert [(e.seq, e.kind) for e in list(store.replay(rid))] == [
+        (1, "room_created"),
+        (2, "turn_complete"),
+    ]
+    assert wire.seq == 2
 
 
 @pytest.mark.asyncio
@@ -435,13 +449,15 @@ def test_build_event_room_status():
     assert msg.status == "ACTIVE"
 
 
-def test_build_event_event_assigns_monotonic_seq():
-    """The generic Event type carries a monotonically increasing wire seq."""
+def test_build_event_event_carries_given_seq():
+    """B3-U2: _build_event no longer owns a seq counter; the generic Event carries exactly the
+    caller-provided (manager-assigned store) seq, verbatim."""
     bridge, _, _ = _bridge()
-    e1 = bridge._build_event("event", {"kind": "turn_complete"})
-    e2 = bridge._build_event("event", {"kind": "turn_complete"})
+    e1 = bridge._build_event("event", {"kind": "turn_complete"}, seq=7)
+    e2 = bridge._build_event("event", {"kind": "turn_complete"}, seq=8)
     assert isinstance(e1, Event) and isinstance(e2, Event)
-    assert e1.seq != e2.seq
+    assert e1.seq == 7
+    assert e2.seq == 8
 
 
 def test_build_event_unknown_type_raises():
@@ -484,8 +500,9 @@ def test_build_event_generic_event_roundtrips_without_payload():
     from backend.wire.messages import from_json
 
     bridge, _, _ = _bridge()
-    msg = bridge._build_event("event", {"kind": "turn_complete"})
+    msg = bridge._build_event("event", {"kind": "turn_complete"}, seq=1)
     assert isinstance(msg, Event)
+    assert msg.seq == 1
     reparsed = from_json(msg.to_json())  # must not raise WireValidationError
     assert reparsed.kind == "turn_complete"
 
@@ -598,21 +615,25 @@ async def test_room_join_event_roundtrips() -> None:
 
 
 @pytest.mark.asyncio
-async def test_room_join_seq_shared_monotonic() -> None:
-    """The join handler's Event seq comes from the same counter as the other handler/emit paths."""
-    bridge, registry, _ = _bridge()
+async def test_room_join_wire_seq_equals_room_joined_store_seq(tmp_path) -> None:
+    """B3-U2: the join handler persists room_joined through the manager BEFORE returning, and the
+    wire Event carries exactly that store seq (exact values via replay: room_created=1,
+    membership_changed=2, room_joined=3 for the first join; 4/5 for the second)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
     rid = _room()
-    ROOM_MANAGER.create_room(rid, "code")
+    manager.create_room(rid, "code")
     conn = registry.register("c-test", None, Role.PLAYER)
     first = (await bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, conn))[0]
     assert isinstance(first, Event)
-    assert first.seq == bridge._seq
-    # The emit path draws from the same counter (a generic event with no room bound still consumes seq).
-    bridge._build_event("event", {"kind": "turn_complete"})
+    joined = [e.seq for e in list(store.replay(rid)) if e.kind == "room_joined"]
+    assert joined == [3]
+    assert first.seq == 3
     second = (await bridge._on_room_join(RoomJoin(name="P2", invite_code="code"), registry, conn))[0]
     assert isinstance(second, Event)
-    assert second.seq > first.seq
-    assert second.seq == bridge._seq
+    joined = [e.seq for e in list(store.replay(rid)) if e.kind == "room_joined"]
+    assert joined == [3, 5]
+    assert second.seq == 5
 
 
 # --------------------------------------------------------------------------- #
@@ -712,22 +733,26 @@ async def test_room_leave_is_idempotent() -> None:
 
 
 @pytest.mark.asyncio
-async def test_room_leave_seq_shared_monotonic() -> None:
-    """The leave handler's Event seq comes from the same counter as the other handler/emit paths."""
-    bridge, registry, _ = _bridge()
+async def test_room_leave_wire_seq_equals_room_left_store_seq(tmp_path) -> None:
+    """B3-U2: the leave handler persists room_left through the manager BEFORE returning, and the
+    wire Event carries exactly that store seq (create=1, join membership=2, join=3, leave=4,
+    second leave=5 -- exact values via replay)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
     rid = _room()
-    ROOM_MANAGER.create_room(rid, "code")
+    manager.create_room(rid, "code")
     conn = registry.register("c-test", None, Role.PLAYER)
     await bridge._on_room_join(RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn)
     first = (await bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn))[0]
     assert isinstance(first, Event)
-    assert first.seq == bridge._seq
-    # The emit path draws from the same counter (a generic event with no room bound still consumes seq).
-    bridge._build_event("event", {"kind": "turn_complete"})
+    left = [e.seq for e in list(store.replay(rid)) if e.kind == "room_left"]
+    assert left == [4]
+    assert first.seq == 4
     second = (await bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn))[0]
     assert isinstance(second, Event)
-    assert second.seq > first.seq
-    assert second.seq == bridge._seq
+    left = [e.seq for e in list(store.replay(rid)) if e.kind == "room_left"]
+    assert left == [4, 5]
+    assert second.seq == 5
 
 
 @pytest.mark.asyncio
@@ -828,14 +853,17 @@ async def test_steer_idle_room_appends() -> None:
 
 
 @pytest.mark.asyncio
-async def test_steer_seq_not_consumed() -> None:
+async def test_steer_emits_no_wire_event_and_bridge_owns_no_seq() -> None:
+    """B3-U2: the bridge owns no seq counter anymore (removed); steer still produces no wire
+    event at all -- it only appends its log-only chat entry through the manager."""
     bridge, registry, _ = _bridge()
+    assert not hasattr(bridge, "_seq")
+    assert not hasattr(bridge, "_next_seq")
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code")
     conn = registry.register("c-test", None, Role.PLAYER)
-    assert bridge._seq == 0
-    await bridge._on_steer(Steer(text="ack?", room_id=rid), registry, conn)
-    assert bridge._seq == 0
+    events = await bridge._on_steer(Steer(text="ack?", room_id=rid), registry, conn)
+    assert events == []
 
 
 def test_register_wires_steer() -> None:
@@ -1069,9 +1097,14 @@ def test_emit_bogus_still_raises_valueerror() -> None:
 
 
 def test_narration_and_event_emits_leave_gate_closed() -> None:
-    """(HB3-10 test 6b, regression) Regular narration/event emits do NOT open the gate."""
+    """(HB3-10 test 6b, regression) Regular narration/event emits do NOT open the gate.
+
+    B3-U2: the room must exist on the manager -- emit("event", ...) persists turn_complete via
+    record_event, which fails loud (RoomNotFoundError) on an unknown room.
+    """
     bridge, registry, sink = _bridge()
     rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
     registry.register("c1", None, Role.PLAYER)
     registry.bind_connection("c1", rid)
     sink.subscribe("c1")
@@ -1287,7 +1320,7 @@ async def test_session_start_happy_path_flips_and_persists(tmp_path) -> None:
     room = manager.get_room(rid)
     assert room.phase == Phase.ACTIVE
     assert room.session_id == "s-1"
-    replayed = [(e.kind, e.payload) for e in store.replay(rid)]
+    replayed = [(e.kind, e.payload) for e in list(store.replay(rid))]
     assert [kind for kind, _ in replayed] == ["room_created", "world_bound", "session_started"]
     assert replayed[-1][1] == {"session_id": "s-1", "world_id": "w-1", "phase": "ACTIVE"}
 
@@ -1371,7 +1404,7 @@ async def test_session_start_closed_room_emits_error(tmp_path) -> None:
     room = manager.get_room(rid)
     assert room.phase == Phase.CLOSED
     assert room.session_id is None
-    assert [e.kind for e in store.replay(rid)] == ["room_created", "world_bound", "room_closed"]
+    assert [e.kind for e in list(store.replay(rid))] == ["room_created", "world_bound", "room_closed"]
 
 
 @pytest.mark.asyncio
@@ -1413,7 +1446,7 @@ async def test_session_start_engine_failure_shapes_leave_room_open(tmp_path, bad
     room = manager.get_room(rid)
     assert room.phase == Phase.OPEN, bad_result
     assert room.session_id is None, bad_result
-    assert "session_started" not in [e.kind for e in store.replay(rid)], bad_result
+    assert "session_started" not in [e.kind for e in list(store.replay(rid))], bad_result
     assert manager.is_locked(rid) is False, bad_result
 
 
@@ -1432,7 +1465,7 @@ async def test_session_start_engine_error_exception_leaves_room_open(tmp_path) -
     room = manager.get_room(rid)
     assert room.phase == Phase.OPEN
     assert room.session_id is None
-    assert "session_started" not in [e.kind for e in store.replay(rid)]
+    assert "session_started" not in [e.kind for e in list(store.replay(rid))]
     assert manager.is_locked(rid) is False
 
 
@@ -1450,7 +1483,7 @@ async def test_session_start_without_engine_emits_error(tmp_path) -> None:
     room = manager.get_room(rid)
     assert room.phase == Phase.OPEN
     assert room.session_id is None
-    assert "session_started" not in [e.kind for e in store.replay(rid)]
+    assert "session_started" not in [e.kind for e in list(store.replay(rid))]
     assert manager.is_locked(rid) is False
 
 
@@ -1470,7 +1503,7 @@ async def test_session_start_without_bound_world_emits_error(tmp_path) -> None:
     room = manager.get_room(rid)
     assert room.phase == Phase.OPEN
     assert room.session_id is None
-    assert "session_started" not in [e.kind for e in store.replay(rid)]
+    assert "session_started" not in [e.kind for e in list(store.replay(rid))]
 
 
 @pytest.mark.asyncio
@@ -1722,3 +1755,142 @@ def test_register_wires_dm_tool_call() -> None:
     bridge.register(session)
     assert DispatchAction.DM_TOOL_CALL in session.handlers
     assert session.handlers[DispatchAction.DM_TOOL_CALL] == bridge._on_dm_tool_call
+
+
+# --------------------------------------------------------------------------- #
+# B3-U2: seq source-of-truth unification. ONE per-room seq space: the manager's
+# durable store assigns seqs; every wire Event.seq is either a record_event
+# append (turn_complete, room_joined, room_left, dm_tool_result) or a
+# last_seq_for lookup of a manager-appended event (room_created, session_started).
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_session_start_wire_seq_equals_store_seq_and_d5_echo_reuses_it(tmp_path) -> None:
+    """Success: the session_started wire Event carries the seq the manager assigned to the
+    session_started store event (create=1, world_bound=2, session_started=3 -> wire seq 3).
+    D5 echo (second session_start on the ACTIVE room) reuses the SAME seq and appends nothing."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-1"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    first = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(first) == 1 and isinstance(first[0], Event)
+    started = [e.seq for e in list(store.replay(rid)) if e.kind == "session_started"]
+    assert started == [3]
+    assert first[0].seq == 3
+    # D5 echo: same seq, no second session_started event, no engine call.
+    echo = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert len(echo) == 1 and isinstance(echo[0], Event)
+    assert echo[0].kind == "session_started"
+    assert echo[0].seq == first[0].seq == 3
+    assert [e.seq for e in list(store.replay(rid)) if e.kind == "session_started"] == [3]
+    assert len(engine.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_result_wire_seq_equals_store_seq(tmp_path) -> None:
+    """B3-U2: dm_tool_result persists through the manager BEFORE the wire Event is returned and
+    carries exactly that store seq (create=1, dm_tool_result=2)."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"character_id": "ch-1", "name": "Aldric"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    manager.create_room(rid, "code")
+    conn = registry.register("c-dm", None, Role.DM)
+    events = await bridge._on_dm_tool_call(
+        DmToolCall(tool="character.create", args={"name": "Aldric"}, room_id=rid), registry, conn
+    )
+    assert len(events) == 1 and isinstance(events[0], Event)
+    results = [(e.seq, e.payload) for e in list(store.replay(rid)) if e.kind == "dm_tool_result"]
+    assert results == [(2, {"tool": "character.create", "result": {"character_id": "ch-1", "name": "Aldric"}})]
+    assert events[0].seq == 2
+
+
+def test_emit_event_unknown_room_propagates_room_not_found() -> None:
+    """B3-U2 documented behavior change: emit("event", ...) on a room the manager does not know
+    raises RoomNotFoundError (fail loud) instead of silently pushing. The dispatcher only emits
+    for live runs, so this is a backstop, not a live path."""
+    from backend.room_session import RoomNotFoundError
+
+    bridge, _, _ = _bridge()
+    with pytest.raises(RoomNotFoundError):
+        bridge.emit("room-nope", "event", {"kind": "turn_complete"})
+
+
+def test_emit_event_seq_independent_per_room(tmp_path) -> None:
+    """Cross-room: two rooms each number their own store file from 1; wire seqs stay per-room."""
+    from backend.wire.messages import from_json
+
+    store = JsonlEventStore(tmp_path)
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    manager = RoomSessionManager(store)
+    bridge = HostBridge(FakeDispatcher(), manager, registry, sink)
+    ra, rb = _room(), _room()
+    manager.create_room(ra, "code-a")
+    manager.create_room(rb, "code-b")
+    registry.register("c-a", None, Role.PLAYER)
+    registry.register("c-b", None, Role.PLAYER)
+    registry.bind_connection("c-a", ra)
+    registry.bind_connection("c-b", rb)
+    sink.subscribe("c-a")
+    sink.subscribe("c-b")
+    bridge.emit(ra, "event", {"kind": "turn_complete"})
+    bridge.emit(rb, "event", {"kind": "turn_complete"})
+    assert [(e.seq, e.kind) for e in store.replay(ra)] == [
+        (1, "room_created"),
+        (2, "turn_complete"),
+    ]
+    assert [(e.seq, e.kind) for e in store.replay(rb)] == [
+        (1, "room_created"),
+        (2, "turn_complete"),
+    ]
+    wire_a = from_json(sink.drain("c-a")[0])
+    wire_b = from_json(sink.drain("c-b")[0])
+    assert wire_a.seq == 2 and wire_b.seq == 2
+
+
+@pytest.mark.asyncio
+async def test_room_created_then_emit_across_rooms_stays_monotonic_per_room(tmp_path) -> None:
+    """Exact first value + strict monotonicity within a room: the second room_created lands at
+    its own store's seq 1 while the first room continues at 2."""
+    store = JsonlEventStore(tmp_path)
+    bridge, _registry, manager = _bridge_with_store(store)
+    r1 = manager.create_room("r1", "code-1").room_id
+    bridge.emit(r1, "event", {"kind": "turn_complete"})
+    manager.create_room("r2", "code-2")
+    assert [(e.seq, e.kind) for e in list(store.replay(r1))] == [
+        (1, "room_created"),
+        (2, "turn_complete"),
+    ]
+    assert [(e.seq, e.kind) for e in list(store.replay("r2"))] == [(1, "room_created")]
+
+
+@pytest.mark.asyncio
+async def test_restart_rebuild_keeps_wire_seqs_durable(tmp_path) -> None:
+    """Durability: a NEW manager over the SAME store rebuilds without error and last_seq_for
+    still resolves the seqs the bridge previously emitted with (room_created and the
+    session_started echo share their original store seqs across the restart)."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"session_id": "s-1"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    _open_room(manager, rid)
+    conn = registry.register("c-dm", None, Role.DM)
+    started = await bridge._on_session_start(SessionStart(room_id=rid), registry, conn)
+    assert started[0].seq == 3
+
+    # Restart: a fresh store instance + manager over the same root (no in-memory state).
+    second_store = JsonlEventStore(tmp_path)
+    second_manager = RoomSessionManager(second_store)
+    assert second_manager.has_room(rid) is True
+    assert second_manager.last_seq_for(rid, "room_created") == 1
+    assert second_manager.last_seq_for(rid, "session_started") == started[0].seq == 3
+    # A second session_start on the rebuilt room echoes the SAME durable seq.
+    second_bridge, _, _ = _bridge_with_store(second_store, engine)
+    conn2 = registry.register("c-dm2", None, Role.DM)
+    echo = await second_bridge._on_session_start(SessionStart(room_id=rid), registry, conn2)
+    assert echo[0].seq == 3

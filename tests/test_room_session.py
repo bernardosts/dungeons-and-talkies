@@ -416,3 +416,133 @@ def test_default_constructor_creates_no_files(monkeypatch, tmp_path):
     manager.record_steer("room-1", {"text": "x"})
     # The cwd (tmp_path) must still be completely empty.
     assert list(tmp_path.iterdir()) == []
+
+
+# ----------------------------------------------------------------------
+# B3-U2: seq source of truth. record_event / last_seq_for (store mode and
+# the no-store in-memory fallback), the wire-only fold arms, cross-room
+# independence, and restart durability of the seq lookups.
+# ----------------------------------------------------------------------
+
+
+def test_record_event_returns_store_seq_and_lands_in_replay(tmp_path):
+    manager, store = _make_manager(tmp_path)
+    manager.create_room("room-1", "inv-1")  # room_created = seq 1
+    seq = manager.record_event("room-1", "turn_complete", {"turn": 1})
+    assert seq == 2  # the store assigned it
+    replayed = list(store.replay("room-1"))
+    assert replayed[-1].seq == 2
+    assert replayed[-1].kind == "turn_complete"
+    assert replayed[-1].payload == {"turn": 1}
+    # Repeated kinds each get their own seq (latest wins for lookups).
+    assert manager.record_event("room-1", "turn_complete", {"turn": 2}) == 3
+
+
+def test_record_event_unknown_room_raises(tmp_path):
+    manager, store = _make_manager(tmp_path)
+    with pytest.raises(RoomNotFoundError):
+        manager.record_event("nope", "turn_complete", {})
+    assert store.list_rooms() == []
+
+
+def test_record_event_closed_room_raises(tmp_path):
+    manager, _store = _make_manager(tmp_path)
+    manager.create_room("room-1", "inv-1")
+    manager.close_room("room-1")
+    with pytest.raises(RoomClosedError):
+        manager.record_event("room-1", "turn_complete", {})
+
+
+def test_last_seq_for_returns_latest_seq_of_kind(tmp_path):
+    manager, _store = _make_manager(tmp_path)
+    manager.create_room("room-1", "inv-1")
+    manager.bind_world("room-1", "w1")
+    manager.start_session("room-1", "s1")
+    assert manager.last_seq_for("room-1", "room_created") == 1
+    assert manager.last_seq_for("room-1", "session_started") == 3
+    manager.record_event("room-1", "turn_complete", {"turn": 1})
+    assert manager.last_seq_for("room-1", "turn_complete") == 4
+    manager.record_event("room-1", "turn_complete", {"turn": 2})
+    assert manager.last_seq_for("room-1", "turn_complete") == 5  # latest wins
+
+
+def test_last_seq_for_absent_kind_raises(tmp_path):
+    manager, _store = _make_manager(tmp_path)
+    manager.create_room("room-1", "inv-1")
+    with pytest.raises(ValueError):
+        manager.last_seq_for("room-1", "session_started")
+
+
+def test_last_seq_for_unknown_room_raises(tmp_path):
+    manager, _store = _make_manager(tmp_path)
+    with pytest.raises(RoomNotFoundError):
+        manager.last_seq_for("nope", "room_created")
+
+
+def test_fold_arms_wire_only_kinds_rebuild_clean(tmp_path):
+    """A log containing the wire-only kinds (room_joined, room_left, turn_complete,
+    dm_tool_result) folds without ValueError and leaves state unchanged: the room
+    exists exactly as room_created/world_bound would have left it."""
+    root = tmp_path
+    _write_line(root, "room-x", 1, "room_created", {"room_id": "room-x", "invite_code": "code-x"})
+    _write_line(root, "room-x", 2, "turn_complete", {"turn": 1})
+    _write_line(root, "room-x", 3, "room_joined", {"room_id": "room-x"})
+    _write_line(root, "room-x", 4, "room_left", {"room_id": "room-x"})
+    _write_line(root, "room-x", 5, "dm_tool_result", {"tool": "character.create", "result": {"ok": True}})
+    store = JsonlEventStore(root)
+    manager = RoomSessionManager(store)  # must not raise
+    room = manager.get_room("room-x")
+    assert room.phase == Phase.OPEN  # none of the wire-only arms mutate state
+    assert room.invite_code == "code-x"
+    assert room.members() == {}
+    assert room.world_id is None
+    assert room.session_id is None
+
+
+def test_cross_room_seq_spaces_are_independent(tmp_path):
+    manager, store = _make_manager(tmp_path)
+    manager.create_room("room-a", "inv-a")
+    manager.create_room("room-b", "inv-b")
+    manager.record_event("room-a", "turn_complete", {"turn": 1})
+    assert manager.last_seq_for("room-a", "room_created") == 1
+    assert manager.last_seq_for("room-b", "room_created") == 1  # each room numbers from 1
+    assert [e.seq for e in store.replay("room-a")] == [1, 2]
+    assert [e.seq for e in store.replay("room-b")] == [1]
+
+
+def test_no_store_mode_numbers_seqs_in_memory_without_writing(tmp_path, monkeypatch):
+    """Without a store the manager still assigns per-room seqs (first event = 1, every room
+    event consumes one) in memory; last_seq_for answers from the in-memory log and nothing
+    is written to disk."""
+    monkeypatch.chdir(tmp_path)
+    manager = RoomSessionManager()
+    manager.create_room("room-1", "inv-1")  # 1
+    manager.add_chat("room-1", {"turn": 1})  # 2 (chat_appended)
+    seq = manager.record_event("room-1", "turn_complete", {"turn": 1})  # 3
+    assert seq == 3
+    assert manager.last_seq_for("room-1", "room_created") == 1
+    assert manager.last_seq_for("room-1", "turn_complete") == 3
+    with pytest.raises(RoomNotFoundError):
+        manager.record_event("nope", "turn_complete", {})
+    with pytest.raises(ValueError):
+        manager.last_seq_for("room-1", "session_started")
+    with pytest.raises(RoomNotFoundError):
+        manager.last_seq_for("nope", "room_created")
+    assert list(tmp_path.iterdir()) == []  # still zero files
+
+
+def test_restart_last_seq_for_survives_rebuild(tmp_path):
+    store = JsonlEventStore(tmp_path)
+    first = RoomSessionManager(store)
+    first.create_room("room-1", "inv-1")
+    first.bind_world("room-1", "w1")
+    first.start_session("room-1", "s1")
+    first.record_event("room-1", "dm_tool_result", {"tool": "x", "result": {}})
+
+    second_store = JsonlEventStore(tmp_path)
+    second = RoomSessionManager(second_store)  # rebuild from the log alone
+    assert second.last_seq_for("room-1", "room_created") == 1
+    assert second.last_seq_for("room-1", "session_started") == 3
+    assert second.last_seq_for("room-1", "dm_tool_result") == 4
+    # The rebuilt manager keeps recording into the same seq space.
+    assert second.record_event("room-1", "turn_complete", {}) == 5

@@ -107,8 +107,6 @@ class HostBridge:
         # Exceptions from scheduled tasks, retrieved here so Python does not warn "Task exception was
         # never retrieved" and are preserved for observability rather than swallowed silently.
         self._errors: list[BaseException] = []
-        # Monotonic wire seq assigned on emit (the wire layer owns seq end-to-end).
-        self._seq = 0
 
     # ------------------------------------------------------------------
     # registration
@@ -136,12 +134,14 @@ class HostBridge:
         session.register_handler(action, fn)
 
     # ------------------------------------------------------------------
-    # emission helper (used by UNKNOWN now; Events by the emitter-seam unit)
+    # emission helper
+    #
+    # B3-U2: the seq source of truth is the manager's per-room durable log.
+    # The bridge owns no seq counter: every wire Event.seq is either the seq
+    # of an event record_event just appended (turn_complete, room_joined,
+    # room_left, dm_tool_result) or a last_seq_for lookup of an event the
+    # manager appended itself (room_created, session_started).
     # ------------------------------------------------------------------
-    def _next_seq(self) -> int:
-        self._seq += 1
-        return self._seq
-
     def _emit_to_room(self, room_id: str | None, event: WireMessage) -> None:
         """Fan ``event`` out to every connection currently bound to ``room_id`` via the sink."""
         if room_id is None:
@@ -156,7 +156,10 @@ class HostBridge:
         """HostBridge emitter sink wired into the dispatcher via register_emitter().
 
         Graph nodes call this to push produced output to the transport. All wire-schema knowledge lives in
-        the host bridge; harness code only passes (event_type, payload). Unknown room_id is a no-op.
+        the host bridge; harness code only passes (event_type, payload). Generic "event" types persist
+        through the manager BEFORE emitting and carry the manager-assigned per-room seq (B3-U2); an
+        unknown room_id PROPAGATES RoomNotFoundError from record_event (fail loud -- the dispatcher
+        only emits for live runs).
         Gate lifecycle: "pending_approval" OPENS the room gate (idempotent, one call per held
         approval); "gate_resolved" CLOSES it and pushes nothing (host-internal control plane).
         """
@@ -170,10 +173,25 @@ class HostBridge:
             return
         if event_type == "pending_approval":
             self._registry.open_gate(room_id)
+        if event_type == "event":
+            # B3-U2: generic wire Events persist BEFORE emitting, via the manager (the
+            # sole store writer), and the wire Event carries exactly the seq the manager
+            # assigned. Unknown room: record_event raises RoomNotFoundError and it
+            # PROPAGATES -- a deliberate fail-loud change from the old silent no-op; the
+            # dispatcher only emits for live runs. CLOSED room: RoomClosedError the same.
+            data = payload if isinstance(payload, dict) else {}
+            kind = str(data.get("kind", ""))
+            wire_payload = data.get("payload")
+            if not isinstance(wire_payload, dict):
+                wire_payload = {}
+            seq = self._room_manager.record_event(room_id, kind, wire_payload)
+            self._emit_to_room(room_id, self._build_event(event_type, payload, seq=seq))
+            return
         self._emit_to_room(room_id, self._build_event(event_type, payload))
 
-    def _build_event(self, event_type: str, payload: object) -> WireMessage:
-        """Map (event_type, payload) to a typed server event. seq is assigned only on the generic Event type.
+    def _build_event(self, event_type: str, payload: object, *, seq: int = 0) -> WireMessage:
+        """Map (event_type, payload) to a typed server event. The generic Event type carries the
+        caller-provided seq (the manager-assigned per-room store seq, B3-U2).
 
         The other typed events (Narration/PendingApproval/RoomStatus) carry no seq field -- this matches the
         existing Error pattern and the wire schema; see backend/wire/messages.py.
@@ -196,7 +214,7 @@ class HostBridge:
             payload = data.get("payload")
             if payload is None:
                 payload = {}
-            return Event(seq=self._next_seq(), kind=str(data.get("kind", "")), payload=payload)
+            return Event(seq=seq, kind=str(data.get("kind", "")), payload=payload)
         raise ValueError(f"unknown event_type: {event_type!r}")
 
     # ------------------------------------------------------------------
@@ -245,9 +263,13 @@ class HostBridge:
         registry.register(conn.conn_id, identity=conn.identity, role=Role.DM)
         # The creator is in the room: bind so room fan-out (_emit_to_room) reaches the DM.
         registry.bind_connection(conn.conn_id, room_id)
+        # The room payload IS the room_created store event's payload: look up the seq
+        # the manager assigned to it (a second append would duplicate room_created and
+        # corrupt rebuild -- B3-U2).
+        seq = self._room_manager.last_seq_for(room_id, "room_created")
         return [
             Event(
-                seq=self._next_seq(),
+                seq=seq,
                 kind="room_created",
                 payload={"room_id": room_id, "invite_code": invite_code},
             )
@@ -275,9 +297,14 @@ class HostBridge:
         registry.bind_connection(conn.conn_id, room.room_id)
         if msg.name not in room.members():
             self._room_manager.mark_pending(room.room_id, msg.name)
+        # Persist BEFORE emitting (B3-U2): the manager appends room_joined (a wire-only,
+        # no-op-fold kind) and the wire Event carries the assigned store seq.
+        seq = self._room_manager.record_event(
+            room.room_id, "room_joined", {"room_id": room.room_id}
+        )
         return [
             Event(
-                seq=self._next_seq(),
+                seq=seq,
                 kind="room_joined",
                 payload={"room_id": room.room_id},
             )
@@ -298,9 +325,11 @@ class HostBridge:
         registry.unbind_connection(conn.conn_id)
         # Idempotent: a conn that was never bound still gets the ack (leaving twice is
         # not an error), so the frontend can treat room_left as "I am out".
+        # Persist BEFORE emitting (B3-U2): wire Event.seq == store seq.
+        seq = self._room_manager.record_event(room_id, "room_left", {"room_id": room_id})
         return [
             Event(
-                seq=self._next_seq(),
+                seq=seq,
                 kind="room_left",
                 payload={"room_id": room_id},
             )
@@ -334,9 +363,12 @@ class HostBridge:
             # start_session cannot run (phase is not OPEN) and no engine call may happen.
             if room.session_id is None:
                 return [Error(message=f"room {room_id} is ACTIVE without a session binding")]
+            # D5 idempotent echo: reuse the ORIGINAL session_started seq the manager
+            # appended when the session started -- never append a second one (B3-U2).
+            seq = self._room_manager.last_seq_for(room_id, "session_started")
             return [
                 Event(
-                    seq=self._next_seq(),
+                    seq=seq,
                     kind="session_started",
                     payload={
                         "room_id": room_id,
@@ -370,9 +402,12 @@ class HostBridge:
             # Success: the manager is the ONLY store writer -- start_session flips OPEN ->
             # ACTIVE and appends the session_started store event with the binding.
             self._room_manager.start_session(room_id, candidate)
+            # The wire Event carries the seq the manager assigned to the session_started
+            # store event it just appended (B3-U2) -- no second append.
+            seq = self._room_manager.last_seq_for(room_id, "session_started")
             return [
                 Event(
-                    seq=self._next_seq(),
+                    seq=seq,
                     kind="session_started",
                     payload={
                         "room_id": room_id,
@@ -433,11 +468,17 @@ class HostBridge:
                 return [Error(message=f"{msg.tool} failed: {exc}")]
             if isinstance(result, dict) and "error" in result:
                 return [Error(message=f"{msg.tool} failed: {result['error']}")]
+            # Persist BEFORE emitting (B3-U2): the manager appends dm_tool_result (a
+            # wire-only, no-op-fold kind) and the wire Event carries the store seq.
+            wire_payload = {"tool": msg.tool, "result": result}
+            seq = self._room_manager.record_event(
+                room_id, "dm_tool_result", wire_payload
+            )
             return [
                 Event(
-                    seq=self._next_seq(),
+                    seq=seq,
                     kind="dm_tool_result",
-                    payload={"tool": msg.tool, "result": result},
+                    payload=wire_payload,
                 )
             ]
         finally:
