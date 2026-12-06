@@ -155,8 +155,8 @@ scratch in ordered Units, all merged to `master` (current HEAD `d661877`):
     `run_state_for(room_id) == RunState.PAUSED_AT_GATE` (with an Error), else appends
     `{"role": "dm_steer", "text": msg.text}` to the room buffer. HostBridge registers **9 actions**
     (adds ROOM_LEAVE, STEER). Review PASS (`/tmp/hb36-review.md`, break-tests `/tmp/hb36_break_test.py`).
-    DEFERRED to HB3-6b: `dm_instruction` folding + steer DM-role gate (request-lifecycle.md 3.2 says
-    steers fold into `dm_instruction`; the bridge only appends to the room buffer for now).
+    DEFERRED to HB3-6b: `dm_instruction` folding + steer DM-role gate -- CLOSED by B5 (see the
+    "B5 steer completion -- DONE" section below).
   - **HB3-9** (merge `9a3c5d3`): creator = DM (fixes preflight **P2**). `ConnectionRegistry.get(conn_id)`
     added; both `host_server.py` register sites changed to register-if-absent; `_on_room_create` promotes
     the creator to `Role.DM` + binds; `_on_room_join` preserves an existing DM. Review PASS
@@ -206,8 +206,15 @@ scratch in ordered Units, all merged to `master` (current HEAD `d661877`):
   "B4 history snapshot -- DONE" section below.
   Unregistered actions are silently skipped (`host_server.py:99-100`, `ws_transport.py:176-177`).
 - Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code);
-  harness.md:36 world.create reconciliation; HB3-6b steer folding. (The stale `host_bridge.py:86`
-  seq comment flag is CLOSED -- the whole `_seq` mechanism was removed in B3-U2.)
+  harness.md:36 world.create reconciliation. (The stale `host_bridge.py:86` seq comment flag is
+  CLOSED -- the whole `_seq` mechanism was removed in B3-U2. HB3-6b steer folding is CLOSED by B5.)
+- **W1 (NEW, from B5 review): manager/dispatcher composition split.** `host_server.py:251`
+  composes its own `RoomSessionManager` while `HarnessDispatcher` reads the module singleton
+  `cancel.ROOM_MANAGER` (`cancel.py:63`). Consequences: the dispatcher's `get_room`/`flush_buffer`/
+  `take_pending_steer` operate on a DIFFERENT manager than the bridge writes to, so the B5-U1
+  dm_instruction fold is prod-inert (tests inject/patch around this). PRE-EXISTING at a301a17,
+  verified by the B5 reviewer; fix belongs to the integration pass (single composition root or
+  inject the manager into the dispatcher).
 
 ## What Was Done Just Now
 
@@ -321,13 +328,14 @@ The remaining backend work to carry the DoD:
 | **B2 HB3-8 `dm_tool_call`** | **DONE** -- single commit merged to `master` at `0605d7f` (branch `feature/b2-dm-tool-call` deleted after fast-forward merge). See the "B2 dm_tool_call -- DONE" section below. | Full suite **517 tests** (was 506 before B2). Independently adversarially reviewed: verdict **PASS**, 14 break-tests (`/tmp/b2-review.md`, `/tmp/b2_break_test.py` -- `/tmp` ephemeral). |
 | **B3 HB3-7a resume/replay** | **DONE** -- U1-U3 merged to `master` (tip `d661877`, branch `feature/b3-resume-replay` deleted after fast-forward merge). Fixes P3 + P4. See the "B3 resume/replay -- DONE" section below. | Full suite **546 tests** (was 519 pre-B3 baseline arc: 517 -> 519 (U1) -> 535 (U2) -> 539 (U2 fixes) -> 546 (U3)). Independently adversarially reviewed per unit; U3 review BLOCKED on a real leak (DM steer text replayed to players), fixed and re-verified. |
 | **B4 HB3-7b history** | **DONE** -- U1-U3 merged to `master` (tip `4050bf7`, branch `feature/b4-history` deleted after fast-forward merge). Closes P5. See the "B4 history snapshot -- DONE" section below. | Full suite **560 tests** (was 553 pre-B4; 546 -> 553 (U1) -> 559 (U2) -> 560 (U3)). Independently adversarially reviewed per unit; U2's implementer was interrupted mid-run (coordinator completed the diff + fixed a latent SSE test bug) and the finished diff passed the normal review gate. |
-| **B5 steer completion (HB3-6b)** | dm_instruction folding + DM-role gate + steer-as-gate-decision semantics. | `_on_steer` is minimal-v1 (buffer append only); steer-during-gate is REFUSED, spec wants it consumed as a decision. |
+| **B5 steer completion (HB3-6b)** | **DONE** -- U1-U2 merged to `master` (tip `61a718b`, branch `feature/b5-steer` deleted after fast-forward merge). Closes HB3-6b. See the "B5 steer completion -- DONE" section below. | Full suite **572 tests** (was 570 after U1, 560 pre-B5). Independently adversarially reviewed per unit (16 + 9 break-tests). U2 review flagged W1 (manager/dispatcher composition split) as pre-existing, tracked above. |
 | **B6 room_status + close** | emit `room_status` on transitions + a room-close trigger/endpoint. | Mapping exists (host_bridge.py:170) but NO producer; no close path. Trivial. |
 | **B7 roster/character data path** | roster/character data to clients + public-field filtering. | Roster lives only in graph state; no wire feed. |
 
 Plus an **end-to-end integration pass** (real engine subprocess + real LLM env -- the built path was
-historically under-tested; see the "Two defects" lesson). B3+B4 were the largest and are DONE; B1
-carried the most design risk and is DONE. Recommended order now: **B5 -> B6/B7 -> integration pass**.
+historically under-tested; see the "Two defects" lesson). B3+B4+B5 were the largest and are DONE; B1
+carried the most design risk and is DONE. Recommended order now: **B6 -> B7 -> integration pass
+(absorb W1)**.
 
 **Do not start the frontend until B1-B7 + the integration pass are done** (backend-first). When the
 backend is 100% ready, freeze the wire contract, then any frontend (web chat, Telegram bot, etc.) can
@@ -464,13 +472,42 @@ Closes **P5**. Three units, each independently reviewed (`/tmp/b4-design-brief.m
   `Narration` no-seq vs replayed `Event(kind="narration")` -- mid-run join interleaving,
   closed rooms resume-only, storeless manager -> empty narration / resume refused).
 
-**Next immediate step:** **B5 (steer completion, HB3-6b)**: dm_instruction folding + DM-role gate +
-steer-as-gate-decision semantics (`_on_steer` is minimal-v1: buffer append only; steer-during-gate is
-REFUSED, spec wants it consumed as a decision). Then B6 (room_status + close), B7 (roster/character
-data path), then the integration pass. Wire-freeze sweep carries: the `messages.py:185-186` Resume
-docstring (still claims history carries seq -- false, `History` has no seq field) and the
-`wire-endpoints.md:70-74` emission-status rows (stale "not emitted" for narration/event, now in
-tension with the corrected preamble). Environment: `.venv/bin/python` (560-test baseline), `.venv/bin/ruff`, ASCII-only
+### B5 steer completion -- DONE (2026-07-29)
+
+Closes **HB3-6b**. Design brief `/tmp/b5-design-brief.md` (spec fully specified for U1; three Q4
+spec gaps closed by coordinator rulings). Two units, each independently reviewed
+(`/tmp/b5-u1-review.md`, `/tmp/b5-u2-review.md`):
+
+- **U1 `2f939ac`** -- DM-role gate: `route()` raises `DispatchError("only the DM may steer")` for
+  non-DM conns (mirrors cancel/dm_tool_call). Context-steer fold: successful steer writes a
+  per-room pending slot on `RoomSessionManager` (`set_pending_steer`/`take_pending_steer`,
+  last-write-wins, read-and-clear, cleared on room close); `_fresh_state` takes it into the
+  `dm_instruction` seed. Buffer append and persistence shape unchanged (DEF-1 filter depends on
+  them). Both deliveries (buffer line + dm_instruction) are intended per spec -- superseded
+  steers still reach the model via recent_chat.
+- **U2 `61a718b`** -- steer-as-gate-decision: the PAUSED_AT_GATE refusal is REMOVED. Steer at an
+  open gate (keyed on `registry.has_gate`, NOT run_state -- the gate_resolved/RUNNING-reset
+  window would misclassify) resolves the pending approval as `{"action": "decline",
+  "approval_id": None}` via `set_room_decision` -- VETO-ONLY by ruling: no intent classification
+  (free text cannot fill the edit path's structured `edits`), one steer decides ALL pendings.
+  No live gate (closed/post-reaper/cancel-race) -> falls through to the context path (buffer +
+  slot), never dropped; a steer racing a cancel no-ops via the waiter's done() guard. Zero wire
+  frames on success. `wire-endpoints.md` steer row updated.
+
+Rulings recorded: (a) steer-at-gate = decline, always (wire-freeze revisit if edit intent is ever
+wanted -- Steer has no approval_id and no classifier exists); (b) `approval_id: None` = all
+pendings; (c) post-reaper arrival folds as context; (d) mid-turn context injection NOT built
+(spec says next turn, harness.md:179; request-lifecycle.md:267 "routed to the running graph"
+read as covering the decision path only).
+
+**Next immediate step:** **B6 (room_status + close)**: emit `room_status` on transitions + a
+room-close trigger/endpoint (mapping exists at host_bridge.py:170 but no producer; no close path).
+Then B7 (roster/character data path), then the integration pass -- which MUST absorb **W1** (the
+manager/dispatcher composition split; until fixed, the B5-U1 fold is prod-inert). Wire-freeze sweep
+carries: the `messages.py:185-186` Resume docstring (still claims history carries seq -- false,
+`History` has no seq field), the `wire-endpoints.md:70-74` emission-status rows (stale "not
+emitted" for narration/event), and the steer veto-only revisit item. Environment:
+`.venv/bin/python` (572-test baseline), `.venv/bin/ruff`, ASCII-only
 hard, co-author convention per AGENTS.md (`-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)", no
 `--trailer`, `</dev/null>`). Workflow per unit: brief -> implement -> independent adversarial review ->
 commit on PASS.
