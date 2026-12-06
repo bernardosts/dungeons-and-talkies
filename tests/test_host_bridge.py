@@ -10,6 +10,7 @@ ASCII only.
 """
 
 import asyncio
+import json
 import uuid
 
 import pytest
@@ -18,7 +19,7 @@ from backend.engine_client import EngineError
 from backend.event_store import JsonlEventStore
 from backend.harness.cancel import ROOM_MANAGER, RunState
 from backend.host_bridge import HostBridge
-from backend.room_session import RoomSessionManager
+from backend.room_session import RoomClosedError, RoomNotFoundError, RoomSessionManager
 from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction, DispatchError, RouteInput, route
 from backend.wire.messages import (
@@ -470,10 +471,15 @@ def test_build_event_unknown_type_raises():
 
 
 def test_emit_narration_fans_out_to_room():
-    """emit() builds the message and fans it out to every connection bound to the room."""
+    """emit() builds the message and fans it out to every connection bound to the room.
+
+    B4-U1: the room must exist on the manager -- emit("narration", ...) persists via
+    record_event BEFORE fan-out, which fails loud (RoomNotFoundError) on an unknown room.
+    """
     async def step() -> None:
         bridge, registry, sink = _bridge()
         rid = _room()
+        ROOM_MANAGER.create_room(rid, "code")
         registry.register("c1", None, Role.PLAYER)
         registry.bind_connection("c1", rid)
         sink.subscribe("c1")
@@ -490,6 +496,106 @@ def test_emit_null_room_is_noop():
         sink.subscribe("c1")
         bridge.emit(None, "narration", {"text": "hi"})
         assert sink.all_frames() == []
+
+
+# --------------------------------------------------------------------------- #
+# B4-U1 (P5): narration persistence -- the emit() narration branch persists
+# kind "narration" BEFORE fan-out; the live Narration wire message stays unchanged.
+# --------------------------------------------------------------------------- #
+
+
+def test_emit_narration_persists_before_fanout(tmp_path) -> None:
+    """emit("narration", ...) appends a store event of kind "narration" with payload
+    {"text": ..., "speaker": None} and the manager-assigned seq, BEFORE the (unchanged,
+    seq-less) Narration wire message is pushed."""
+    async def step() -> None:
+        store = JsonlEventStore(tmp_path)
+        bridge, registry, manager = _bridge_with_store(store)
+        rid = _room()
+        manager.create_room(rid, "code")  # consumes seq 1
+        registry.register("c1", None, Role.PLAYER)
+        registry.bind_connection("c1", rid)
+        bridge._sink.subscribe("c1")
+
+        bridge.emit(rid, "narration", {"text": "the dragon roars"})
+
+        # Persisted first, with the exact payload and seq (room_created took seq 1).
+        assert [(e.seq, e.kind, e.payload) for e in store.replay(rid)] == [
+            (1, "room_created", {"room_id": rid, "invite_code": "code"}),
+            (2, "narration", {"text": "the dragon roars", "speaker": None}),
+        ]
+        # Live wire message still pushed, UNCHANGED: a seq-less Narration frame.
+        frames = bridge._sink.drain("c1")
+        assert len(frames) == 1
+        frame = json.loads(frames[0])
+        assert frame == {"type": "narration", "text": "the dragon roars", "room_id": None}
+        assert "seq" not in frame
+
+    asyncio.run(step())
+
+
+def test_emit_narration_passes_through_speaker(tmp_path) -> None:
+    """A payload carrying a speaker persists and pushes it verbatim (no invented source;
+    today's producer omits speaker, so the None default is the usual path)."""
+    async def step() -> None:
+        store = JsonlEventStore(tmp_path)
+        bridge, registry, manager = _bridge_with_store(store)
+        rid = _room()
+        manager.create_room(rid, "code")
+        registry.register("c1", None, Role.PLAYER)
+        registry.bind_connection("c1", rid)
+        bridge._sink.subscribe("c1")
+
+        bridge.emit(rid, "narration", {"text": "hello", "speaker": "GM"})
+
+        stored = list(store.replay(rid))
+        assert stored[-1].kind == "narration"
+        assert stored[-1].payload == {"text": "hello", "speaker": "GM"}
+        frame = json.loads(bridge._sink.drain("c1")[0])
+        assert frame == {"type": "narration", "text": "hello", "speaker": "GM", "room_id": None}
+
+    asyncio.run(step())
+
+
+def test_emit_narration_unknown_room_raises_and_pushes_nothing(tmp_path) -> None:
+    """B4-U1: an unknown room PROPAGATES RoomNotFoundError from the persist step and
+    NOTHING is pushed (persist happens before fan-out)."""
+    async def step() -> None:
+        store = JsonlEventStore(tmp_path)
+        bridge, registry, _manager = _bridge_with_store(store)
+        rid = _room()  # deliberately NOT created on the manager
+        registry.register("c1", None, Role.PLAYER)
+        registry.bind_connection("c1", rid)
+        bridge._sink.subscribe("c1")
+
+        with pytest.raises(RoomNotFoundError):
+            bridge.emit(rid, "narration", {"text": "hi"})
+
+        assert bridge._sink.drain("c1") == []
+        assert list(store.replay(rid)) == []
+
+    asyncio.run(step())
+
+
+def test_emit_narration_closed_room_raises_and_pushes_nothing(tmp_path) -> None:
+    """B4-U1: a CLOSED room PROPAGATES RoomClosedError and NOTHING is pushed or stored."""
+    async def step() -> None:
+        store = JsonlEventStore(tmp_path)
+        bridge, registry, manager = _bridge_with_store(store)
+        rid = _room()
+        manager.create_room(rid, "code")
+        manager.close_room(rid)
+        registry.register("c1", None, Role.PLAYER)
+        registry.bind_connection("c1", rid)
+        bridge._sink.subscribe("c1")
+
+        with pytest.raises(RoomClosedError):
+            bridge.emit(rid, "narration", {"text": "hi"})
+
+        assert bridge._sink.drain("c1") == []
+        assert [e.kind for e in store.replay(rid)] == ["room_created", "room_closed"]
+
+    asyncio.run(step())
 
 
 def test_build_event_generic_event_roundtrips_without_payload():

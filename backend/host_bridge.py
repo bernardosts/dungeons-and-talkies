@@ -99,6 +99,13 @@ DM_TOOL_LOCK_POLL_SECONDS = 0.05
 # rooms), bricking host boot. Kinds outside this set are a PROGRAMMER error (a graph
 # node shipping a new kind without adding a fold arm), so emit() fails loud with a
 # ValueError BEFORE anything is persisted or pushed -- see the emit() docstring.
+#
+# B4-U1 (RISK 10): kind "narration" is ALSO persisted, but OUTSIDE this guard, via
+# its own dedicated branch in emit() (the "event" branch never sees event_type
+# "narration", so adding it here would be inert). It is deliberately NOT in this
+# set -- but the guard's INTENT applies to it all the same: the "narration" fold
+# arm in RoomSessionManager._fold_event MUST stay, or a durable log containing
+# narration would brick every rebuild (_rebuild iterates all rooms).
 _EMIT_PERSISTABLE_KINDS = frozenset(
     {"turn_complete", "dm_tool_result", "room_joined", "room_left"}
 )
@@ -194,6 +201,10 @@ class HostBridge:
         through the manager BEFORE emitting and carry the manager-assigned per-room seq (B3-U2); an
         unknown room_id PROPAGATES RoomNotFoundError from record_event (fail loud -- the dispatcher
         only emits for live runs).
+        B4-U1 (P5): "narration" persists BEFORE fan-out too, as store kind "narration" with payload
+        {"text", "speaker"} -- but the live wire message stays the seq-less Narration (Narration has
+        no seq field); only the stored entry carries a seq. Persist failures propagate exactly like
+        the "event" branch (unknown room -> RoomNotFoundError, CLOSED room -> RoomClosedError).
         Defensive allowlist (D1 follow-up): the generic "event" branch ONLY persists kinds in
         _EMIT_PERSISTABLE_KINDS (the wire-only fold arms of RoomSessionManager._fold_event).
         A kind outside the allowlist -- including the empty string produced by a kindless
@@ -234,6 +245,34 @@ class HostBridge:
                 wire_payload = {}
             seq = self._room_manager.record_event(room_id, kind, wire_payload)
             self._emit_to_room(room_id, self._build_event(event_type, payload, seq=seq))
+            return
+        if event_type == "narration":
+            # B4-U1 (P5): narration PERSISTS BEFORE fan-out, as store kind "narration"
+            # with payload {"text", "speaker"} -- the manager stays the sole store
+            # writer. This branch sits OUTSIDE the _EMIT_PERSISTABLE_KINDS guard (that
+            # set guards the "event" branch only; see the guard comment for the
+            # fold-arm obligation on "narration"). The live wire message stays the
+            # seq-less Narration (unchanged wire contract); only the STORED entry
+            # carries the manager-assigned seq.
+            # Failures propagate like the event branch: unknown room ->
+            # RoomNotFoundError, CLOSED room -> RoomClosedError -- both raised BEFORE
+            # anything is pushed (fail loud, nothing half-delivered).
+            # CANCELLED-turn narration persists INTENTIONALLY (coordinator ruling: the
+            # words were said) -- no special-casing here.
+            # Storeless-manager caveat: record_event still works storeless (the
+            # in-memory seq counter advances), but the in-memory kind log carries no
+            # payloads, so narration history is unavailable storeless. NOT
+            # special-cased; the host_server wiring always configures a store.
+            data = payload if isinstance(payload, dict) else {}
+            # "speaker" is absent from today's only producer (turn_graph.llm_node
+            # emits {"text": narration}); persist whatever the payload carries
+            # (usually None) -- do NOT invent a source.
+            self._room_manager.record_event(
+                room_id,
+                "narration",
+                {"text": str(data.get("text", "")), "speaker": data.get("speaker")},
+            )
+            self._emit_to_room(room_id, self._build_event(event_type, payload))
             return
         self._emit_to_room(room_id, self._build_event(event_type, payload))
 

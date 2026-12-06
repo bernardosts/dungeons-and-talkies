@@ -139,11 +139,22 @@ class RoomSessionManager:
         elif kind == "steer":
             # Log-only event: no in-memory state change.
             pass
-        elif kind in ("turn_complete", "dm_tool_result", "room_joined", "room_left"):
+        elif kind in (
+            "turn_complete",
+            "dm_tool_result",
+            "room_joined",
+            "room_left",
+            "narration",
+        ):
             # Wire-only kinds persisted by RoomSessionManager.record_event
             # (B3-U2): replayable log entries with NO in-memory state change
             # (log-only, like steer). Without these arms, a host restart that
             # rebuilds from a log containing them would fail loud in fold.
+            # "narration" (B4-U1) is persisted by the HostBridge.emit narration
+            # branch OUTSIDE the _EMIT_PERSISTABLE_KINDS guard; this arm is its
+            # rebuild guarantee and MUST stay (see the guard comment in
+            # host_bridge.py). Narration feeds no in-memory state here: the
+            # history snapshot reads the durable log, not the fold.
             pass
         else:
             raise ValueError(
@@ -264,12 +275,18 @@ class RoomSessionManager:
     # B3-U2: seq source of truth (wire Event.seq == the per-room seq here)
     # ------------------------------------------------------------------
     def record_event(self, room_id: str, kind: str, payload: dict) -> int:
-        """Append a wire-only event (turn_complete, dm_tool_result,
-        room_joined, room_left, ...) and return the per-room seq assigned.
+        """Append a wire event and return the per-room seq assigned.
+
+        Used for the wire-only kinds turn_complete, dm_tool_result,
+        room_joined, room_left, and (B4-U1) narration -- narration is
+        persisted here by the HostBridge.emit narration branch, which sits
+        outside the _EMIT_PERSISTABLE_KINDS guard (the fold arm below is
+        its rebuild guarantee).
 
         Keeps the manager the SOLE store writer: the host bridge persists
-        BEFORE emitting the wire Event, so wire Event.seq always equals the
-        seq of the store event. Unknown room raises RoomNotFoundError; a
+        BEFORE emitting, so wire Event.seq always equals the seq of the
+        store event (the live Narration wire message stays seq-less; only
+        the stored entry carries the seq). Unknown room raises RoomNotFoundError; a
         CLOSED room raises RoomClosedError (can't-happen backstop: the bridge
         handlers guard closed rooms before reaching this).
         """

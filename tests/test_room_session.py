@@ -546,3 +546,66 @@ def test_restart_last_seq_for_survives_rebuild(tmp_path):
     assert second.last_seq_for("room-1", "dm_tool_result") == 4
     # The rebuilt manager keeps recording into the same seq space.
     assert second.record_event("room-1", "turn_complete", {}) == 5
+
+
+# ----------------------------------------------------------------------
+# B4-U1: the "narration" fold arm (persisted by the HostBridge.emit
+# narration branch, outside the _EMIT_PERSISTABLE_KINDS guard) -- a durable
+# log containing narration must rebuild clean, with order/seqs intact.
+# ----------------------------------------------------------------------
+
+
+def test_fold_arm_narration_rebuilds_clean(tmp_path):
+    """A log containing "narration" events folds without ValueError (the no-op arm)
+    and leaves state unchanged: the room exists exactly as room_created would have
+    left it."""
+    root = tmp_path
+    _write_line(root, "room-n", 1, "room_created", {"room_id": "room-n", "invite_code": "code-n"})
+    _write_line(root, "room-n", 2, "narration", {"text": "the torch flickers", "speaker": None})
+    _write_line(root, "room-n", 3, "narration", {"text": "you see a door", "speaker": None})
+    store = JsonlEventStore(root)
+    manager = RoomSessionManager(store)  # must not raise
+    room = manager.get_room("room-n")
+    assert room.phase == Phase.OPEN  # the narration arm mutates no state
+    assert room.invite_code == "code-n"
+    assert room.members() == {}
+
+
+def test_narration_fold_mixed_kinds_order_and_seqs_intact(tmp_path):
+    """Narration folds cleanly interleaved with state kinds; a rebuild over the same
+    log reproduces the same seq space, world binding and chat buffer."""
+    manager, store = _make_manager(tmp_path)
+    manager.create_room("room-m", "inv-m")  # seq 1
+    manager.bind_world("room-m", "w-m")  # seq 2
+    manager.record_event("room-m", "narration", {"text": "one", "speaker": None})  # seq 3
+    manager.add_chat("room-m", {"role": "player", "text": "hi"})  # seq 4 (chat_appended)
+    manager.record_event("room-m", "narration", {"text": "two", "speaker": None})  # seq 5
+    manager.record_event("room-m", "turn_complete", {"turn": 1})  # seq 6
+    before = [(e.seq, e.kind) for e in store.replay("room-m")]
+
+    rebuilt = RoomSessionManager(JsonlEventStore(tmp_path))  # rebuild from the log alone
+    after = [(e.seq, e.kind) for e in JsonlEventStore(tmp_path).replay("room-m")]
+    assert after == before
+    assert rebuilt.get_room("room-m").world_id == "w-m"
+    assert rebuilt.flush_buffer("room-m") == [{"role": "player", "text": "hi"}]
+
+
+def test_narration_rebuild_regression_store_replay_unchanged(tmp_path):
+    """Rebuild regression (arm + persist land together): a manager over a store whose
+    log is all narration rebuilds clean, and the store replay -- seqs, kinds, payloads
+    verbatim -- is byte-for-byte the same before and after the rebuild."""
+    manager, _store = _make_manager(tmp_path)
+    manager.create_room("room-r", "inv-r")
+    for i in range(3):
+        manager.record_event("room-r", "narration", {"text": f"line {i}", "speaker": None})
+
+    def snapshot(root):
+        s = JsonlEventStore(root)
+        return [(e.seq, e.kind, e.payload) for e in s.replay("room-r")]
+
+    before = snapshot(tmp_path)
+    RoomSessionManager(JsonlEventStore(tmp_path))  # rebuild: must not raise
+    assert snapshot(tmp_path) == before
+    assert [k for (_, k, _) in before] == [
+        "room_created", "narration", "narration", "narration",
+    ]
