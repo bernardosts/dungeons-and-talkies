@@ -12,6 +12,8 @@ What this unit covers (control path, harness-independent):
 - ROOM_CREATE-> create an OPEN room and return room_id + invite_code to the creator.
 - ROOM_JOIN  -> resolve the room (room_id-first, then invite_code), register the joiner's
                 identity, bind the connection to the room, and return a room_joined event.
+- RESUME     -> replay the room's durable log after the last-seen wire seq (exclusive),
+                excluding log-only and connection-lifecycle kinds, to the sender only.
 - SESSION_START -> per-room lock + engine session.create + start_session flip (OPEN -> ACTIVE)
                 and a session_started event to the sender (U7 / D2 / D5).
 - RUN_TURN   -> schedule HarnessDispatcher.run_turn as a task; a non-ACTIVE room is refused
@@ -49,6 +51,7 @@ from backend.wire.messages import (
     Event,
     Narration,
     PendingApproval,
+    Resume,
     RoomCreate,
     RoomJoin,
     RoomLeave,
@@ -62,6 +65,25 @@ from backend.wire.ws_transport import WirePushSink
 
 # A handler maps (message, registry, sender connection) -> awaitable server events to push. Matches the transport seam.
 Handler = Callable[[WireMessage, ConnectionRegistry, Connection], Awaitable[list[WireMessage]]]
+
+
+def _is_dm_steer_chat(kind: str, payload: object) -> bool:
+    """DEF-1 (B3-U3): True iff this stored event is a DM steer line.
+
+    Production steers are persisted by _on_steer via RoomSessionManager.add_chat,
+    which stores kind "chat_appended" with payload
+    {"turn_request": {"role": "dm_steer", "text": ...}}; kind "steer" (the
+    record_steer shape) has no production caller. Resume must NOT replay DM
+    steer text to players, so the replay filter drops chat_appended events
+    whose payload dict carries role "dm_steer" -- checked at the top level and
+    inside "turn_request" (the actual add_chat shape). Exact, not fail-open:
+    non-dict payloads never match."""
+    if kind != "chat_appended" or not isinstance(payload, dict):
+        return False
+    if payload.get("role") == "dm_steer":
+        return True
+    turn_request = payload.get("turn_request")
+    return isinstance(turn_request, dict) and turn_request.get("role") == "dm_steer"
 
 # HB3-8 (dm_tool_call, spec 3.5): the call waits for the per-room lock to free (a running
 # graph turn holds the SAME RoomLock) but must never block the event loop, so the wait is a
@@ -131,6 +153,7 @@ class HostBridge:
         """
         self._register(session, DispatchAction.ROOM_CREATE, self._on_room_create)
         self._register(session, DispatchAction.ROOM_JOIN, self._on_room_join)
+        self._register(session, DispatchAction.RESUME, self._on_resume)
         self._register(session, DispatchAction.SESSION_START, self._on_session_start)
         self._register(session, DispatchAction.ROOM_LEAVE, self._on_room_leave)
         self._register(session, DispatchAction.STEER, self._on_steer)
@@ -600,6 +623,71 @@ class HostBridge:
             return [Error(message=f"room is closed: {room_id}")]
         # Invisible to players, not logged as a game event (request-lifecycle.md section 3.2).
         return []
+
+    async def _on_resume(
+        self, msg: Resume, registry: ConnectionRegistry, conn: Connection
+    ) -> list[WireMessage]:
+        # B3-U3 (resume; harness.md section 13, wire-endpoints.md O5): reconnect replay.
+        # msg.seq is the last-seen wire seq, EXCLUSIVE: the backend replays every event
+        # whose seq is GREATER than msg.seq. event_store.replay is inclusive-from, so
+        # start_from_seq=msg.seq + 1 implements "seq > msg.seq". A non-positive msg.seq
+        # replays everything from the room's first event (store seqs start at 1, so
+        # seq 0 -> start_from_seq 1 is the full log; the same math covers negatives).
+        #
+        # Guards (B3 design brief Q4):
+        # - unknown room -> one Error (same vocabulary as the other handlers).
+        # - CLOSED rooms MAY resume: harness.md section 12 keeps closed rooms read-only
+        #   and resume is a read; the room_closed event (the room's final log entry)
+        #   IS part of the replay. No error for closed rooms.
+        #
+        # Store read path (EXPLICIT INTERIM): RoomSessionManager exposes no public
+        # replay accessor and room_session.py is out of scope for this unit, so the
+        # handler reaches into manager._event_store directly -- matching the existing
+        # manager._lock precedent in _on_session_start / _on_dm_tool_call. Replace
+        # with a public manager accessor when one is added. A storeless manager
+        # (in-memory fallback) has no replayable log (its in-memory kind log carries
+        # no payloads), so resume is refused with one Error; the host_server wiring
+        # (B3-U1) always configures a store.
+        #
+        # Replay exclusions (B3-U3 ruling + DEF-1 fix): kind "steer" (log-only;
+        # kept for the day record_steer gains a production caller) and the
+        # connection-lifecycle kinds "room_joined" / "room_left" (membership
+        # noise, not per-room state). In PRODUCTION a DM steer is persisted by
+        # _on_steer via manager.add_chat as kind "chat_appended" with payload
+        # {"turn_request": {"role": "dm_steer", ...}} -- record_steer has no
+        # production caller, so the kind-level "steer" exclusion alone never
+        # fires and DM steer text would leak to any resuming player (DEF-1).
+        # Hence the payload-level filter: a chat_appended event is dropped iff
+        # its payload dict carries role "dm_steer" (checked at the top level
+        # and inside "turn_request", the shape add_chat actually writes). The
+        # filter is exact, NOT fail-open: only a dict payload with that role is
+        # excluded; non-dict payloads and every other event pass through. All
+        # other events pass through in store order with their store seq
+        # (wire Event.seq == store seq since B3-U2).
+        #
+        # Delivery: returning the list is enough -- the transport pushes handler
+        # results to the SENDER's conn only, so the replay reaches the resuming
+        # client with NO fan-out (sender-only kinds like dm_tool_result never leak
+        # to other connections).
+        room_id = msg.room_id
+        if not self._room_manager.has_room(room_id):
+            return [Error(message=f"unknown room: {room_id}")]
+        store = self._room_manager._event_store  # interim, see above
+        if store is None:
+            return [
+                Error(
+                    message=f"resume unavailable: room {room_id} has no event store"
+                )
+            ]
+        excluded = {"steer", "room_joined", "room_left"}
+        replayed: list[WireMessage] = []
+        for ev in store.replay(room_id, start_from_seq=msg.seq + 1):
+            if ev.kind in excluded:
+                continue
+            if _is_dm_steer_chat(ev.kind, ev.payload):
+                continue
+            replayed.append(Event(seq=ev.seq, kind=ev.kind, payload=ev.payload))
+        return replayed
 
     async def _on_unknown(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         return [Error(message="unsupported action")]

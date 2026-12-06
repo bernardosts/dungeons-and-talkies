@@ -226,6 +226,7 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 |------|--------|---------|
 | `room.create` | `name` | Create a room; backend returns `room_id` + invite code. |
 | `room.join` | `name`, `invite_code` | Join a room; backend returns `room_id`. |
+| `resume` | `room_id`, `seq` | Reconnect. `seq` = last-seen wire seq (exclusive); backend replays events with `seq > seq` (store order) to the resuming connection only, excluding `steer` and the connection-lifecycle kinds (`room_joined`, `room_left`). CLOSED rooms may resume (read-only replay). |
 | `chat` | `text` | Player text; backend attributes by identity and APPENDS to the per-room turn BUFFER (NOT a turn). |
 | `steer` | `text` | DM-directed message to the LLM (invisible to players). |
 | `run_turn` | - | DM trigger; flushes the per-room turn BUFFER into ONE turn (round). Only valid when no gate is open for the room. |

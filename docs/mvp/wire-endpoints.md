@@ -21,7 +21,7 @@ Every wire message is exactly one JSON object with a fixed envelope plus type-sp
 - Both transports reuse the identical `WirePushSink` (in-memory per-connection fan-out / FIFO). Logical frames are therefore byte-identical across WS and SSE; only the transport framing differs.
 - Framing/routing failures on inbound frames are reported to the client as an `error` event via the registered error handler (falling back to a default `Error(message=...)` if no handler is registered).
 
-## 3. Client -> Backend (9 messages)
+## 3. Client -> Backend (10 messages)
 
 All travel over WebSocket and route through `dispatch.route()` to a `DispatchAction`.
 
@@ -29,6 +29,7 @@ All travel over WebSocket and route through `dispatch.route()` to a `DispatchAct
 |---|---|---|---|
 | `room.create` | `name`; `room_id: null` | `ROOM_CREATE` | stub (not wired) |
 | `room.join` | `name`, `invite_code`, `room_id?` | `ROOM_JOIN` | stub (not wired) |
+| `resume` | `room_id`, `seq` | `RESUME` | wired (B3): replays the durable log to the sender |
 | `chat` | `text`; `room_id` | `CHAT_APPEND` | stub (not wired) |
 | `steer` | `text`; `room_id` | `STEER` | stub (not wired) |
 | `run_turn` | `room_id` only | `RUN_TURN` | stub (not wired) |
@@ -41,6 +42,7 @@ Field notes:
 
 - `room.create` - bootstrap message; `room_id` is `null`. Carries the creator's `name`.
 - `room.join` - carries `name` and `invite_code`; `room_id` is optional. On an initial invite-code join the client omits `room_id` (the backend resolves `invite_code` -> `room_id` and returns it); on a reconnect/share-link join it may send the known `room_id`. Resolution is the host bridge's job (pending), not `dispatch.route()`.
+- `resume` - reconnect replay. `seq` = last-seen wire seq (exclusive); the backend replays events with `seq > seq` (the value carried by `event` messages), in store order, to the resuming connection only. DM steer lines (`steer` and `chat_appended` with `role: dm_steer`) and connection-lifecycle kinds (`room_joined`, `room_left`) are excluded from replay; CLOSED rooms may resume (read-only replay, including the `room_closed` event).
 - `chat` / `steer` - plain text line for the room chat channel / a DM steer line.
 - `run_turn` / `cancel` / `room.leave` - carry only `room_id` (no payload).
 - `dm_tool_call` - `tool` is the MCP tool name; `args` is an object of arguments.
@@ -97,5 +99,5 @@ Field notes:
 - **O2 - `event.seq` vs engine event id.** RESOLVED (doc). The wire layer is engine-agnostic by design: `seq` is a backend-assigned monotonic number owned end-to-end by the wire layer (`replay.py` / `EventLog`), so it already matches the `seq` carried by `event` and `history`. No mismatch exists within the wire contract. The mapping between the wire `seq` and the engine event-log id is a host-bridge concern (pending) where engine events are ingested and assigned a wire `seq`.
 - **O3 - `event.kind` is unconstrained.** RESOLVED (doc). The wire layer is engine-agnostic by design, so `kind` is intentionally a free-form string that carries the engine's own event-log kind (`session_started`, `encounter_started`, ...). No enum belongs in the wire layer; mapping engine kinds to wire semantics is a host-bridge concern (pending). Free-form is correct here, not a gap.
 - **O4 - approval decision vocabulary.** Wire uses `approve | reject | edit`; the harness graph/reaper use `approve | decline | edit`. `apply_dm_decision` now treats `reject` as `decline` (commit `3f65db2`), so a rejected approval resolves deterministically once wired. No separate intake layer is required.
-- **O5 - reconnect / `resume` message.** RESOLVED (commit `dc31d62`). The `resume` client message (`room_id` + last-seen `seq`) is now implemented in `messages.py`, routed by `dispatch.route()` (DispatchAction.RESUME), and validated. On reconnect the frontend sends `resume`; the backend re-sends `history` and replays events with `seq > last-seen`. The handler itself is a host-bridge stub (pending), consistent with every other client message.
+- **O5 - reconnect / `resume` message.** RESOLVED (commit `dc31d62`). The `resume` client message (`room_id` + last-seen `seq`) is now implemented in `messages.py`, routed by `dispatch.route()` (DispatchAction.RESUME), and validated. On reconnect the frontend sends `resume`; the backend re-sends `history` and replays events with `seq > last-seen`. The host-bridge handler is WIRED (B3, U3): `_on_resume` replays the durable log with store seqs, sender-only, excluding DM steer lines and connection-lifecycle kinds; CLOSED rooms may resume.
 - **O6 - multi-identity future-proofing.** TRACKED (not needed now). harness.md notes multi-identity rooms "would carry an `identity_id` on `chat`," but `Chat` has no such field; adding it later needs a schema change. Deferred until multi-identity is required.

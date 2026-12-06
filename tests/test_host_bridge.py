@@ -30,6 +30,7 @@ from backend.wire.messages import (
     Event,
     Narration,
     PendingApproval,
+    Resume,
     RoomCreate,
     RoomJoin,
     RoomLeave,
@@ -101,6 +102,7 @@ def test_register_wires_all_control_actions() -> None:
         DispatchAction.SESSION_START,
         DispatchAction.STEER,
         DispatchAction.DM_TOOL_CALL,
+        DispatchAction.RESUME,
     }
 
 
@@ -873,8 +875,9 @@ def test_register_wires_steer() -> None:
     assert DispatchAction.STEER in session.handlers
     assert session.handlers[DispatchAction.STEER] == bridge._on_steer
     # (U7: SESSION_START joined the table, so the count grew from 9 to 10;
-    # HB3-8: DM_TOOL_CALL joined, so the count is now 11.)
-    assert len(session.handlers) == 11
+    # HB3-8: DM_TOOL_CALL joined, so the count grew to 11; B3-U3: RESUME
+    # joined, so the count is now 12.)
+    assert len(session.handlers) == 12
 
 
 # --------------------------------------------------------------------------- #
@@ -1999,3 +2002,217 @@ async def test_room_leave_closed_room_unbinds_without_room_left_event(tmp_path) 
     ]
     closed_seq = next(e.seq for e in replayed if e.kind == "room_closed")
     assert ack.seq == closed_seq
+
+
+# --------------------------------------------------------------------------- #
+# RESUME handler (B3-U3): replay the durable per-room log (store seqs, B3-U2)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_resume_replays_store_events_excluding_noise(tmp_path) -> None:
+    """B3-U3: resume(seq=0) replays every store event EXCEPT the excluded kinds
+    ("steer" log-only, "room_joined"/"room_left" connection-lifecycle) in store
+    order, with wire seqs exactly equal to the store seqs and payloads copied
+    verbatim. Exact numbers, not just lengths: with the sequence below the store
+    holds (1 room_created, 2 world_bound, 3 membership_changed, 4 room_joined,
+    5 chat_appended, 6 steer, 7 dm_tool_result) and the replay is exactly
+    [1, 2, 3, 5, 7]."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"world_id": "world-x"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    conn = registry.register("c-test", None, Role.PLAYER)
+    created = (await bridge._on_room_create(RoomCreate(name="DM"), registry, conn))[0]
+    assert isinstance(created, Event)
+    rid = created.payload["room_id"]
+    # world.create bound a world (engine configured): seq 2 world_bound.
+    # seq 3 membership_changed + seq 4 room_joined (join marks newcomer pending).
+    joined = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code=created.payload["invite_code"], room_id=rid),
+        registry,
+        conn,
+    )
+    assert [e.seq for e in joined if isinstance(e, Event)] == [4]
+    # seq 5 chat_appended.
+    assert await bridge._on_chat(Chat(text="hi", room_id=rid), registry, conn) == []
+    # seq 6 steer (log-only, direct manager append -- the bridge does not persist steers).
+    manager.record_steer(rid, {"text": "hush"})
+    # seq 7 dm_tool_result.
+    dm = await bridge._on_dm_tool_call(
+        DmToolCall(tool="dice.roll", args={"sides": 6}, room_id=rid), registry, conn
+    )
+    assert [e.seq for e in dm if isinstance(e, Event)] == [7]
+    # Sanity: the store holds exactly the seven expected entries in order.
+    assert [(e.seq, e.kind) for e in store.replay(rid)] == [
+        (1, "room_created"),
+        (2, "world_bound"),
+        (3, "membership_changed"),
+        (4, "room_joined"),
+        (5, "chat_appended"),
+        (6, "steer"),
+        (7, "dm_tool_result"),
+    ]
+    replayed = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
+    assert all(isinstance(e, Event) for e in replayed)
+    assert [(e.seq, e.kind) for e in replayed] == [
+        (1, "room_created"),
+        (2, "world_bound"),
+        (3, "membership_changed"),
+        (5, "chat_appended"),
+        (7, "dm_tool_result"),
+    ]
+    # Payloads are copied verbatim from the store records.
+    by_seq = {e.seq: e.payload for e in store.replay(rid)}
+    assert [e.payload for e in replayed] == [
+        by_seq[1],
+        by_seq[2],
+        by_seq[3],
+        by_seq[5],
+        by_seq[7],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resume_seq_is_exclusive_and_tail_is_empty(tmp_path) -> None:
+    """B3-U3: seq semantics. resume(seq=<mid>) returns ONLY events with seq > seq;
+    resume(seq=<last>) returns the empty list; a non-positive seq replays the full
+    log (store seqs start at 1, so seq 0/-1 -> start_from_seq <= 1 is everything)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")  # seq 1 room_created
+    manager.record_event(rid, "chat_appended", {"turn_request": {"role": "player"}})  # seq 2
+    manager.record_event(rid, "turn_complete", {})  # seq 3 (last)
+    conn = registry.register("c-test", None, Role.PLAYER)
+    mid = await bridge._on_resume(Resume(room_id=rid, seq=2), registry, conn)
+    assert [(e.seq, e.kind) for e in mid] == [(3, "turn_complete")]
+    tail = await bridge._on_resume(Resume(room_id=rid, seq=3), registry, conn)
+    assert tail == []
+    # Non-positive seq: the inclusive-from math replays the whole log.
+    for bad_seq in (0, -1):
+        full = await bridge._on_resume(Resume(room_id=rid, seq=bad_seq), registry, conn)
+        assert [(e.seq, e.kind) for e in full] == [
+            (1, "room_created"),
+            (2, "chat_appended"),
+            (3, "turn_complete"),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_resume_unknown_room_returns_error(tmp_path) -> None:
+    """B3-U3: an unknown room yields exactly one Error with the standard vocabulary."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = await bridge._on_resume(Resume(room_id="nope", seq=0), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert events[0].message == "unknown room: nope"
+
+
+@pytest.mark.asyncio
+async def test_resume_closed_room_replays_including_room_closed(tmp_path) -> None:
+    """B3-U3: CLOSED rooms MAY resume (harness.md section 12 read-only ruling): no
+    error, and the room_closed event (the room's final log entry) IS replayed."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")  # seq 1
+    manager.close_room(rid)  # seq 2 room_closed
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
+    assert all(isinstance(e, Event) for e in events)
+    assert [(e.seq, e.kind) for e in events] == [
+        (1, "room_created"),
+        (2, "room_closed"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resume_empty_room_replays_room_created(tmp_path) -> None:
+    """B3-U3: a room with no traffic yet still replays its room_created event (exact)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")  # seq 1, nothing else
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Event)
+    assert events[0].seq == 1
+    assert events[0].kind == "room_created"
+    assert events[0].payload == {"room_id": rid, "invite_code": "code"}
+
+
+@pytest.mark.asyncio
+async def test_resume_storeless_manager_returns_error() -> None:
+    """B3-U3 interim guard: the in-memory (storeless) manager fallback has no
+    replayable log (no payloads retained), so resume refuses with one Error
+    instead of crashing on a None store. The host_server wiring always sets a
+    store (B3-U1), so this is only reachable via direct storeless construction."""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    events = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert "no event store" in events[0].message
+
+
+@pytest.mark.asyncio
+async def test_resume_never_replays_production_dm_steer(tmp_path) -> None:
+    """B3-U3 / DEF-1: a REAL steer driven through the bridge's _on_steer handler
+    persists as kind chat_appended{turn_request: {role: dm_steer}} (NOT kind
+    "steer" -- record_steer has no production caller), so the kind-level
+    exclusion alone would leak the DM steer text to a resuming player. Resume
+    must drop it at the payload level while player chat still replays.
+
+    Store sequence: (1 room_created, 2 chat_appended player, 3 chat_appended
+    dm_steer via _on_steer, 4 steer via record_steer) -> replay is exactly
+    [(1, room_created), (2, chat_appended)]."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")  # seq 1 room_created
+    conn = registry.register("c-test", None, Role.PLAYER)
+    # seq 2: a normal player chat line (must still replay).
+    assert await bridge._on_chat(Chat(text="hello room", room_id=rid), registry, conn) == []
+    # seq 3: a REAL DM steer through the production handler path.
+    steer_out = await bridge._on_steer(
+        Steer(text="secret DM plan", room_id=rid), registry, conn
+    )
+    assert steer_out == []  # steers emit no wire events (unchanged behavior)
+    # seq 4: the log-only "steer" kind (kind-level exclusion still honored).
+    manager.record_steer(rid, {"text": "log-only steer"})
+    # Ground truth: the store really holds the dm_steer chat_appended record.
+    records = list(store.replay(rid))
+    store_kinds = [(e.seq, e.kind) for e in records]
+    assert store_kinds == [
+        (1, "room_created"),
+        (2, "chat_appended"),
+        (3, "chat_appended"),
+        (4, "steer"),
+    ]
+    steer_record = records[2]
+    assert steer_record.payload == {
+        "turn_request": {"role": "dm_steer", "text": "secret DM plan"}
+    }
+    # The leak fix: resume replays the player chat but NO steer, by any shape.
+    replayed = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
+    assert all(isinstance(e, Event) for e in replayed)
+    assert [(e.seq, e.kind) for e in replayed] == [
+        (1, "room_created"),
+        (2, "chat_appended"),
+    ]
+    assert replayed[1].payload == {"turn_request": {"role": "player", "text": "hello room"}}
+    # No replayed event carries the steer text or a dm_steer role, in any shape.
+    assert not any("secret DM plan" in str(e.payload) for e in replayed)
+    assert not any("log-only steer" in str(e.payload) for e in replayed)
+    for e in replayed:
+        tr = e.payload.get("turn_request") if isinstance(e.payload, dict) else None
+        role = e.payload.get("role") if isinstance(e.payload, dict) else None
+        assert role != "dm_steer"
+        assert not (isinstance(tr, dict) and tr.get("role") == "dm_steer")
