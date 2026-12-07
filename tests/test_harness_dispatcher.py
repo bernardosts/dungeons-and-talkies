@@ -567,7 +567,7 @@ def test_recursion_cap_is_observable(caplog, monkeypatch) -> None:
 def test_run_turn_finally_emits_gate_resolved_without_gate():
     """(HB3-10 dispatcher test 3, defensive) A gate-free narration-only run still emits
     exactly one gate_resolved from run_turn's finally (harmless idempotent close; no stuck
-    gate can survive any exit path)."""
+    gate can survive any exit path). H2b: the finally payload carries the finished run's seq."""
     room_id = "room-no-gate-close"
     _active_room(room_id)
     try:
@@ -579,7 +579,8 @@ def test_run_turn_finally_emits_gate_resolved_without_gate():
             kinds = [e[1] for e in events]
             assert "pending_approval" not in kinds
             assert kinds.count("gate_resolved") == 1
-            assert events[-1] == (room_id, "gate_resolved", {})
+            # H2b: the finally site labels the frame with the run that just ended.
+            assert events[-1] == (room_id, "gate_resolved", {"turn_seq": 1})
 
         asyncio.run(
             _run_graph_test(FakeEngine(), FakeAdapter(content="The torch flickers on the wall."), _body)
@@ -717,7 +718,7 @@ def test_park_stays_paused_until_decision():
 
 # --------------------------------------------------------------------------- #
 # H2a: harness_state run-lifecycle emissions (started/queued/complete/failed).
-# gate_resolved/canceled/reaped emissions are H2b and NOT covered here.
+# gate_resolved/canceled/reaped emissions are H2b -- covered in the H2b section below.
 # --------------------------------------------------------------------------- #
 
 
@@ -889,6 +890,175 @@ def test_harness_state_failed_on_exception_with_a5_guard_intact():
             frames = _hs(events, room_id)
             assert frames == [(1, "started"), (1, "failed")]
             assert ROOM_MANAGER.is_thinking(room_id) is False
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+# --------------------------------------------------------------------------- #
+# H2b: harness_state gate_resolved/canceled/reaped emissions + idle-cancel silence.
+# gate_resolved rides the control-plane event (payload {"turn_seq": seq}); the bridge
+# emit arm turns it into the room-wide HarnessState frame (bridge tests cover that hop).
+# --------------------------------------------------------------------------- #
+
+
+def test_h2b_gate_resolved_carries_run_seq_at_both_sites():
+    """H2b: a gate-paused run resolved by a DM decision emits gate_resolved with the
+    parked run's seq -- at the decision choke point AND at run_turn's defensive finally
+    (both sites carry the SAME seq, the one the started frame carries)."""
+    room_id = "room-h2b-gate-seq"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            approval_id = next(p["approval_id"] for _, et, p in events if et == "pending_approval")
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": approval_id})
+            await task
+
+            started = next(p for rid, et, p in events if et == "harness_state" and p["state"] == "started")
+            closes = [p for _, et, p in events if et == "gate_resolved"]
+            # The decision choke point fired (plus the defensive finally close), and BOTH
+            # carry the run's seq -- exactly the value the started frame carries.
+            assert closes == [{"turn_seq": started["turn_seq"]}, {"turn_seq": started["turn_seq"]}]
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_h2b_gate_resolved_finally_carries_abandoned_run_seq():
+    """H2b (finally-site seq semantics, abandoned/parked exit): a run that CRASHES while
+    parked at the gate still emits gate_resolved from run_turn's finally carrying the
+    seq of the run that just died -- _turn_seqs survives the A5 reset by design."""
+    room_id = "room-h2b-abandoned"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+
+            async def _boom(_room_id: str) -> dict[str, Any]:
+                await asyncio.sleep(0.01)
+                raise RuntimeError("wait_for_decision exploded")
+
+            disp._wait_for_decision = _boom  # type: ignore[method-assign]
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            crashed = False
+            try:
+                await task
+            except RuntimeError:
+                crashed = True
+            assert crashed
+
+            closes = [p for _, et, p in events if et == "gate_resolved"]
+            # Abandoned exit: ONLY the defensive finally close fires (the decision choke
+            # point never ran), labelled with the parked run's seq.
+            assert closes == [{"turn_seq": 1}]
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_h2b_cancel_at_gate_emits_canceled_and_keeps_turn_complete():
+    """H2b: canceling a gate-paused mid-run turn emits EXACTLY ONE harness_state(canceled)
+    with the canceled run's seq, and the existing behavior is unchanged: the rule-0
+    resumed run STILL emits its turn_complete Event. (Probe-verified: the resumed run also
+    still reaches the H2a terminal site, so a harness_state(complete) follows -- that is
+    the H2a terminal-site's cancel-blindness, deliberately NOT fixed here.)"""
+    room_id = "room-h2b-cancel-gate"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            await disp.on_cancel(room_id)
+            await task
+
+            canceled = [
+                p for rid, et, p in events
+                if et == "harness_state" and p["state"] == "canceled"
+            ]
+            # exactly ONE canceled frame, carrying the canceled run's seq
+            assert [p["turn_seq"] for p in canceled] == [1]
+            # Existing behavior unchanged (surprise-1): the resumed rule-0 run still
+            # completes and emits the turn_complete Event frame.
+            assert [p for _, et, p in events if et == "event" and p == {"kind": "turn_complete"}]
+            # canceled precedes the resumed run's frames (emitted before the waiter resolves).
+            canceled_idx = next(
+                i for i, (_, et, p) in enumerate(events)
+                if et == "harness_state" and p["state"] == "canceled"
+            )
+            first_close = next(i for i, (_, et, _) in enumerate(events) if et == "gate_resolved")
+            assert canceled_idx < first_close
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_h2b_idle_cancel_emits_no_harness_state():
+    """H2b/OQ4: an IDLE room's cancel emits NOTHING room-wide at the dispatcher seam
+    (there is no run to label; the bridge acks the canceller sender-scoped instead)."""
+    room_id = "room-h2b-idle-cancel"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            outcome = await disp.on_cancel(room_id)
+            assert outcome.case is dispatcher.RunState.IDLE
+            assert events == []  # total silence: no harness_state, nothing at all
+
+        asyncio.run(_run_graph_test(FakeEngine(), FakeAdapter(content="x"), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_h2b_reaper_emits_reaped_with_run_seq():
+    """H2b: a reaper timeout on a parked gate emits EXACTLY ONE harness_state(reaped)
+    carrying the parked run's seq, BEFORE the auto-decline resumes the run (so the frame
+    precedes the decision choke point's gate_resolved). NO narration is emitted here (H4)."""
+    room_id = "room-h2b-reaped"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            disp._reaper_timeout = 0.05
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            await task  # reaper auto-declines; the run then resumes and completes
+
+            reaped = [
+                p for rid, et, p in events
+                if et == "harness_state" and p["state"] == "reaped"
+            ]
+            # exactly ONE reaped frame, carrying the parked run's seq
+            assert [p["turn_seq"] for p in reaped] == [1]
+            kinds = [et for _, et, _ in events]
+            reaped_idx = next(
+                i for i, (_, et, p) in enumerate(events)
+                if et == "harness_state" and p["state"] == "reaped"
+            )
+            first_close = kinds.index("gate_resolved")
+            assert reaped_idx < first_close  # reaped precedes the auto-decline's gate close
+            assert not any(et == "narration" and "timed out" in str(p) for _, et, p in events)
 
         asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
     finally:

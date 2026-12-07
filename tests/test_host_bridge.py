@@ -257,14 +257,48 @@ def test_approval_edit_includes_edits() -> None:
 
 
 def test_cancel_schedules_task() -> None:
+    """A cancel of a LIVE run (RUNNING) still schedules the fire-and-forget dispatcher
+    task and returns nothing synchronous (H2b keeps this path untouched)."""
     async def step() -> None:
         bridge, registry, _ = _bridge()
+        bridge._dispatcher.run_state = RunState.RUNNING  # a live run is in flight
         conn = registry.register("c-test", None, Role.PLAYER)
-        await bridge._on_cancel(Cancel(room_id="room-1"), registry, conn)
+        events = await bridge._on_cancel(Cancel(room_id="room-1"), registry, conn)
+        assert events == []  # no synchronous ack for a live cancel
         assert len(bridge._tasks) == 1
         for task in list(bridge._tasks):
             await task
         assert bridge._dispatcher.cancel_calls == ["room-1"]
+
+    asyncio.run(step())
+
+
+def test_cancel_idle_room_acks_sender_scoped_error() -> None:
+    """H2b/OQ4: cancel of an IDLE room (the FakeDispatcher default, and what an unknown
+    room reads as) is an ACKED no-op: EXACTLY ONE Error goes back to the CANCELLING
+    connection only (handler return value -- the dm_tool_call sender-scoped precedent),
+    ZERO frames are pushed through the sink to ANY connection, and no dispatcher task is
+    scheduled (nothing to cancel)."""
+    async def step() -> None:
+        bridge, registry, sink = _bridge()
+        rid = _room()
+        ROOM_MANAGER.create_room(rid, "code")
+        canceller = registry.register("c-canceller", None, Role.PLAYER)
+        registry.register("c-bystander", None, Role.PLAYER)  # a second bound conn: sees nothing
+        registry.bind_connection("c-canceller", rid)
+        registry.bind_connection("c-bystander", rid)
+        sink.subscribe("c-canceller")
+        sink.subscribe("c-bystander")
+
+        events = await bridge._on_cancel(Cancel(room_id=rid), registry, canceller)
+
+        assert len(events) == 1
+        assert isinstance(events[0], Error)
+        assert "no active turn" in events[0].message
+        # Sender-scoped: nothing pushed room-wide, and no cancel was ever scheduled.
+        assert sink.all_frames() == []
+        assert not bridge._tasks  # no dispatcher task scheduled
+        assert bridge._dispatcher.cancel_calls == []
 
     asyncio.run(step())
 
@@ -1326,24 +1360,44 @@ def test_run_turn_route_raises_while_gate_open() -> None:
     assert str(excinfo.value) == "run_turn requires no open gate"
 
 
-def test_emit_gate_resolved_closes_gate_and_pushes_nothing() -> None:
-    """(HB3-10 test 4) gate_resolved closes the gate and pushes NO wire frame to the sink."""
+def test_emit_gate_resolved_closes_gate_and_pushes_lifecycle_frame() -> None:
+    """(HB3-10 test 4, UPDATED by H2b) gate_resolved still closes the gate, and now ALSO
+    pushes EXACTLY ONE room-wide HarnessState(state='gate_resolved') frame -- one per bound
+    connection, turn_seq taken from the dispatcher payload (default 0 for a bare payload).
+    The gate CLOSE itself remains host-internal (no registry state on the wire)."""
     bridge, registry, sink = _bridge()
     rid = _room()
     registry.register("c1", None, Role.DM)
+    registry.register("c2", None, Role.PLAYER)
     registry.bind_connection("c1", rid)
+    registry.bind_connection("c2", rid)
     sink.subscribe("c1")
+    sink.subscribe("c2")
+    from backend.wire.messages import from_json
+
     bridge.emit(rid, "pending_approval", {"approval_id": "a1", "tool": "t", "summary": "s"})
     # Drain the wire frame the pending_approval itself produced, then emit the control signal.
     assert len(sink.drain("c1")) == 1
-    bridge.emit(rid, "gate_resolved", {})
+    sink.drain("c2")
+    bridge.emit(rid, "gate_resolved", {"turn_seq": 7})
     assert registry.has_gate(rid) is False
-    assert sink.all_frames() == []  # the control-plane signal pushes nothing
+    # Room-wide: BOTH bound connections get exactly the one lifecycle frame.
+    for conn in ("c1", "c2"):
+        frames = [from_json(f) for f in sink.drain(conn)]
+        assert len(frames) == 1
+        assert isinstance(frames[0], HarnessState)
+        assert frames[0].state == "gate_resolved"
+        assert frames[0].turn_seq == 7
+    # Legacy/bare payload tolerates the missing key: turn_seq defaults to 0.
+    bridge.emit(rid, "gate_resolved", {})
+    frames = [from_json(f) for f in sink.drain("c1")]
+    assert len(frames) == 1 and frames[0].turn_seq == 0
 
 
 def test_two_pending_approvals_then_one_gate_resolved() -> None:
-    """(HB3-10 test 5) Two pending_approval emits (idempotent open) then one gate_resolved
-    close the gate; the sink received exactly the two PendingApproval frames."""
+    """(HB3-10 test 5, UPDATED by H2b) Two pending_approval emits (idempotent open) then one
+    gate_resolved close the gate; the sink received the two PendingApproval frames PLUS the
+    single room-wide HarnessState(gate_resolved) lifecycle frame (exactly one)."""
     bridge, registry, sink = _bridge()
     rid = _room()
     registry.register("c1", None, Role.DM)
@@ -1352,14 +1406,18 @@ def test_two_pending_approvals_then_one_gate_resolved() -> None:
     bridge.emit(rid, "pending_approval", {"approval_id": "a1", "tool": "t1", "summary": "s1"})
     bridge.emit(rid, "pending_approval", {"approval_id": "a2", "tool": "t2", "summary": "s2"})
     assert registry.has_gate(rid) is True
-    bridge.emit(rid, "gate_resolved", {})
+    bridge.emit(rid, "gate_resolved", {"turn_seq": 3})
     assert registry.has_gate(rid) is False
     from backend.wire.messages import from_json
 
     frames = [from_json(f) for f in sink.drain("c1")]
-    assert len(frames) == 2
-    assert all(isinstance(f, PendingApproval) for f in frames)
-    assert {f.approval_id for f in frames} == {"a1", "a2"}
+    approvals = [f for f in frames if isinstance(f, PendingApproval)]
+    resolved = [f for f in frames if isinstance(f, HarnessState)]
+    assert len(approvals) == 2
+    assert {f.approval_id for f in approvals} == {"a1", "a2"}
+    # Exactly ONE lifecycle frame for the single gate_resolved, seq from the payload.
+    assert len(resolved) == 1
+    assert resolved[0].state == "gate_resolved" and resolved[0].turn_seq == 3
 
 
 def test_emit_bogus_still_raises_valueerror() -> None:

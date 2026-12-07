@@ -239,7 +239,9 @@ class HostBridge:
         RAISES ValueError naming the kind BEFORE persisting or pushing anything: a persisted
         kindless/unfoldable line would raise on every future rebuild and brick host boot.
         Gate lifecycle: "pending_approval" OPENS the room gate (idempotent, one call per held
-        approval); "gate_resolved" CLOSES it and pushes nothing (host-internal control plane).
+        approval); "gate_resolved" CLOSES it (host-internal) and -- H2b -- ALSO pushes the
+        room-wide HarnessState(state="gate_resolved") lifecycle frame (live-only, like the
+        "harness_state" branch below; turn_seq rides in the dispatcher's payload).
         "harness_state" is a run-lifecycle frame (H2a): like "room_status" it is LIVE-ONLY --
         mapped by _build_event to a room-wide HarnessState and pushed via _emit_to_room, with NO
         record_event persist and no seq; a closed/unknown room cannot raise from this branch.
@@ -247,10 +249,19 @@ class HostBridge:
         if room_id is None:
             return
         # Control-plane gate signals: handled before _build_event, which rejects unknown types.
-        # "gate_resolved" is host-internal and is NEVER pushed to clients; "pending_approval" is the
-        # wire prompt itself and ALSO opens the room gate (idempotent -- one call per held approval).
+        # "pending_approval" is the wire prompt itself and opens the room gate (idempotent --
+        # one call per held approval). "gate_resolved": the gate CLOSE stays host-internal, but
+        # H2b ALSO pushes the room-wide lifecycle frame via the existing "harness_state"
+        # _build_event arm (live-only: no record_event, no seq; unknown/closed room cannot raise).
         if event_type == "gate_resolved":
             self._registry.close_gate(room_id)
+            data = payload if isinstance(payload, dict) else {}
+            self._emit_to_room(
+                room_id,
+                self._build_event(
+                    "harness_state", {"state": "gate_resolved", "turn_seq": data.get("turn_seq", 0)}
+                ),
+            )
             return
         if event_type == "pending_approval":
             self._registry.open_gate(room_id)
@@ -736,6 +747,20 @@ class HostBridge:
         return []
 
     async def _on_cancel(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+        # OQ4 ruling (harness-state-rulings.md): cancel of an IDLE room is an ACKED no-op.
+        # The ack is SENDER-SCOPED -- one Error returned to the CANCELLING connection only
+        # (the dm_tool_call Error precedent in this file), NOT a room-wide harness_state:
+        # there is no run, so there is no lifecycle frame to fan out. The synchronous
+        # run_state_for pre-check is the same pattern _on_room_close uses to decide whether
+        # a live run needs canceling; CancelOutcome itself is computed INSIDE the
+        # fire-and-forget dispatcher task and stays unreachable here by design (awaiting
+        # it in the handler would block the connection on checkpoint IO and bypass the
+        # _drain_task_errors isolation, so it is the wrong seam). An unknown room reads
+        # IDLE too and gets the same ack ("no active turn" is true either way).
+        if self._dispatcher.run_state_for(msg.room_id) == RunState.IDLE:
+            return [Error(message=f"no active turn: {msg.room_id}")]
+        # Live run (RUNNING or PAUSED_AT_GATE): schedule as before; the dispatcher's
+        # on_cancel emits harness_state(canceled) for the non-IDLE outcome it computes.
         self._schedule(asyncio.create_task(self._dispatcher.on_cancel(msg.room_id)))
         return []
 

@@ -127,10 +127,15 @@ class HarnessDispatcher:
         return self._graph
 
 
-    def _emit_gate(self, room_id: str, event_type: str) -> None:
-        """Push a control-plane gate signal to the host (no-op before register_emitter)."""
+    def _emit_gate(self, room_id: str, event_type: str, payload: dict | None = None) -> None:
+        """Push a control-plane gate signal to the host (no-op before register_emitter).
+
+        H2b: the gate_resolved call sites pass {"turn_seq": seq} so the bridge can push the
+        room-wide HarnessState(state="gate_resolved") lifecycle frame. The gate CLOSE itself
+        stays host-internal (registry.close_gate in the bridge emit arm); only the payload
+        grows -- the emitter contract (room_id, event_type, payload dict) is unchanged."""
         if self._emitter is not None:
-            self._emitter(room_id, event_type, {})
+            self._emitter(room_id, event_type, dict(payload) if payload is not None else {})
 
     def _emit_harness_state(self, room_id: str, state: str, turn_seq: int) -> None:
         """Push one run-lifecycle harness_state frame through the emitter seam.
@@ -173,7 +178,13 @@ class HarnessDispatcher:
             finally:
                 # Every exit (normal, drain, recursion error, exception) closes the gate so a stuck
                 # gate cannot permanently block run_turn for this room (dispatch.py requires no gate).
-                self._emit_gate(room_id, "gate_resolved")
+                # H2b seq: the run that JUST ended got its seq in _run_until_complete BEFORE any
+                # await, so at this point _turn_seqs[room_id] is that run's seq (abandoned/parked
+                # crash exits included: the A5 reset does not touch _turn_seqs). Defensive 0 only
+                # if the try failed before the run ever started (e.g. _fresh_state RoomNotFound).
+                self._emit_gate(
+                    room_id, "gate_resolved", {"turn_seq": self._turn_seqs.get(room_id, 0)}
+                )
                 self._manager.end_turn(room_id)
             token = self._manager.pop_queued_run_turn(room_id)
             if token is None:
@@ -260,7 +271,9 @@ class HarnessDispatcher:
                 decision = await self._wait_for_decision(room_id)
                 # The pause is resolved (DM approval, cancel, or reaper auto-decline). Close the gate
                 # BEFORE resuming so a following run_turn routes instead of being rejected.
-                self._emit_gate(room_id, "gate_resolved")
+                # H2b: the gate_resolved payload carries the parked run's seq (the loop-local `seq`,
+                # same value the started frame carries) for the bridge's lifecycle fan-out.
+                self._emit_gate(room_id, "gate_resolved", {"turn_seq": seq})
                 # The decision just resolved: the run is RESUMING and is RUNNING again. Without
                 # this reset run_state stays stale at PAUSED_AT_GATE for the whole resumed run,
                 # which makes _on_steer wrongly refuse steers and handle_cancel take the wrong
@@ -345,6 +358,11 @@ class HarnessDispatcher:
         except TimeoutError:
             # Reaper (host-design.md section 3.7): DM too slow; auto-decline so a dead turn
             # cannot hold the room lock open forever.
+            # H2b: the reaper firing is an observable lifecycle fact -- emit harness_state(reaped)
+            # with the parked run's seq BEFORE returning the auto-decline (the guarded emitter
+            # helper cannot raise, so the reaper path can never be poisoned by a dead room).
+            # NO narration is emitted here (H4 owns the "the gate timed out" narration).
+            self._emit_harness_state(room_id, "reaped", self._turn_seqs.get(room_id, 0))
             return {"action": "decline", "approval_id": None}
         finally:
             self._decision_waiters.pop(room_id, None)
@@ -360,6 +378,14 @@ class HarnessDispatcher:
         # already present in the checkpoint. self._manager is passed explicitly so handle_cancel
         # releases the lock on the SAME manager run_turn acquired it on (W1 RISK 1).
         outcome = await handle_cancel(room_id, handle, self._manager)
+        # H2b: a SUCCESSFUL (non-IDLE) cancel is an observable lifecycle fact -- emit
+        # harness_state(canceled) with the CANCELED run's seq, BEFORE the parked waiter is
+        # resolved so the canceled frame precedes any frame of the rule-0 resumed run.
+        # IDLE cancels emit NOTHING here: there is no run to label, and the bridge acks
+        # them sender-scoped (Error, OQ4 ruling) in the _on_cancel handler instead.
+        # The mark_canceled / rule-0 mechanics in cancel.py are untouched.
+        if outcome.case is not RunState.IDLE:
+            self._emit_harness_state(room_id, "canceled", self._turn_seqs.get(room_id, 0))
         future = self._decision_waiters.get(room_id)
         if future is not None and not future.done():
             future.set_result({"action": "decline", "approval_id": None})
