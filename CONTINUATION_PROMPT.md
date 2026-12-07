@@ -439,11 +439,14 @@ B3 coordinator decisions (recorded for future units):
 ## Next Session Focus (NEXT SESSION)
 
 **Strategy: BACKEND-FIRST (locked -- see the Strategy decision under Architecture above).** The
-frontend is DEFERRED until the backend is 100% ready. The next work is the backend units that carry the
-DoD (B1-B7 above), NOT the frontend.
+backend DoD is achieved: B1-B7 + the integration pass are merged, and the wire-freeze sweep is
+DONE on `feature/wf-scoping` (pending merge -- see below). The next work surface is the FIRST
+FRONTEND SLICE against the frozen-candidate wire contract.
 
 **HB3-1..HB3-6 + HB3-8 + HB3-9 + HB3-10 + S1, B1 (U1-U8), B2, B3 (U1-U3), and B4 (U1-U3) are DONE and merged.**
-Preflight **P1-P5 are ALL FIXED**.
+Preflight **P1-P5 are ALL FIXED**. The wire-freeze sweep (S1-S4 scoping, A1-A6, harness_state
+H1-H4 + docs, SSE 409, Error frame, seq.py deletion) is DONE on branch `feature/wf-scoping` at
+`2fabda2`, NOT yet merged to `master`.
 
 ### B4 history snapshot -- DONE (2026-07-29)
 
@@ -553,8 +556,13 @@ Reviewer flags (non-blocking): `EngineClient` still lacks `encounter_get` (encou
 write-only/absent); engine `character.list` scan covers npcs/ only with world_id (pre-existing call
 shape -- verify PC coverage when the frontend needs it); mid-fanout sink failure = partial delivery.
 
-**Next immediate step:** **the wire-freeze sweep**, then the first frontend slice. Environment:
-`.venv/bin/python` (646-test baseline), `.venv/bin/ruff`, ASCII-only hard, co-author convention per
+**Next immediate step:** the wire-freeze sweep is **DONE on `feature/wf-scoping`** (`2fabda2`,
+693-test baseline, pending fast-forward merge to `master`) -- see the "Wire-freeze sweep -- DONE"
+section below. Then: (1) merge `feature/wf-scoping` -> `master` (fast-forward) and delete the
+branch; (2) the FIRST FRONTEND SLICE is the next work surface -- the wire contract is now a
+frozen candidate (harness_state + Error frame + SSE 409 all landed); (3) work the OPEN carry items
+in the carry-list section. Environment: `.venv/bin/python` (693-test baseline),
+`.venv/bin/ruff`, ASCII-only hard, co-author convention per
 AGENTS.md (final `-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)"`, no `--trailer`, `</dev/null>`).
 Workflow per unit: brief -> implement -> independent adversarial review -> commit on PASS.
 
@@ -589,28 +597,125 @@ a dedicated run (gated `world.create` + `session.create` approved via wire -> ex
 names, `gated: true`, narration references the world). Full chain proven live: sanitized bind ->
 model tool_calls -> resolve -> real `dice.roll` result -> `tool_results` -> narration quoting the roll.
 
-### Wire-freeze sweep carry list (now includes integration-pass items)
-Pre-existing: `messages.py:185-186` Resume docstring false seq claim; steer veto-only revisit;
-`request-lifecycle.md:271-272` in-flight marker; `session_start` absent from WIRE_CLIENT_TYPES/docs
-table; `request-lifecycle.md:104`; deferred `character.sheet` frame + player sheet-EDIT path;
-B7 flags (`encounter_get` missing, npc-only `character.list` scan); HB3-1 concurrent-SSE-same-conn_id;
-OBS-3 dead `HostServer` facade; dead `backend/wire/replay.py` `EventLog`; unregistered actions
-silently skipped; B2 flags (poll->acquire race, inline-await head-of-line blocking, non-dict result
-passthrough); S1 flags; U2b retry/backoff + wire Error frame; U4 decline-blindness.
-NEW from integration passes: DEF-6 capture unproven against a live provider 400 (unit-tested only);
-NEW-2 (unverified) -- scenario B narration claimed "no active world / two DM Narrators" while
-`world_bound` + `session_started` had fired and exactly one character existed: inspect
-`assemble_context` roster/encounter payload for a fresh room (LLM embellishment vs misleading
-context); NEW-4 (cosmetic) -- `approval_id: "approval-1"` reused within a turn; driver-side NEW-1
-(frame classifier must match `_TYPE`, not `kind`/`type`) is a /tmp-driver lesson only, product
-unaffected.
+### Wire-freeze sweep -- DONE on feature/wf-scoping (2026-07-30, pending merge)
 
-Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code); stale
-`host_bridge.py:86` seq comment; S1 review flags (`gate_resolved` emit ordering, no try/finally
-run_state reset in `_run_until_complete`); B2 reviewer flags (poll->acquire "room busy" race, inline
-await head-of-line blocking up to 30s, non-dict result passthrough -- details in the B2 section);
-recommend making unregistered actions emit an explicit
-"not implemented" error instead of being silently dropped.
+Branch `feature/wf-scoping` at `2fabda2` (18 commits from `a5c9b35`), NOT yet merged to `master`
+(master at `7a65bfb`). Fast-forward merge + branch deletion is the next step, then the first
+frontend slice. Full suite **693 passed** (was 646). Every unit went through brief -> implement ->
+independent adversarial review -> commit. Review artifacts under `/tmp` are ephemeral -- the
+triage verdicts and rulings are recorded INLINE so they survive.
+
+**Triage** (`/tmp/wire-freeze-triage.md`, ephemeral): the 18 carry items were classified
+A=8 (mechanical fix), B=6 (stakeholder decision), C=2 (defer-to-frontend), D=2 (accept-for-V1).
+Item numbers: 1 Resume docstring, 2 steer veto-only, 3 in-flight marker, 4 session_start registry,
+5 request-lifecycle.md:104, 6 character.sheet, 7 B7 flags, 8 HB3-1 SSE sharing, 9 OBS-3 facade,
+10 dead replay.py, 11 unregistered actions, 12 B2 flags, 13 S1 flags, 14 U2b Error frame,
+15 decline-blindness, 16 DEF-6 capture, 17 NEW-2 verdict, 18 NEW-4 approval_id reuse.
+
+**Scoping S1-S4:**
+- **S1 `a5c9b35`** -- engine `character.list` honors session scope: fix the READ path, not the
+  data model; fail explicit `SESSION_NOT_FOUND`/`WORLD_NOT_FOUND`; forward-only change. NPC
+  listing stays OUT of V1 scope. (Triage item 7, engine half.)
+- **S2 `b065355`** -- contract docs: character.list scoping semantics now describe the shipped fix.
+- **S3+S4 `30451a0`** -- dead encounter seam removed: the every-turn `engine.encounter_get` call
+  (a nonexistent method, AttributeError swallowed every turn) is gone; encounter is NOT in the
+  LLM context in V1 (documented).
+
+**A batch (class-A mechanical fixes):**
+- **A1 `04128e8`** -- `session_start` added to WIRE_CLIENT_TYPES (metadata-only; registry parsing
+  stays pinned to `_DISPATCH`); `Resume` docstring false-seq claim fixed. (Triage items 4 + 1.)
+- **A2 `7ff026b`** -- docs truth-up: `wire-endpoints.md` status header, 8 stub rows, status matrix,
+  missing `session_start` row; `request-lifecycle.md:104` intake precondition corrected to
+  ACTIVE-required per the D7 check. (Triage item 5.)
+- **A3 `950ec4f`** -- dead `backend/wire/replay.py` `EventLog` + the `HostServer` facade deleted.
+  (Triage items 9 + 10.) 639 tests (-16).
+- **A4 `ad93a99`** -- unregistered actions emit an explicit Error "not implemented: {ACTION}"
+  instead of silent skips. (Triage item 11.)
+- **A5 `64c0e19`** -- dispatcher resets `run_state` on abnormal gate-loop exits (try/finally;
+  reset iff not IDLE). (Triage item 13's remaining defect.)
+- **A6 `bc87d63`** -- approval ids globally unique (uuid). Counter rejected: approvals persist in
+  SQLite checkpoints across restarts. Reviewer BLOCK on 5 hardcoded `approval_id` test sites ->
+  fixed to echo payload ids. (Triage item 18 -- a real narrow collision risk, not cosmetic.)
+
+**harness_state batch** (design brief `/tmp/harness-state-design-brief.md` + rulings
+`/tmp/harness-state-rulings.md`, both ephemeral -- RULINGS RECORDED INLINE):
+- Scope: LIFECYCLE-ONLY.
+- OQ1 (reconnect visibility): robust option = join/resume SNAPSHOT re-emitting live signals --
+  a `started` frame for any live run + the held `pending_approval` frames when parked;
+  sender-only, after replay frames. No new enum value: a reconnecting client receives exactly the
+  frames it would have received live.
+- OQ2: NO resolution field on `gate_resolved` -- reaped/canceled are their own states on their own
+  paths (a field would duplicate information for zero new facts).
+- OQ3: `failed` = ALL failure paths (recorded State error, recursion cap, dispatcher exception).
+- OQ4: IN SCOPE -- `queued` state for run_turn on a busy room; idle-cancel gets a sender-scoped
+  Error "no active turn: {room}" (NOT a room-wide frame -- nothing was canceled).
+- Surprise 1: `turn_complete` UNCHANGED (frozen, persisted kind): it means "the turn reached
+  publish", not "the turn succeeded"; harness_state is the authoritative lifecycle signal.
+- Surprise 2: reaper narrated nothing vs the spec promise -- the doc is right, fix the code.
+- **H1 `73f9189`** -- wire contract type: 7 server types, live-only.
+- **H2a `2703c2d`** -- started/queued/complete/failed emissions + bridge fan-out. NOTE: queued
+  `turn_seq` is a best-effort PREDICTION, NOT a pairing key (documented in wire-endpoints.md).
+- **H2b `e290c23`** -- gate_resolved/canceled/reaped + idle-cancel ack.
+- **H4 `74e20b5`** -- reaper narration line, verbatim from request-lifecycle.md:501.
+- **H3 `e41a85a`** -- join/resume snapshot + held-approval memory (dispatcher remembers the held
+  approval payloads while parked; cleared at every gate resolution).
+- **Docs closeout `f774e22`** -- one BLOCK on the snapshot wording -> fixed -> re-review PASS.
+  Also strikes the room_status in-flight-marker arm at request-lifecycle.md:272-274 (closes
+  triage item 3 -- resolved via harness_state).
+
+**W-SSE409 `e8d80ff`** -- a second concurrent GET /sse/{conn_id} gets a JSON 409 while a stream
+is active; the mark is released on every teardown path; the first stream is unaffected.
+(Triage item 8 / the HB3-1 carry flag closed.)
+
+**W-ERRFRAME `9f334ad`** -- one room-wide Error frame per failed run, companion to
+harness_state(failed): failed first, Error immediately after; never one without the other, never
+two Error frames. Three failure paths (per OQ3); ASCII-sanitized messages; exactly-once audited.
+NO retry/backoff -- deferred by ruling. Reviewer non-blocker: a raw asyncio task-cancel would emit
+a failed+Error pair -- pre-existing, unreachable in shipped code (only cooperative cancel exists).
+(Triage item 14, Error-frame half.)
+
+**`2fabda2`** -- dead `backend/wire/seq.py` `EventSequence` deleted (replay.py, deleted in A3,
+was its only consumer) + the stale `backend/README.md` entry.
+
+**Test baseline progression:** 646 -> 652 (S1) -> 653 (S3+S4) -> 655 (A1/A2) -> 639 (A3) ->
+641 (A4) -> 644 (A5) -> 648 (A6) -> 651 (H1) -> 660 (H2a) -> 666 (H2b) -> 668 (H4) -> 680 (H3)
+-> 685 (SSE409) -> **693** (W-ERRFRAME; the seq.py deletion left it unchanged).
+
+### Wire-freeze sweep carry list (post-sweep state)
+DONE in the sweep (see the section above): HB3-1 / triage item 8 -- SSE 409 (`e8d80ff`);
+OBS-3 dead `HostServer` facade + dead `backend/wire/replay.py` `EventLog` (`950ec4f`);
+dead `backend/wire/seq.py` `EventSequence` (`2fabda2`); unregistered-action silent skips
+(`ad93a99`); U2b wire Error frame (`9f334ad`); the `request-lifecycle.md:271-272` in-flight marker
+-- resolved via harness_state (`f774e22`); `session_start` registry + docs table (`04128e8`);
+`messages.py` Resume docstring false-seq claim (`04128e8`); `request-lifecycle.md:104`
+(`7ff026b`); NEW-4 `approval_id` reuse (`bc87d63`).
+
+OPEN:
+- NB-2: stale "refresh roster/encounter" claims -- request-lifecycle.md:380/:441/:518,
+  system-overview.md:59 (encounter is NOT in the LLM context in V1 since S3+S4).
+- Triage item 6: deferred `character.sheet` frame + player sheet-EDIT path (frontend slice;
+  frozen contract recorded in harness.md).
+- Triage item 16: DEF-6 error capture unproven against a live provider 400 (unit-tested only).
+- Triage items 12 (B2 flags: poll->acquire race, inline-await head-of-line blocking, non-dict
+  passthrough) + 17 (NEW-2 verdict: model embellishment against a pathologically empty context)
+  ACCEPTED for V1; item 15 (U4 decline-blindness) accepted.
+- U2b retry/backoff -- STILL deferred by ruling.
+- Triage item 2: steer veto-only revisit (no ruling landed during the sweep).
+- B7 flags: `encounter_get` missing (encounter refresh write-only/absent); engine
+  `character.list` scan covers npcs/ only with world_id -- verify PC coverage for the frontend.
+- S1 review flags; U3 `_DEPS` last-build-wins; U5 cap-pre-escape + build_wire_map collision
+  ValueError crashes the node (not an error record).
+- harness.md:36 `world.create` reconciliation.
+- NEW reviewer note: harness.md "Cold start" first bullet (~:265) frame list is incomplete --
+  omits the sender-only `RoomStatus` on join and the join/resume snapshot. Follow-up doc unit
+  candidate.
+
+Carried flags (post-sweep): the full state is in the carry-list section above. HB3-1 / OBS-3 /
+dead replay.py / seq.py / unregistered-action skips / session_start registry are DONE. Still
+carried: S1 review flags (the `_run_until_complete` try/finally reset landed in A5 `64c0e19`;
+the `gate_resolved` emit ordering is documented deliberate -- keep both listed until confirmed
+closed); B2 reviewer flags (poll->acquire "room busy" race, inline await head-of-line blocking up
+to 30s, non-dict result passthrough -- details in the B2 section; accepted for V1).
 
 Workflow per AGENTS.md: branch -> small unit -> independent adversarial review (small focused brief;
 review against the harness/engine docs, never the author's tests) -> commit (English, WHAT/WHY, no
@@ -621,8 +726,10 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `8105f68` (E2E-U5), merged from `feature/integration-e2e`
-  (deleted). Recent history: `8105f68` (E2E-U5), `e10afb0` (E2E-U4), `590554c` (E2E-U3), `3ccee6d`
-  (E2E-U2), `978fb0c` (E2E-U1), `660e591` (W1), `2cb6a0f` (docs: B7), `f964f90` (B7 U4).
-  Test baseline: **646 passed**. `master` is ahead of `origin/master` (NOT pushed, by design).
+- Latest commit at time of handoff: `2fabda2` (wire: delete the dead EventSequence module and its
+  stale README entry) -- branch `feature/wf-scoping` (18 commits from `a5c9b35`: `a5c9b35`,
+  `b065355`, `30451a0`, `04128e8`, `7ff026b`, `950ec4f`, `ad93a99`, `64c0e19`, `bc87d63`,
+  `73f9189`, `2703c2d`, `e290c23`, `74e20b5`, `e41a85a`, `f774e22`, `e8d80ff`, `9f334ad`,
+  `2fabda2`), PENDING fast-forward merge to `master` (master at `7a65bfb`).
+  Test baseline: **693 passed**. `master` is ahead of `origin/master` (NOT pushed, by design).
   Working tree clean except this CONTINUATION_PROMPT.md update.
