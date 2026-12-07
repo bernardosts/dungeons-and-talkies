@@ -29,6 +29,7 @@ from backend.wire.messages import (
     DmToolCall,
     Error,
     Event,
+    HarnessState,
     History,
     Narration,
     PendingApproval,
@@ -3265,3 +3266,88 @@ def test_emit_membership_changed_persists_and_rebuild_folds_it(tmp_path) -> None
     assert wire.kind == "membership_changed" and wire.seq == 2
     rebuilt = RoomSessionManager(JsonlEventStore(tmp_path))  # restart over the same root
     assert rebuilt.get_room(rid).members() == {"P1": None}
+
+
+# --------------------------------------------------------------------------- #
+# H2a: harness_state bridge fan-out -- room_status precedent EXACTLY: a
+# live-only room-wide HarnessState frame via the sink, never persisted (no
+# record_event call), no wire seq; a closed/unknown room cannot raise.
+# --------------------------------------------------------------------------- #
+
+
+def test_build_event_harness_state():
+    """_build_event maps (harness_state, {state, turn_seq}) to a HarnessState frame."""
+    bridge, _, _ = _bridge()
+    msg = bridge._build_event("harness_state", {"state": "started", "turn_seq": 3})
+    assert isinstance(msg, HarnessState)
+    assert msg.state == "started"
+    assert msg.turn_seq == 3
+
+
+def test_emit_harness_state_fans_out_room_wide_and_does_not_persist(tmp_path) -> None:
+    """emit("harness_state", ...) pushes the typed frame to EVERY connection bound to
+    the room and persists NOTHING (room_status precedent: live-only, no record_event,
+    no seq on the wire)."""
+    async def step() -> None:
+        store = JsonlEventStore(tmp_path)
+        bridge, registry, manager = _bridge_with_store(store)
+        rid = _room()
+        manager.create_room(rid, "code")  # consumes seq 1
+        registry.register("c1", None, Role.PLAYER)
+        registry.register("c2", None, Role.DM)
+        registry.bind_connection("c1", rid)
+        registry.bind_connection("c2", rid)
+        bridge._sink.subscribe("c1")
+        bridge._sink.subscribe("c2")
+
+        bridge.emit(rid, "harness_state", {"state": "started", "turn_seq": 1})
+
+        # Room-wide fan-out: BOTH bound connections received the frame.
+        for conn in ("c1", "c2"):
+            frames = bridge._sink.drain(conn)
+            assert len(frames) == 1
+            assert json.loads(frames[0]) == {
+                "type": "harness_state",
+                "state": "started",
+                "turn_seq": 1,
+                "room_id": None,
+            }
+        # LIVE-ONLY: no store event beyond room_created (no record_event call).
+        assert [e.kind for e in store.replay(rid)] == ["room_created"]
+
+    asyncio.run(step())
+
+
+def test_emit_harness_state_unknown_room_does_not_raise() -> None:
+    """A room the manager dropped must NOT crash the emit: the harness_state branch
+    never touches record_event, so no RoomNotFoundError can propagate."""
+    async def step() -> None:
+        bridge, registry, sink = _bridge()
+        registry.register("c1", None, Role.PLAYER)
+        sink.subscribe("c1")
+        bridge.emit("no-such-room", "harness_state", {"state": "failed", "turn_seq": 1})
+        assert sink.all_frames() == []
+
+    asyncio.run(step())
+
+
+def test_emit_harness_state_closed_room_does_not_raise(tmp_path) -> None:
+    """A CLOSED room emits without raising (no RoomClosedError path) and the live
+    frame still fans out -- B4 keeps connections bound on closed rooms."""
+    async def step() -> None:
+        store = JsonlEventStore(tmp_path)
+        bridge, registry, manager = _bridge_with_store(store)
+        rid = _room()
+        manager.create_room(rid, "code")
+        manager.close_room(rid)
+        registry.register("c1", None, Role.PLAYER)
+        registry.bind_connection("c1", rid)
+        bridge._sink.subscribe("c1")
+
+        bridge.emit(rid, "harness_state", {"state": "failed", "turn_seq": 1})
+
+        frames = bridge._sink.drain("c1")
+        assert len(frames) == 1
+        assert json.loads(frames[0])["type"] == "harness_state"
+
+    asyncio.run(step())

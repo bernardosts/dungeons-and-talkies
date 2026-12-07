@@ -132,6 +132,21 @@ class HarnessDispatcher:
         if self._emitter is not None:
             self._emitter(room_id, event_type, {})
 
+    def _emit_harness_state(self, room_id: str, state: str, turn_seq: int) -> None:
+        """Push one run-lifecycle harness_state frame through the emitter seam.
+
+        H2a: no-op before register_emitter. The bridge maps the "harness_state" event
+        type to a room-wide HarnessState wire frame (live-only, never persisted). The
+        emit is GUARDED like the recursion hard stop's narration (HARD_STOP_TEXT site):
+        a closed/unknown room must NOT crash the run whose lifecycle it reports on.
+        """
+        if self._emitter is None:
+            return
+        try:
+            self._emitter(room_id, "harness_state", {"state": state, "turn_seq": turn_seq})
+        except Exception:  # noqa: BLE001, S110  # a closed/unknown room must NOT crash the run
+            pass
+
     async def run_turn(self, room_id: str) -> None:
         """Run one turn for a room, then any turns queued while it was running.
 
@@ -144,6 +159,13 @@ class HarnessDispatcher:
             if not self._manager.begin_turn(room_id):
                 # Room busy: do NOT drop the trigger; queue it for when the lock frees.
                 self._manager.enqueue_run_turn(room_id, room_id)
+                # H2a (OQ4): a queued trigger is OBSERVABLE -- emit harness_state(queued).
+                # turn_seq semantics: the seq is assigned by _run_until_complete (counter + 1)
+                # when the queued run DRAINS, so this frame carries the seq the next drained
+                # run WILL get (current counter + 1). Caveat: several triggers queued behind
+                # the same running turn all predict that same seq; each drained run then
+                # takes the next consecutive seq (clients pair frames by (turn_seq, state)).
+                self._emit_harness_state(room_id, "queued", self._turn_seqs.get(room_id, 0) + 1)
                 return
             try:
                 state = self._fresh_state(room_id)
@@ -167,6 +189,12 @@ class HarnessDispatcher:
         control = RunControl()
         self._controls[room_id] = control
         self._run_state[room_id] = RunState.RUNNING
+        # H2a "started": emitted HERE (not in run_turn's busy-guard branch) because the
+        # run's turn_seq is assigned just above -- started/complete/failed of ONE run must
+        # share the same turn_seq. run_turn reaches this line only after begin_turn
+        # succeeded (busy-guard true branch), so this is temporally immediately after the
+        # run starts and before any graph work.
+        self._emit_harness_state(room_id, "started", seq)
         state: dict[str, object] | None = initial_state
         try:
             while True:
@@ -190,10 +218,24 @@ class HarnessDispatcher:
                             self._emitter(room_id, "narration", {"text": HARD_STOP_TEXT})
                     except Exception:  # noqa: BLE001, S110  # a closed/unknown room must NOT crash the hard stop
                         pass
+                    # H2a: the hard stop is a run FAILURE (OQ3 option (i) FULL); emit
+                    # harness_state(failed) with the SAME turn_seq as this run's started.
+                    self._emit_harness_state(room_id, "failed", seq)
                     self._run_state[room_id] = RunState.IDLE
                     return
                 interrupts = state.get("__interrupt__") or []  # interrupt-HELD pattern (no raise)
                 if not interrupts:
+                    # H2a terminal frame at DISPATCHER level (NOT in publish -- publish cannot
+                    # distinguish normal completion from cancel-rule-0 routing). Failed-vs-
+                    # complete discrimination: a recorded TOP-LEVEL State error (DEF-3 shape
+                    # {stage, message}; seeded {} at run start, written by llm_node /
+                    # apply_dm_decision on provider failure) means the run FAILED even though
+                    # the graph exited normally -- emit "failed" INSTEAD of "complete".
+                    recorded_error = state.get("error") if isinstance(state, dict) else None
+                    terminal = (
+                        "failed" if isinstance(recorded_error, dict) and recorded_error else "complete"
+                    )
+                    self._emit_harness_state(room_id, terminal, seq)
                     self._run_state[room_id] = RunState.IDLE
                     return  # published / done
                 # Gate open: the DM must decide. Emit one pending_approval per held approval so the DM sees the
@@ -244,6 +286,12 @@ class HarnessDispatcher:
             # so a parked run keeps PAUSED_AT_GATE while the gate is open. Gate closing
             # stays in run_turn's finally (this fixes the STATE only, no double-close).
             if self._run_state.get(room_id) is not RunState.IDLE:
+                # H2a "failed" (exception path, OQ3 option (i)): an exception escaping the
+                # gate loop is a run failure; emit BEFORE the IDLE reset. _emit_harness_state
+                # is guarded and cannot raise, so A5's reset guard stays intact. Every NORMAL
+                # exit (complete, recorded-error failed, recursion-cap failed, drain) sets
+                # IDLE before returning, so this cannot double-emit for those paths.
+                self._emit_harness_state(room_id, "failed", self._turn_seqs.get(room_id, 0))
                 self._run_state[room_id] = RunState.IDLE
 
     def _fresh_state(self, room_id: str) -> dict[str, object]:

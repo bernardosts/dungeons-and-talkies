@@ -713,3 +713,183 @@ def test_park_stays_paused_until_decision():
         asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
     finally:
         ROOM_MANAGER.close_room(room_id)
+
+
+# --------------------------------------------------------------------------- #
+# H2a: harness_state run-lifecycle emissions (started/queued/complete/failed).
+# gate_resolved/canceled/reaped emissions are H2b and NOT covered here.
+# --------------------------------------------------------------------------- #
+
+
+def _hs(events: list[tuple[str, str, Any]], room_id: str) -> list[tuple[int, str]]:
+    """The (turn_seq, state) pairs of every harness_state frame for room_id, in order."""
+    return [
+        (p["turn_seq"], p["state"])
+        for rid, et, p in events
+        if et == "harness_state" and rid == room_id
+    ]
+
+
+class BoomBoundModel(FakeBoundModel):
+    """Bound model whose async call always raises (simulates a provider failure)."""
+
+    async def ainvoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+        raise RuntimeError("provider down")
+
+
+class BoomAdapter(FakeAdapter):
+    """Adapter whose bound model raises inside llm_node (records a State error)."""
+
+    def bind_tools(self, tools: list[Any]) -> BoomBoundModel:
+        return BoomBoundModel(self)
+
+
+def test_harness_state_started_and_complete_share_seq():
+    """H2a: a plain narration-only run emits started then complete, SAME turn_seq,
+    exactly one of each (red-on-revert guard for the emission sites)."""
+    room_id = "room-hs-basic"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            await disp.run_turn(room_id)
+
+            frames = _hs(events, room_id)
+            assert frames == [(1, "started"), (1, "complete")]
+            # started precedes complete in the emitter order.
+            kinds = [et for _, et, _ in events]
+            hs_indices = [i for i, k in enumerate(kinds) if k == "harness_state"]
+            assert len(hs_indices) == 2
+
+        asyncio.run(
+            _run_graph_test(FakeEngine(), FakeAdapter(content="The torch flickers on the wall."), _body)
+        )
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_harness_state_queued_on_busy_room_carries_drain_seq():
+    """H2a (OQ4): run_turn on a busy room emits harness_state(queued) instead of silence.
+    turn_seq semantics: the queued frame carries the seq the DRAINED run WILL get
+    (current counter + 1, the value _run_until_complete assigns at run start) -- asserted
+    here by pairing it with the drained run's started frame."""
+    room_id = "room-hs-queued"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            first = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.RUNNING)
+            # The room is busy: this call queues the trigger and returns at once.
+            second = asyncio.create_task(disp.run_turn(room_id))
+            await second
+            queued = [p for _, et, p in events if et == "harness_state" and p["state"] == "queued"]
+            assert len(queued) == 1
+            assert queued[0]["turn_seq"] == disp.turn_seq_for(room_id) + 1
+            await first  # the first run drains the queue: a second full run follows.
+            frames = _hs(events, room_id)
+            # queued fires MID-RUN (while run 1 is still going), so run 1's complete
+            # follows it; the drained run then gets its own started/complete pair.
+            assert frames == [
+                (1, "started"),
+                (2, "queued"),
+                (1, "complete"),
+                (2, "started"),
+                (2, "complete"),
+            ]
+
+        asyncio.run(_run_graph_test(FakeEngine(), SlowAdapter(content="Slow turn."), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_harness_state_failed_on_recorded_state_error():
+    """H2a: a provider failure recorded as a TOP-LEVEL State error (DEF-3 shape) makes
+    the run FAIL even though the graph exits normally -- the terminal frame is
+    harness_state(failed), INSTEAD of complete, with the run's started turn_seq."""
+    room_id = "room-hs-llm-fail"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            await disp.run_turn(room_id)
+
+            frames = _hs(events, room_id)
+            assert frames == [(1, "started"), (1, "failed")]
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+
+        asyncio.run(_run_graph_test(FakeEngine(), BoomAdapter(content=""), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_harness_state_failed_on_recursion_cap(monkeypatch) -> None:
+    """H2a: the recursion-cap hard stop emits harness_state(failed) (same turn_seq as
+    the run's started) alongside the HARD_STOP narration -- no complete frame."""
+    import langgraph._internal._config as _lg_config
+
+    monkeypatch.setattr(
+        _lg_config, "DEFAULT_RECURSION_LIMIT", _lg_config._DefaultRecursionLimit(12)
+    )
+
+    room_id = "room-hs-recursion"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            await disp.run_turn(room_id)
+
+            frames = _hs(events, room_id)
+            assert frames == [(1, "started"), (1, "failed")]
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+
+        # Same auto-tool loop as test_recursion_cap_is_observable: rides the cap.
+        adapter = FakeAdapter(
+            content="",
+            tool_calls=[{"name": "dice.roll", "args": {"expression": "2d6"}}],
+        )
+        asyncio.run(_run_graph_test(FakeEngine(), adapter, _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_harness_state_failed_on_exception_with_a5_guard_intact():
+    """H2a + A5: an exception escaping the gate loop emits exactly ONE harness_state
+    (failed) -- no complete -- and the A5 reset still returns the run to IDLE (the
+    guarded emit must not weaken the try/finally guard)."""
+    room_id = "room-hs-crash"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+
+            async def _boom(_room_id: str) -> dict[str, Any]:
+                await asyncio.sleep(0.01)
+                raise RuntimeError("wait_for_decision exploded")
+
+            disp._wait_for_decision = _boom  # type: ignore[method-assign]
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            crashed = False
+            try:
+                await task
+            except RuntimeError:
+                crashed = True
+            assert crashed
+            # A5 guard intact: the stale PAUSED_AT_GATE is reset on the abnormal exit.
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+            # Exactly ONE terminal harness_state frame (failed); started preceded it.
+            frames = _hs(events, room_id)
+            assert frames == [(1, "started"), (1, "failed")]
+            assert ROOM_MANAGER.is_thinking(room_id) is False
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)

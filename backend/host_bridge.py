@@ -57,6 +57,7 @@ from backend.wire.messages import (
     DmToolCall,
     Error,
     Event,
+    HarnessState,
     History,
     Narration,
     PendingApproval,
@@ -239,6 +240,9 @@ class HostBridge:
         kindless/unfoldable line would raise on every future rebuild and brick host boot.
         Gate lifecycle: "pending_approval" OPENS the room gate (idempotent, one call per held
         approval); "gate_resolved" CLOSES it and pushes nothing (host-internal control plane).
+        "harness_state" is a run-lifecycle frame (H2a): like "room_status" it is LIVE-ONLY --
+        mapped by _build_event to a room-wide HarnessState and pushed via _emit_to_room, with NO
+        record_event persist and no seq; a closed/unknown room cannot raise from this branch.
         """
         if room_id is None:
             return
@@ -322,6 +326,14 @@ class HostBridge:
             )
         if event_type == "room_status":
             return RoomStatus(status=str(data.get("status", "")))
+        if event_type == "harness_state":
+            # H2a: run-lifecycle frame, room_status precedent EXACTLY -- live-only typed
+            # frame fanned out room-wide via the sink; never persisted (not in
+            # _EMIT_PERSISTABLE_KINDS, no record_event call) and carries no wire seq.
+            return HarnessState(
+                state=str(data.get("state", "")),
+                turn_seq=int(data.get("turn_seq", 0)),
+            )
         if event_type == "event":
             if seq is None:
                 raise ValueError(
