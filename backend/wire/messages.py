@@ -194,9 +194,10 @@ class Resume(_WireMessageBase):
     """resume: reconnect and replay state events after last-seen seq.
 
     ``room_id`` identifies the room; ``seq`` is the last-seen wire ``seq``
-    (exclusive) -- the backend replays every event whose ``seq`` is greater.
-    The wire ``seq`` is authoritative end-to-end, so this value matches the
-    ``seq`` carried by ``event`` / ``history`` messages.
+    (exclusive) -- the backend replays every event whose ``seq`` is greater
+    (a non-positive ``seq`` replays the room's full log). The value matches
+    the ``seq`` carried by ``event`` messages (wire ``Event.seq`` == store
+    seq); ``history`` is a join-only snapshot and carries no ``seq``.
     """
 
     _TYPE = "resume"
@@ -281,6 +282,7 @@ WIRE_CLIENT_TYPES = frozenset(
         "approval",
         "room.leave",
         "room.close",
+        "session_start",
     }
 )
 

@@ -37,7 +37,7 @@ from backend.wire import (
 # the defining module directly. RoomClose (B6-U2) is imported the same way.
 from backend.wire.messages import RoomClose, SessionStart
 
-# The 17 message types: 11 client + 6 server.
+# The 18 message types: 12 client + 6 server.
 TYPES = [
     ("room.create", RoomCreate),
     ("room.join", RoomJoin),
@@ -50,6 +50,7 @@ TYPES = [
     ("approval", Approval),
     ("room.leave", RoomLeave),
     ("room.close", RoomClose),
+    ("session_start", SessionStart),
     ("narration", Narration),
     ("event", Event),
     ("room_status", RoomStatus),
@@ -76,6 +77,7 @@ TYPE_FIELDS = {
     },
     "room.leave": {"room_id": "r1"},
     "room.close": {"room_id": "r1"},
+    "session_start": {"room_id": "r1", "title": "Hook"},
     "resume": {"seq": 42, "room_id": "r1"},
     "narration": {"text": "hi"},
     "event": {"seq": 1, "kind": "state", "payload": {"x": 1}},
@@ -86,8 +88,8 @@ TYPE_FIELDS = {
 }
 
 
-def test_round_trip_for_all_17_types():
-    """from_json(msg.to_json()) == msg for every one of the 17 types."""
+def test_round_trip_for_all_18_types():
+    """from_json(msg.to_json()) == msg for every one of the 18 types."""
     for type_, cls in TYPES:
         msg = cls(**TYPE_FIELDS[type_])
         assert from_json(msg.to_json()) == msg
@@ -124,8 +126,8 @@ def test_approval_omits_and_includes_edits():
     assert data_with_edits["edits"] == {"e": 1}
 
 
-def test_from_json_maps_each_of_17_types_to_correct_dataclass():
-    """17 assertions: each known type string maps to its dataclass."""
+def test_from_json_maps_each_of_18_types_to_correct_dataclass():
+    """18 assertions: each known type string maps to its dataclass."""
     for type_, cls in TYPES:
         raw = {"type": type_, "room_id": "r1", **TYPE_FIELDS[type_]}
         # room.create is the bootstrap message and must NOT carry a room_id.
@@ -179,10 +181,37 @@ def test_deterministic_room_create_string():
 
 def test_all_types_cover_and_disjoint():
     assert ALL_TYPES == WIRE_CLIENT_TYPES | WIRE_SERVER_TYPES
-    assert len(WIRE_CLIENT_TYPES) == 11
+    assert len(WIRE_CLIENT_TYPES) == 12
     assert len(WIRE_SERVER_TYPES) == 6
-    assert len(ALL_TYPES) == 17
+    assert len(ALL_TYPES) == 18
     assert WIRE_CLIENT_TYPES.isdisjoint(WIRE_SERVER_TYPES)
+
+
+def test_wire_client_types_matches_dispatch_client_keys():
+    """WIRE_CLIENT_TYPES must equal the client keys of _DISPATCH.
+
+    Regression lock: session_start was fully implemented (dataclass, _DISPATCH,
+    routing, host_bridge handler) but missing from the WIRE_CLIENT_TYPES
+    registry. The registry is now pinned to the parsing path itself, so any
+    new _DISPATCH entry absent from a type set fails here.
+    """
+    from backend.wire.messages import _DISPATCH
+
+    assert WIRE_CLIENT_TYPES == frozenset(_DISPATCH) - WIRE_SERVER_TYPES
+    assert "session_start" in WIRE_CLIENT_TYPES
+
+
+def test_session_start_round_trip_through_dispatch_path():
+    """Serialize a SessionStart -> _DISPATCH resolves it -> from_json yields the
+    same dataclass. Proves session_start is a recognized client type on the
+    same parse path every wire test uses."""
+    from backend.wire.messages import _DISPATCH
+
+    assert _DISPATCH["session_start"] is SessionStart
+    frame = SessionStart(room_id="r1", title="Hook").to_json()
+    msg = from_json(frame)
+    assert isinstance(msg, SessionStart)
+    assert msg == SessionStart(room_id="r1", title="Hook")
 
 
 def test_unknown_message_type_is_unknown_message_type():
