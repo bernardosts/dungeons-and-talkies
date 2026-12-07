@@ -101,7 +101,8 @@ whether a gate is currently open:
 
 ### 3.3 intake_run_turn (DM trigger)
 
-1. Backend validates the room is not CLOSED.
+1. Backend validates the room is ACTIVE (a session was started): a non-ACTIVE room is
+   refused with a wire `error` ("session not started") and no run is scheduled.
 2. Backend reads the per-room turn BUFFER. If it is empty, the run is a no-op turn:
    the graph runs once with an empty buffer and the LLM emits only narration (there is
    nothing to adjudicate). This is harmless and keeps the model uniform.

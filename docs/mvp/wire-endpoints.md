@@ -2,7 +2,7 @@
 
 > **Scope & status.** This is the authoritative reference for every wire endpoint *as implemented* in `backend/wire/` (`messages.py`, `dispatch.py`, `ws_transport.py`, `sse_transport.py`). It is code-derived, not spec-derived: where the wire contract in `docs/mvp/harness.md` and the code differ, the code is ground truth. Field names, types, and guards below come directly from the committed dataclasses and routing core.
 >
-> **Status.** The wire *schema + routing + framing* layer is implemented and unit-tested (101 wire tests pass). The *host bridge* that turns inbound wire messages into dispatcher primitives, and the *server-event emission* that pushes `narration`/`event`/`pending_approval`/etc. back to clients, are **not yet wired** (`ws_transport.py` handlers are injectable stubs and no backend code constructs or emits server events). These endpoints are therefore contract- and plumbing-ready but not yet runtime-functional. Build against the schemas here; the producer layer is pending.
+> **Status.** The backend wire layer is fully wired: the *schema + routing + framing* layer (implemented and unit-tested -- 126 wire tests), the *host bridge* that turns inbound wire messages into dispatcher/room-machine primitives, and the *server-event emission* that pushes `narration`/`event`/`pending_approval`/`error`/`history`/`room_status` back to clients (B1-B7 + the integration pass; the built backend path has been driven end-to-end live, via driver scripts against the real engine + LLM stack). The **frontend** is the remaining unbuilt piece. Build against the schemas here.
 
 ## 1. Framing rules
 
@@ -21,28 +21,29 @@ Every wire message is exactly one JSON object with a fixed envelope plus type-sp
 - Both transports reuse the identical `WirePushSink` (in-memory per-connection fan-out / FIFO). Logical frames are therefore byte-identical across WS and SSE; only the transport framing differs.
 - Framing/routing failures on inbound frames are reported to the client as an `error` event via the registered error handler (falling back to a default `Error(message=...)` if no handler is registered).
 
-## 3. Client -> Backend (11 messages)
+## 3. Client -> Backend (12 messages)
 
 All travel over WebSocket and route through `dispatch.route()` to a `DispatchAction`.
 
 | wire `type` | on-wire fields | DispatchAction | Handler status |
 |---|---|---|---|
-| `room.create` | `name`; `room_id: null` | `ROOM_CREATE` | stub (not wired) |
-| `room.join` | `name`, `invite_code`, `room_id?` | `ROOM_JOIN` | stub (not wired) |
+| `room.create` | `name`; `room_id: null` | `ROOM_CREATE` | wired (HB3-2): creates the room in OPEN and returns `room_id` + invite code to the creator (bound as DM, HB3-9); with an engine configured, `world.create` runs first and any engine failure -> one `Error`, nothing persisted. |
+| `room.join` | `name`, `invite_code`, `room_id?` | `ROOM_JOIN` | wired (HB3-4): resolves `room_id` first, then invite code; binds the joiner (never demotes an existing DM), marks a new identity pending and fans a room-wide `membership_changed` roster snapshot (B7); responds `History` + `room_joined` event + sender-only `RoomStatus`. |
 | `resume` | `room_id`, `seq` | `RESUME` | wired (B3): replays the durable log to the sender |
-| `chat` | `text`; `room_id` | `CHAT_APPEND` | stub (not wired) |
+| `session_start` | `room_id`, `title?` | `SESSION_START` | wired (B1): DM-only (`route()` gate). Engine `session.create` (guards: unknown/closed room, room busy; D5 idempotent echo reuses the original `session_started` seq on an already-ACTIVE room -- no second engine call), then the manager flips OPEN -> ACTIVE, appends the `session_started` store event, and returns it to the sender. |
+| `chat` | `text`; `room_id` | `CHAT_APPEND` | wired: appended to the room's turn buffer via the room manager (buffered, NOT a turn); unknown room -> `Error`; zero frames on success. |
 | `steer` | `text`; `room_id` | `STEER` | wired (B5): DM-only (route() gate). Open gate -> consumed as a veto/decline decision `{"action": "decline", "approval_id": None}` (ALL pending approvals; NO intent classification is built -- steer at a gate = veto/decline, edit intent is not supported, wire-freeze revisit item). Closed gate -> context steer: buffer append + `dm_instruction` fold at the next turn. Zero wire frames on success. |
-| `run_turn` | `room_id` only | `RUN_TURN` | stub (not wired) |
-| `cancel` | `room_id` only | `CANCEL` | stub (not wired) |
-| `dm_tool_call` | `tool`, `args`, `room_id` | `DM_TOOL_CALL` | stub (not wired) |
-| `approval` | `approval_id`, `decision`, `room_id`, `edits?` | `APPROVAL` | stub (not wired) |
-| `room.leave` | `room_id` only | `ROOM_LEAVE` | stub (not wired) |
+| `run_turn` | `room_id` only | `RUN_TURN` | wired: requires `Phase.ACTIVE` (else `Error("session not started")`); schedules `dispatcher.run_turn`, which holds the per-room lock across the whole turn (incl. gate pauses); zero frames on success. |
+| `cancel` | `room_id` only | `CANCEL` | wired: DM-only (`route()` gate); schedules the dispatcher's mid-turn abort (aborts a live run, releases the per-room lock); zero frames on success. |
+| `dm_tool_call` | `tool`, `args`, `room_id` | `DM_TOOL_CALL` | wired (B2): DM-only (`route()` gate); lock-serialized direct engine call with no self-gate; engine failure -> `Error`. |
+| `approval` | `approval_id`, `decision`, `room_id`, `edits?` | `APPROVAL` | wired (HB3-10): requires an open gate (`route()` gate); the decision is mapped to the dispatcher's vocabulary (`reject` -> `decline`) and resumes the parked run. |
+| `room.leave` | `room_id` only | `ROOM_LEAVE` | wired (HB3-5): unbinds THIS connection from the room; membership is preserved (no phase change, no `membership_changed`); `room_left` ack (CLOSED rooms may leave). |
 | `room.close` | `room_id` only | `ROOM_CLOSE` | wired (B6): DM-only (`route()` gate). Ordered close: decline any parked gate waiter + close the registry gate, cancel a live run (awaited BEFORE `close_room`), then `close_room` (force-close from ANY phase; clears thinking/lock/turn buffer, drops the pending steer, appends the durable `room_closed` store event), then a room-wide LIVE-ONLY `RoomStatus("CLOSED")` fan-out. Idempotent on already-CLOSED rooms (silent no-op ack, no second `room_closed`); unknown room -> `Error`. No direct response frame -- the fan-out IS the ack. |
 
 Field notes:
 
 - `room.create` - bootstrap message; `room_id` is `null`. Carries the creator's `name`.
-- `room.join` - carries `name` and `invite_code`; `room_id` is optional. On an initial invite-code join the client omits `room_id` (the backend resolves `invite_code` -> `room_id` and returns it); on a reconnect/share-link join it may send the known `room_id`. Resolution is the host bridge's job (pending), not `dispatch.route()`.
+- `room.join` - carries `name` and `invite_code`; `room_id` is optional. On an initial invite-code join the client omits `room_id` (the backend resolves `invite_code` -> `room_id` and returns it); on a reconnect/share-link join it may send the known `room_id`. Resolution is the host bridge's job (wired in the join handler), not `dispatch.route()`.
 - `resume` - reconnect replay. `seq` = last-seen wire seq (exclusive); the backend replays events with `seq > seq` (the value carried by `event` messages), in store order, to the resuming connection only. DM steer lines (`steer` and `chat_appended` with `role: dm_steer`) and connection-lifecycle kinds (`room_joined`, `room_left`) are excluded from replay; CLOSED rooms may resume (read-only replay, including the `room_closed` event).
 - `chat` / `steer` - plain text line for the room chat channel / a DM steer line.
 - `run_turn` / `cancel` / `room.leave` - carry only `room_id` (no payload).
@@ -64,15 +65,15 @@ Unknown wire `type` values are not errors: they route to `UNKNOWN`, letting the 
 
 ## 5. Backend -> Frontend (6 events)
 
-All stream over SSE (and WS). Schemas are implemented and validated in `messages.py`; the host bridge emits `narration`, `event`, `error`, `history` and `room_status` frames at runtime (B3/B4/B6) -- the per-row Emission status column below tracks the remaining producer wiring, which is pending for the rest.
+All stream over SSE (and WS). Schemas are implemented and validated in `messages.py`; every kind below is emitted at runtime by the host bridge / dispatcher -- the per-row Emission status column tracks where each producer lives.
 
 | wire `type` | on-wire fields | Purpose | Emission status |
 |---|---|---|---|
 | `narration` | `text`, `speaker?` | A spoken narration line from the room/engine. | wired (B4-U1): emitted live as a seq-less `Narration`, and persisted as store kind `narration` (payload `{text, speaker}`) BEFORE fan-out -- the stored entry carries the store seq, the live frame does not. |
 | `event` | `seq`, `kind`, `payload` | A state event with a backend-assigned monotonic `seq`. | wired (B3): `event` frames are the resume replay payload (stored events replay with their store seqs); the generic "event" emit branch persists allowlisted kinds (with a fold arm) BEFORE fan-out and the wire `Event.seq` equals the manager-assigned store seq. |
 | `room_status` | `status` | The room's current status / phase. | wired (B6): emitted on `session_start` success (room-wide, `ACTIVE`), on `room.join` (sender-only, the room's current phase), and on `room.close` (room-wide, `CLOSED`). LIVE-ONLY: never persisted, carries no `seq`. |
-| `pending_approval` | `approval_id`, `tool`, `summary` | A pending DM approval request (raised when the graph gates on a tool call). | not emitted |
-| `error` | `message` | An error event. | partial - only the transport default path emits it; harness-recorded errors are not yet pushed |
+| `pending_approval` | `approval_id`, `tool`, `summary` | A pending DM approval request (raised when the graph gates on a tool call). | wired (HB3-10): emitted once per held approval when the graph gates; the bridge opens the room gate as it pushes the frame. |
+| `error` | `message` | An error event. | wired (guard paths) - the bridge and transport guards emit error frames (unknown/closed room, engine failure, room busy); harness TURN failures surface as bridge narration + a recorded State `error`, with a machine-readable Error frame planned post-freeze |
 | `history` | `narration[]`, `roster`, `encounter` | A room snapshot (narration tail + roster + encounter). Emitted on room join ONLY; resume replays events, not history. Carries no `seq`. | emitted on `room.join` (host bridge, B4) |
 
 Field notes:
@@ -92,15 +93,15 @@ Field notes:
 | Deterministic framing / serialization | DONE (tested) |
 | Routing + gate/role guards (`dispatch.route()`) | DONE (tested) |
 | Transport plumbing: WS bidirectional, SSE one-way push, shared sink | DONE (tested) |
-| Host bridge: inbound wire message -> dispatcher primitive | PENDING (injectable stubs) |
-| Server-event emission: host -> sink -> client | PENDING (no backend emits events) |
-| End-to-end functional chat app | NOT YET RUNNABLE |
+| Host bridge: inbound wire message -> dispatcher primitive | DONE (B1-B7 + integration pass): every `DispatchAction` has a bridge handler |
+| Server-event emission: host -> sink -> client | DONE (B3/B4/B6/B7 + HB3-10): the bridge emits all six server kinds |
+| End-to-end functional chat app | Backend path verified end-to-end live (driver scripts against the real engine + LLM stack); the frontend app remains to be built |
 
 ## 7. Open protocol items
 
-- ~~O1 - `room.join` requires `room_id` on the wire.~~ **RESOLVED (commit `a67188d`, Design 2).** `RoomJoin.room_id` is now optional (`str | None = None`); `from_json` accepts a join by `name` + `invite_code` with an absent/null `room_id`, matching harness.md section 13. The backend resolves `invite_code` -> `room_id` in the host bridge (pending) and returns it on join. `dispatch.route()` is unchanged (it echoes `room_id`, which is `null` on an invite-code join).
+- ~~O1 - `room.join` requires `room_id` on the wire.~~ **RESOLVED (commit `a67188d`, Design 2).** `RoomJoin.room_id` is now optional (`str | None = None`); `from_json` accepts a join by `name` + `invite_code` with an absent/null `room_id`, matching harness.md section 13. The backend resolves `invite_code` -> `room_id` in the host bridge (wired) and returns it on join. `dispatch.route()` is unchanged (it echoes `room_id`, which is `null` on an invite-code join).
 - **O2 - `event.seq` vs engine event id.** RESOLVED (doc). The wire layer is engine-agnostic by design: `seq` is a backend-assigned monotonic number owned end-to-end by the wire layer (`replay.py` / `EventLog`), so it already matches the `seq` carried by `event`. `history` carries NO `seq` (an earlier revision of this note claimed otherwise -- it was wrong); clients anchor last-seen from events only. No mismatch exists within the wire contract. The mapping between the wire `seq` and the engine event-log id is a host-bridge concern (pending) where engine events are ingested and assigned a wire `seq`.
 - **O3 - `event.kind` is unconstrained.** RESOLVED (doc). The wire layer is engine-agnostic by design, so `kind` is intentionally a free-form string that carries the engine's own event-log kind (`session_started`, `encounter_started`, ...). No enum belongs in the wire layer; mapping engine kinds to wire semantics is a host-bridge concern (pending). Free-form is correct here, not a gap.
-- **O4 - approval decision vocabulary.** Wire uses `approve | reject | edit`; the harness graph/reaper use `approve | decline | edit`. `apply_dm_decision` now treats `reject` as `decline` (commit `3f65db2`), so a rejected approval resolves deterministically once wired. No separate intake layer is required.
+- **O4 - approval decision vocabulary.** Wire uses `approve | reject | edit`; the harness graph/reaper use `approve | decline | edit`. `apply_dm_decision` now treats `reject` as `decline` (commit `3f65db2`), so a rejected approval resolves deterministically (wired). No separate intake layer is required.
 - **O5 - reconnect / `resume` message.** RESOLVED (commit `dc31d62`). The `resume` client message (`room_id` + last-seen `seq`) is now implemented in `messages.py`, routed by `dispatch.route()` (DispatchAction.RESUME), and validated. On reconnect the frontend sends `resume`; the backend replays EVENTS ONLY with `seq > last-seen` (exclusive) -- `history` is join-only and is NOT re-sent. The host-bridge handler is WIRED (B3, U3): `_on_resume` replays the durable log with store seqs, sender-only, excluding DM steer lines (kind `steer` and `chat_appended` payloads with role `dm_steer`), connection-lifecycle kinds (`room_joined` / `room_left`), and `dm_tool_result` for non-DM connections (B4-U3 role ruling); CLOSED rooms may resume (`room.join` refuses them, so they are resume-only).
 - **O6 - multi-identity future-proofing.** TRACKED (not needed now). harness.md notes multi-identity rooms "would carry an `identity_id` on `chat`," but `Chat` has no such field; adding it later needs a schema change. Deferred until multi-identity is required.
