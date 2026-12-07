@@ -317,6 +317,45 @@ class HostBridge:
             return
         self._emit_to_room(room_id, self._build_event(event_type, payload))
 
+    # ------------------------------------------------------------------
+    # H3 (OQ1 robust option): join/resume RUN-STATE SNAPSHOT
+    # ------------------------------------------------------------------
+    def _run_snapshot(self, room_id: str) -> list[WireMessage]:
+        """Re-emit the live run signals a mid-run client would otherwise miss.
+
+        harness-state-rulings.md OQ1: the snapshot RE-EMITS the live signals rather
+        than inventing new states --
+        * run RUNNING        -> one HarnessState(state="started", turn_seq).
+        * run PAUSED_AT_GATE -> that same started frame PLUS one frame per held
+          approval, in the EXISTING pending_approval wire shape (the dispatcher
+          remembers the payloads while parked; held_approvals_for), so a
+          reconnecting client receives exactly the frames it would have received
+          live.
+        * run IDLE (or no run) -> NOTHING (the common case: an empty list).
+        Both frame classes are LIVE-ONLY like every harness_state/pending_approval
+        frame: built here directly (NOT via emit()), so no record_event, no seq, no
+        registry gate side effects. Sender-scoping comes from the CALL SITES: the
+        frames ride the handler RETURN list, which both transports push to the
+        SENDER's connection only (join/resume are sender-only per the B4/B6
+        precedent) -- never _emit_to_room.
+        GUARD: the whole lookup is wrapped -- a room the dispatcher has never seen
+        (run_state_for defaults to IDLE) is a no-op, and a dispatcher stub that
+        lacks the H3 accessors must NOT break join/resume for anyone.
+        """
+        try:
+            run_state = self._dispatcher.run_state_for(room_id)
+            if run_state is RunState.IDLE:
+                return []
+            frames: list[WireMessage] = [
+                HarnessState(state="started", turn_seq=self._dispatcher.turn_seq_for(room_id))
+            ]
+            if run_state is RunState.PAUSED_AT_GATE:
+                for held in self._dispatcher.held_approvals_for(room_id):
+                    frames.append(self._build_event("pending_approval", held))
+            return frames
+        except Exception:  # noqa: BLE001  # a snapshot must NEVER break join/resume
+            return []
+
     def _build_event(self, event_type: str, payload: object, *, seq: int | None = None) -> WireMessage:
         """Map (event_type, payload) to a typed server event. The generic Event type carries the
         caller-provided seq (the manager-assigned per-room store seq, B3-U2) and REQUIRES it:
@@ -498,7 +537,7 @@ class HostBridge:
             roster=dict(room.members()),
             encounter={},
         )
-        return [
+        frames: list[WireMessage] = [
             history,
             Event(
                 seq=seq,
@@ -512,6 +551,12 @@ class HostBridge:
             # can reach this point. LIVE-ONLY: returned as a typed frame, never persisted.
             RoomStatus(status=room.phase.value),
         ]
+        # H3 (OQ1): append the run-state snapshot AFTER the History/room_joined/RoomStatus
+        # frames (the ordering contract: History first, then the live signals), still on the
+        # handler RETURN path -- sender-only, never fanned out to the room. IDLE rooms (the
+        # common case) contribute nothing and the frame set is byte-for-byte unchanged.
+        frames.extend(self._run_snapshot(room.room_id))
+        return frames
 
     async def _on_room_leave(
         self, msg: RoomLeave, registry: ConnectionRegistry, conn: Connection
@@ -949,6 +994,15 @@ class HostBridge:
             if not is_dm and ev.kind == "dm_tool_result":
                 continue
             replayed.append(Event(seq=ev.seq, kind=ev.kind, payload=ev.payload))
+        # H3 (OQ1): append the run-state snapshot AFTER the replay frames (same
+        # ordering contract as join), on the handler RETURN path -- sender-only,
+        # never fanned out. CLOSED rooms MAY resume (read-only ruling) and CAN
+        # transiently carry a live/parked run (close cancels it asynchronously), so
+        # the snapshot is emitted for closed rooms too: the dispatcher's cancel path
+        # already cleared any held approvals, so a closed-room resume re-emits at most
+        # the started frame and never stale pending_approvals. IDLE rooms (the common
+        # case) contribute nothing and the replay list is unchanged.
+        replayed.extend(self._run_snapshot(room_id))
         return replayed
 
     async def _on_unknown(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:

@@ -1138,3 +1138,123 @@ def test_h4_reaper_auto_decline_dict_unchanged():
         asyncio.run(_run_graph_test(FakeEngine(), FakeAdapter(content="x"), _body))
     finally:
         ROOM_MANAGER.close_room(room_id)
+
+# --------------------------------------------------------------------------- #
+# H3 (OQ1 robust option): held-approval memory for the join/resume snapshot.
+# The dispatcher remembers the pending_approval payloads while a run is
+# PAUSED_AT_GATE and clears them at EVERY gate-resolution site (post-decision,
+# run_turn finally, reaper, cancel) so a stale list can never be re-emitted.
+# --------------------------------------------------------------------------- #
+
+
+def test_h3_held_approvals_remembered_while_parked_and_cleared_on_decision():
+    """While parked, held_approvals_for returns EXACTLY the pending_approval
+    payloads the gate-open site emitted (same dicts); once the DM decision
+    resolves the gate, the memory is cleared (no stale list survives)."""
+    room_id = "room-h3-held"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            emitted = [p for rid, et, p in events if et == "pending_approval"]
+            assert len(emitted) == 1
+            # The snapshot source IS the live payload, verbatim.
+            assert disp.held_approvals_for(room_id) == emitted
+            # The accessor returns COPIES: mutating them cannot poison dispatcher memory.
+            disp.held_approvals_for(room_id)[0]["tool"] = "tampered"
+            assert disp.held_approvals_for(room_id) == emitted
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": emitted[0]["approval_id"]})
+            await task
+            # Post-decision path cleared the memory.
+            assert disp.held_approvals_for(room_id) == []
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_h3_held_approvals_cleared_on_cancel():
+    """on_cancel resolves the gate (decline), so the held-approval memory must be
+    empty as soon as on_cancel returns -- before the parked run even resumes."""
+    room_id = "room-h3-cancel"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            assert disp.held_approvals_for(room_id)  # parked: the memory exists
+            await disp.on_cancel(room_id)
+            # Cleared AT cancel resolution, synchronously with on_cancel's return.
+            assert disp.held_approvals_for(room_id) == []
+            await task
+            assert disp.held_approvals_for(room_id) == []
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_h3_held_approvals_cleared_on_reaper():
+    """The reaper auto-decline resolves the gate; after it fires the memory is gone."""
+    room_id = "room-h3-reaper"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            disp._reaper_timeout = 0.05
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            assert disp.held_approvals_for(room_id)
+            await task  # reaper declines, the run resumes and completes
+            assert disp.held_approvals_for(room_id) == []
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_h3_held_approvals_cleared_on_abnormal_exit():
+    """An exception escaping the gate loop (A5 crash class) leaves the run via
+    run_turn's finally, which closes the gate -- the held-approval memory must be
+    cleared in lockstep, or a later snapshot would re-emit approvals of a dead run.
+    RED before the finally-site clear lands."""
+    room_id = "room-h3-crash"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            async def _boom(_room_id: str) -> dict[str, Any]:
+                await asyncio.sleep(0.01)  # let the PAUSED_AT_GATE park become observable
+                raise RuntimeError("wait_for_decision exploded")
+
+            disp._wait_for_decision = _boom  # type: ignore[method-assign]
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            assert disp.held_approvals_for(room_id)  # the gate-open site stored the payloads
+            try:
+                await task
+            except RuntimeError:
+                pass  # the exception still escapes (A5 contract); the state resets
+            # run_turn's finally cleared the gate AND the held-approval memory.
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+            assert disp.held_approvals_for(room_id) == []
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_h3_held_approvals_for_unknown_room_is_empty():
+    """A room the dispatcher has never run reads an empty list (the snapshot is a
+    no-op for the common case)."""
+    disp = HarnessDispatcher(None, FakeAdapter(content="x"), FakeTiers(), None, ROOM_MANAGER)
+    assert disp.held_approvals_for("room-never-run") == []

@@ -55,9 +55,19 @@ class FakeDispatcher:
         self.cancel_calls: list[str] = []
         self.decisions: list[tuple[str, dict]] = []
         self.run_state: RunState = RunState.IDLE
+        # H3: the join/resume snapshot accessors the real dispatcher grew with H3.
+        # Defaults keep the pre-H3 behavior for every existing test (IDLE -> no snapshot).
+        self.turn_seq: int = 0
+        self.held: list[dict] = []
 
     def run_state_for(self, room_id: str) -> RunState:
         return self.run_state
+
+    def turn_seq_for(self, room_id: str) -> int:
+        return self.turn_seq
+
+    def held_approvals_for(self, room_id: str) -> list[dict]:
+        return [dict(entry) for entry in self.held]
 
     async def run_turn(self, room_id: str) -> None:
         self.run_turn_calls.append(room_id)
@@ -3409,3 +3419,224 @@ def test_emit_harness_state_closed_room_does_not_raise(tmp_path) -> None:
         assert json.loads(frames[0])["type"] == "harness_state"
 
     asyncio.run(step())
+
+
+# --------------------------------------------------------------------------- #
+# H3 (OQ1 robust option): join/resume run-state snapshot, sender-scoped.
+# RUNNING -> one HarnessState(started); PAUSED_AT_GATE -> started + the held
+# pending_approval re-emissions; IDLE/no run -> nothing (frame set unchanged).
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_join_running_room_appends_started_snapshot_sender_only() -> None:
+    """A join while the run is RUNNING returns the standard frames PLUS exactly one
+    HarnessState(state="started") carrying the dispatcher's turn_seq for the room,
+    appended AFTER History (ordering contract). SENDER-ONLY: the frame rides the
+    handler return (joiner's connection); ZERO frames reach any other connection
+    through the sink (no room-wide fan-out)."""
+    bridge, registry, sink = _bridge()
+    fake = bridge._dispatcher
+    assert isinstance(fake, FakeDispatcher)
+    fake.run_state = RunState.RUNNING
+    fake.turn_seq = 7
+    rid = _room()
+    code = uuid.uuid4().hex[:8]
+    ROOM_MANAGER.create_room(rid, code)
+    # A SECOND connection already in the room, subscribed to the sink: it must
+    # receive nothing from the joiner's snapshot.
+    registry.register("c-other", None, Role.PLAYER)
+    registry.bind_connection("c-other", rid)
+    sink.subscribe("c-other")
+    conn = registry.register("c-joiner", None, Role.PLAYER)
+    try:
+        result = await bridge._on_room_join(RoomJoin(name="P1", invite_code=code, room_id=rid), registry, conn)
+        assert [type(f) for f in result[:3]] == [History, Event, RoomStatus]
+        assert len(result) == 4
+        snap = result[3]
+        assert isinstance(snap, HarnessState)
+        assert snap.state == "started"
+        assert snap.turn_seq == 7
+        # Sender-only proof: no SNAPSHOT frame went through the room-wide sink for
+        # anyone else (membership_changed fan-out on join is pre-existing behavior
+        # and is not H3's concern).
+        other_frames = [(json.loads(line))["type"] for line in sink.drain("c-other")]
+        assert "harness_state" not in other_frames
+        assert "pending_approval" not in other_frames
+    finally:
+        ROOM_MANAGER.close_room(rid)
+
+
+@pytest.mark.asyncio
+async def test_join_paused_room_appends_started_plus_held_approvals() -> None:
+    """A join while the run is PAUSED_AT_GATE returns the started frame PLUS one
+    PendingApproval per held approval, in the dispatcher's held order, with the
+    EXISTING wire payload shape (approval_id/tool/summary copied verbatim)."""
+    bridge, registry, sink = _bridge()
+    fake = bridge._dispatcher
+    assert isinstance(fake, FakeDispatcher)
+    fake.run_state = RunState.PAUSED_AT_GATE
+    fake.turn_seq = 3
+    held = [
+        {"approval_id": "approval-1", "tool": "dice.roll", "summary": "roll 1d20"},
+        {"approval_id": "approval-2", "tool": "spell.cast", "summary": "fireball"},
+    ]
+    fake.held = held
+    rid = _room()
+    code = uuid.uuid4().hex[:8]
+    ROOM_MANAGER.create_room(rid, code)
+    conn = registry.register("c-joiner", None, Role.PLAYER)
+    sink.subscribe("c-joiner")
+    try:
+        result = await bridge._on_room_join(RoomJoin(name="P1", invite_code=code, room_id=rid), registry, conn)
+        assert [type(f) for f in result[:3]] == [History, Event, RoomStatus]
+        assert len(result) == 6
+        snap = result[3]
+        assert isinstance(snap, HarnessState)
+        assert snap.state == "started"
+        assert snap.turn_seq == 3
+        reemitted = result[4:]
+        # The EXISTING wire shape: typed PendingApproval frames (as _build_event
+        # maps live "pending_approval" emissions), payload copied verbatim.
+        assert all(isinstance(f, PendingApproval) for f in reemitted)
+        assert [(f.approval_id, f.tool, f.summary) for f in reemitted] == [
+            (h["approval_id"], h["tool"], h["summary"]) for h in held
+        ]
+        # Sender-only + live-only: no snapshot frame pushed through the sink to the
+        # joiner (membership_changed fan-out on join is pre-existing, not H3's).
+        joiner_types = [(json.loads(line))["type"] for line in sink.drain("c-joiner")]
+        assert "harness_state" not in joiner_types
+        assert "pending_approval" not in joiner_types
+    finally:
+        ROOM_MANAGER.close_room(rid)
+
+
+@pytest.mark.asyncio
+async def test_join_idle_room_frame_set_unchanged() -> None:
+    """The common case: an IDLE room (the FakeDispatcher default) contributes ZERO
+    snapshot frames -- the join return is still exactly [History, Event, RoomStatus].
+    (Existing join tests assert this shape unmodified and stay green.)"""
+    bridge, registry, _ = _bridge()
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    try:
+        result = await bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, conn)
+        assert [type(f) for f in result] == [History, Event, RoomStatus]
+    finally:
+        ROOM_MANAGER.close_room(rid)
+
+
+@pytest.mark.asyncio
+async def test_resume_running_room_replay_then_snapshot_sender_only(tmp_path) -> None:
+    """Resume during a RUNNING run: replay frames first (store order), then EXACTLY
+    ONE started frame appended after the replay. Sender-only via the handler return:
+    the other connection's sink stays empty."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    sink = bridge._sink
+    fake = bridge._dispatcher
+    assert isinstance(fake, FakeDispatcher)
+    fake.run_state = RunState.RUNNING
+    fake.turn_seq = 12
+    rid = _room()
+    manager.create_room(rid, "code")  # seq 1
+    manager.record_event(rid, "chat_appended", {"turn_request": {"role": "player"}})  # seq 2
+    registry.register("c-other", None, Role.PLAYER)
+    registry.bind_connection("c-other", rid)
+    sink.subscribe("c-other")
+    conn = registry.register("c-resumer", None, Role.PLAYER)
+    result = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
+    assert [type(f) for f in result[:2]] == [Event, Event]
+    assert [(f.seq, f.kind) for f in result[:2]] == [(1, "room_created"), (2, "chat_appended")]
+    assert len(result) == 3
+    snap = result[2]
+    assert isinstance(snap, HarnessState)
+    assert snap.state == "started"
+    assert snap.turn_seq == 12
+    # Sender-only proof: no SNAPSHOT frame reached the other connection's sink.
+    other_types = [(json.loads(line))["type"] for line in sink.drain("c-other")]
+    assert "harness_state" not in other_types
+
+
+@pytest.mark.asyncio
+async def test_resume_paused_room_replay_then_started_plus_held(tmp_path) -> None:
+    """Resume during a PAUSED_AT_GATE run: replay frames, then the started frame,
+    then one PendingApproval per held approval (existing wire shape)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    fake = bridge._dispatcher
+    assert isinstance(fake, FakeDispatcher)
+    fake.run_state = RunState.PAUSED_AT_GATE
+    fake.turn_seq = 5
+    fake.held = [{"approval_id": "approval-9", "tool": "dice.roll", "summary": "save vs poison"}]
+    rid = _room()
+    manager.create_room(rid, "code")  # seq 1
+    conn = registry.register("c-resumer", None, Role.PLAYER)
+    result = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
+    assert len(result) == 3
+    assert (result[0].seq, result[0].kind) == (1, "room_created")
+    assert isinstance(result[1], HarnessState)
+    assert result[1].state == "started" and result[1].turn_seq == 5
+    assert isinstance(result[2], PendingApproval)
+    assert result[2].approval_id == "approval-9"
+    assert result[2].tool == "dice.roll"
+    assert result[2].summary == "save vs poison"
+
+
+@pytest.mark.asyncio
+async def test_resume_closed_room_snapshot_started_frame_never_stale(tmp_path) -> None:
+    """FINDING (H3): a CLOSED room can still carry a live/parked run at resume time
+    -- close_room does NOT touch run_state; the cancel that resolves the gate runs
+    asynchronously. So a CLOSED-room resume (read-only ruling) CAN append the started
+    frame. It must NEVER re-emit stale pending_approvals: the dispatcher's cancel path
+    clears the held list at cancel resolution, and a closed room's run_state has no
+    CLOSED member (RunState is RUNNING/PAUSED_AT_GATE/IDLE only). This test pins the
+    post-cancel steady state: CLOSED + PAUSED_AT_GATE-shaped dispatcher state with an
+    EMPTY held list -> replay + started frame, ZERO pending_approval frames."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    fake = bridge._dispatcher
+    assert isinstance(fake, FakeDispatcher)
+    fake.run_state = RunState.PAUSED_AT_GATE  # transient window shape; held already cleared
+    fake.turn_seq = 2
+    fake.held = []
+    rid = _room()
+    manager.create_room(rid, "code")  # seq 1
+    manager.close_room(rid)  # seq 2 room_closed
+    conn = registry.register("c-resumer", None, Role.PLAYER)
+    result = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
+    assert [(f.kind, getattr(f, "seq", None)) for f in result[:2]] == [
+        ("room_created", 1),
+        ("room_closed", 2),
+    ]
+    assert len(result) == 3
+    assert isinstance(result[2], HarnessState)
+    assert result[2].state == "started"
+    assert not any(isinstance(f, PendingApproval) for f in result)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_guard_dispatcher_without_h3_accessors_is_noop() -> None:
+    """GUARD: a dispatcher that reports a live run but predates the H3 accessors
+    (no turn_seq_for/held_approvals_for) must NOT break join/resume -- the snapshot
+    degrades to nothing and the standard frame/replay sets are returned."""
+
+    class _StubDispatcher:
+        """Only run_state_for exists: PAUSED_AT_GATE with no H3 accessors at all."""
+
+        def run_state_for(self, room_id: str) -> RunState:
+            return RunState.PAUSED_AT_GATE
+
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    bridge = HostBridge(_StubDispatcher(), ROOM_MANAGER, registry, sink)
+    rid = _room()
+    ROOM_MANAGER.create_room(rid, "code")
+    conn = registry.register("c-test", None, Role.PLAYER)
+    try:
+        result = await bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, conn)
+        # No crash, no snapshot: the pre-H3 frame set survives verbatim.
+        assert [type(f) for f in result] == [History, Event, RoomStatus]
+    finally:
+        ROOM_MANAGER.close_room(rid)

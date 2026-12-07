@@ -75,6 +75,14 @@ class HarnessDispatcher:
         self._configs: dict[str, dict[str, object]] = {}
         self._turn_seqs: dict[str, int] = {}
         self._books: dict[str, TurnBookkeeping] = {}
+        # H3 (OQ1 robust option): held-approval payload memory for the join/resume
+        # SNAPSHOT. While a run is PAUSED_AT_GATE the payloads pushed as
+        # pending_approval at the gate-open emit site are remembered per room, so a
+        # reconnecting client can receive the SAME frames it would have received live.
+        # REPLACED at every gate-open (re-gated turns) and CLEARED at every gate
+        # resolution (post-decision path, run_turn finally, reaper, cancel), so a
+        # stale list can never be re-emitted. Accessor: held_approvals_for.
+        self._held_approvals: dict[str, list[dict]] = {}
         self._decision_waiters: dict[str, asyncio.Future[dict[str, object] | None]] = {}
         # Reaper timeout (seconds): a gate held past this is abandoned (declined).
         self._reaper_timeout = 30.0
@@ -123,6 +131,20 @@ class HarnessDispatcher:
     def turn_seq_for(self, room_id: str) -> int:
         """Return the monotonic turn sequence for the in-flight run."""
         return self._turn_seqs.get(room_id, 0)
+
+    def held_approvals_for(self, room_id: str) -> list[dict]:
+        """Return a COPY of the held-approval payloads of a room's parked gate (H3).
+
+        Empty for every room that is not PAUSED_AT_GATE (or was never gated). The
+        dicts are the SAME payloads the gate-open emit site pushed as
+        pending_approval, kept for the bridge's join/resume snapshot; copies are
+        returned so a caller can never mutate the dispatcher's memory."""
+        held = self._held_approvals.get(room_id)
+        return [dict(entry) for entry in held] if held else []
+
+    def _clear_held_approvals(self, room_id: str) -> None:
+        """Drop a room's held-approval memory at gate resolution (H3). Idempotent."""
+        self._held_approvals.pop(room_id, None)
 
     def book_for(self, room_id: str) -> TurnBookkeeping:
         """Return the turn bookkeeping for the run's turn."""
@@ -192,6 +214,9 @@ class HarnessDispatcher:
                 self._emit_gate(
                     room_id, "gate_resolved", {"turn_seq": self._turn_seqs.get(room_id, 0)}
                 )
+                # H3: every exit path closes the gate here too -- clear the held-approval
+                # memory in lockstep so a stale list can never be snapshotted after the run.
+                self._clear_held_approvals(room_id)
                 self._manager.end_turn(room_id)
             token = self._manager.pop_queued_run_turn(room_id)
             if token is None:
@@ -258,21 +283,29 @@ class HarnessDispatcher:
                     return  # published / done
                 # Gate open: the DM must decide. Emit one pending_approval per held approval so the DM sees the
                 # request promptly, before we park and wait for the decision (interrupt stays HELD).
+                # H3: the payloads are built ONCE and remembered per room while parked
+                # (_held_approvals) for the join/resume snapshot (held_approvals_for);
+                # each gate-open REPLACES the room's list (a re-gated turn's previous
+                # gate was already cleared at its gate_resolved emit sites). The live
+                # emission below keeps the EXACT H2b payload shape and order; dict(entry)
+                # keeps the stored copy from aliasing what the emitter received.
+                held: list[dict] = []
+                for _intr in interrupts:
+                    payload = getattr(_intr, "value", _intr)
+                    approvals = payload.get("approvals") if isinstance(payload, dict) else None
+                    if approvals:
+                        for approval in approvals:
+                            held.append(
+                                {
+                                    "approval_id": approval.get("approval_id"),
+                                    "tool": approval.get("tool"),
+                                    "summary": approval.get("summary"),
+                                }
+                            )
+                self._held_approvals[room_id] = held
                 if self._emitter is not None:
-                    for _intr in interrupts:
-                        payload = getattr(_intr, "value", _intr)
-                        approvals = payload.get("approvals") if isinstance(payload, dict) else None
-                        if approvals:
-                            for approval in approvals:
-                                self._emitter(
-                                    room_id,
-                                    "pending_approval",
-                                    {
-                                        "approval_id": approval.get("approval_id"),
-                                        "tool": approval.get("tool"),
-                                        "summary": approval.get("summary"),
-                                    },
-                                )
+                    for entry in held:
+                        self._emitter(room_id, "pending_approval", dict(entry))
                 # Gate open: interrupt is HELD; park and wait for the DM decision (reaped on timeout).
                 self._run_state[room_id] = RunState.PAUSED_AT_GATE
                 decision = await self._wait_for_decision(room_id)
@@ -281,6 +314,10 @@ class HarnessDispatcher:
                 # H2b: the gate_resolved payload carries the parked run's seq (the loop-local `seq`,
                 # same value the started frame carries) for the bridge's lifecycle fan-out.
                 self._emit_gate(room_id, "gate_resolved", {"turn_seq": seq})
+                # H3: the gate is resolved (DM decision, reaper decline, or cancel
+                # decline) -- drop the held-approval memory NOW so a join/resume
+                # snapshot can never re-emit stale approvals.
+                self._clear_held_approvals(room_id)
                 # The decision just resolved: the run is RESUMING and is RUNNING again. Without
                 # this reset run_state stays stale at PAUSED_AT_GATE for the whole resumed run,
                 # which makes _on_steer wrongly refuse steers and handle_cancel take the wrong
@@ -374,6 +411,9 @@ class HarnessDispatcher:
             # recursion hard stop's narration uses, guarded the same way: a closed/unknown
             # room must NOT crash the reaper path.
             self._emit_harness_state(room_id, "reaped", self._turn_seqs.get(room_id, 0))
+            # H3: the reaper RESOLVES the gate (auto-decline); drop the held-approval
+            # memory so a join/resume snapshot never re-emits approvals of a dead gate.
+            self._clear_held_approvals(room_id)
             try:
                 if self._emitter is not None:
                     self._emitter(room_id, "narration", {"text": REAPER_NARRATION_TEXT})
@@ -405,6 +445,11 @@ class HarnessDispatcher:
         future = self._decision_waiters.get(room_id)
         if future is not None and not future.done():
             future.set_result({"action": "decline", "approval_id": None})
+        # H3: a cancel RESOLVES the gate (the decline above wakes the parked run, and
+        # case-a abandons its checkpoint); clear the held-approval memory here so a
+        # join/resume snapshot can never re-emit approvals of a canceled gate -- even
+        # before the parked coroutine resumes and reaches its own clear site.
+        self._clear_held_approvals(room_id)
         return outcome
 
 __all__ = ["HarnessDispatcher"]
