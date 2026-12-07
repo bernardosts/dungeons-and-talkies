@@ -330,12 +330,12 @@ The remaining backend work to carry the DoD:
 | **B4 HB3-7b history** | **DONE** -- U1-U3 merged to `master` (tip `4050bf7`, branch `feature/b4-history` deleted after fast-forward merge). Closes P5. See the "B4 history snapshot -- DONE" section below. | Full suite **560 tests** (was 553 pre-B4; 546 -> 553 (U1) -> 559 (U2) -> 560 (U3)). Independently adversarially reviewed per unit; U2's implementer was interrupted mid-run (coordinator completed the diff + fixed a latent SSE test bug) and the finished diff passed the normal review gate. |
 | **B5 steer completion (HB3-6b)** | **DONE** -- U1-U2 merged to `master` (tip `61a718b`, branch `feature/b5-steer` deleted after fast-forward merge). Closes HB3-6b. See the "B5 steer completion -- DONE" section below. | Full suite **572 tests** (was 570 after U1, 560 pre-B5). Independently adversarially reviewed per unit (16 + 9 break-tests). U2 review flagged W1 (manager/dispatcher composition split) as pre-existing, tracked above. |
 | **B6 room_status + close** | **DONE** -- U1-U3 merged to `master` (tip `c0415ee`, branch `feature/b6-room-status-close` deleted after fast-forward merge). See the "B6 room_status + close -- DONE" section below. | Full suite **588 tests** (was 576 after U1, 572 pre-B6). Independently adversarially reviewed per unit (6 + 14 break-tests + docs audit). U2 needed a coordinator hand-fix in test_host_server.py (12 -> 13 action count; the implementer's allowed files did not include it). |
-| **B7 roster/character data path** | roster/character data to clients + public-field filtering. | Roster lives only in graph state; no wire feed. |
+| **B7 roster/character data path** | **DONE** -- U1/U2/U4 merged to `master` (tip `f964f90`, branch `feature/b7-roster` deleted after fast-forward merge). U3 (server-side public-field filter) DEFERRED together with the sheet path by stakeholder ruling -- frozen contract recorded in harness.md. See the "B7 roster/character -- DONE" section below. | Full suite **604 tests** (was 597 after U1, 588 pre-B7). Independently adversarially reviewed per unit (deadlock-proven threading bridge; 9 break-tests; docs audit). |
 
 Plus an **end-to-end integration pass** (real engine subprocess + real LLM env -- the built path was
 historically under-tested; see the "Two defects" lesson). B3+B4+B5 were the largest and are DONE; B1
-carried the most design risk and is DONE. Recommended order now: **B7 -> integration pass
-(absorb W1)**.
+carried the most design risk and is DONE. Recommended order now: **integration pass (absorb W1)**
+-> wire-freeze sweep -> first frontend slice.
 
 **Do not start the frontend until B1-B7 + the integration pass are done** (backend-first). When the
 backend is 100% ready, freeze the wire contract, then any frontend (web chat, Telegram bot, etc.) can
@@ -528,15 +528,42 @@ re-close acks silently; (c) close ordering cancel/waiter/gate BEFORE close_room 
 mutates lock/phase; post-close record_event raises); (d) membership survives close; (e) no
 connection unbinds.
 
-**Next immediate step:** **B7 (roster/character data path)**: roster/character data to clients +
-public-field filtering (roster lives only in graph state; no wire feed). Then the integration pass
--- which MUST absorb **W1** (the manager/dispatcher composition split; until fixed, the B5-U1 fold
-is prod-inert) and the end-to-end run with the real engine + real LLM. Wire-freeze sweep carries:
-the `messages.py:185-186` Resume docstring (still claims history carries seq -- false), the steer
-veto-only revisit item, the request-lifecycle.md:271-272 in-flight-marker request (unimplemented,
-needs a schema change), and the B6 reviewer's non-blocking notes (session_start absent from
-WIRE_CLIENT_TYPES; error-intro drift). Environment: `.venv/bin/python` (588-test baseline),
-`.venv/bin/ruff`, ASCII-only
+### B7 roster/character -- DONE (2026-07-29)
+
+Design brief `/tmp/b7-design-brief.md` found the spec PARTIAL and two prod-inert seams:
+(1) `turn_graph.assemble_context` calls `engine.character_list`, a method `EngineClient` never had
+-- AttributeError swallowed, prod roster stayed `[]`; (2) membership changes were durable but never
+fan-out to clients. Stakeholder rulings: (a) filtering = server-side per-recipient (Q1);
+(b) sheet-fetch message DEFERRED to the frontend slice / wire-freeze sweep -- frozen contract
+recorded in harness.md (canonical data-model.md:235 allowlist, denylist notes/secret
+equipment/private-flagged, DM full sheet, typed `character_get` seam follows the U1 pattern, leak
+break-tests are a merge gate); (c) backend canonical-list filter wins for client-facing data, the
+engine's `character.list` projection stays for LLM context (Q3). U3 (the filter) deferred WITH the
+sheet path -- it has zero production consumers until sheet data exists.
+
+- **U1 `f80b33e`** -- typed `character_list` seam on `EngineClient` ({session_id, world_id, type}
+  -> {"characters": [...]} unwrapped to list[dict]); sync bridge onto the captured loop WITH a
+  running-is-loop guard (reviewer proved langgraph runs sync nodes on an executor worker thread;
+  unguarded self-bridge hard-blocks the loop). Graph roster refresh no longer prod-inert.
+- **U2 `c2d1385`** -- membership roster feed: join fans out room-wide `membership_changed` event
+  (payload {"roster": identity -> character_id-or-null}), persisted before fan-out, replayed on
+  resume. `room.leave` emits none (no member-removal API exists -- membership survives). Known
+  asymmetry documented in wire-endpoints.md: live payload {"roster": snapshot} vs resume replay
+  payload {"identity", "character_id"}.
+- **U4 `f964f90`** -- docs close-out (emission rows, seam recording, frozen deferred-sheet contract).
+
+Reviewer flags (non-blocking): `EngineClient` still lacks `encounter_get` (encounter refresh is
+write-only/absent); engine `character.list` scan covers npcs/ only with world_id (pre-existing call
+shape -- verify PC coverage when the frontend needs it); mid-fanout sink failure = partial delivery.
+
+**Next immediate step:** **the integration pass** -- single composition root absorbing **W1** (the
+manager/dispatcher composition split; until fixed, the B5-U1 fold is prod-inert), then the
+end-to-end run with the real engine subprocess + real LLM env. After that: wire-freeze sweep (carries:
+the `messages.py:185-186` Resume docstring -- still false; steer veto-only revisit; request-
+lifecycle.md:271-272 in-flight marker; B6 notes: session_start absent from WIRE_CLIENT_TYPES,
+error-intro drift; the deferred sheet-fetch message + player sheet-EDIT path -- membership binding
+is the free authz key; B7 flags: encounter_get, npc-only character.list scan) -> first frontend
+slice. Environment: `.venv/bin/python` (604-test baseline), `.venv/bin/ruff`, ASCII-only
 hard, co-author convention per AGENTS.md (`-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)", no
 `--trailer`, `</dev/null>`). Workflow per unit: brief -> implement -> independent adversarial review ->
 commit on PASS.
@@ -557,8 +584,8 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `d661877` (B3 U3: resume handler). `master` is at `d661877`.
-  Recent history: `d661877` (B3 U3), `97c9213` (B3 U2 follow-up), `9b7c1b1` (B3 U2), `1e3b919`
-  (B3 U1), `e885c27` (docs: B2 DONE), `0605d7f` (B2), `54f8f17` (docs: B1 DONE).
+- Latest commit at time of handoff: `f964f90` (docs: B7 close-out). `master` is at `f964f90`.
+  Recent history: `f964f90` (docs: B7), `c2d1385` (B7 U2), `f80b33e` (B7 U1), `623d297` (docs: B6),
+  `c0415ee` (docs: B6 U3), `3ca6bc7` (B6 U2), `62f942c` (B6 U1), `e55642a` (docs: B5).
   `master` is ahead of `origin/master` (NOT pushed). Working tree clean except this CONTINUATION_PROMPT.md
   update.
