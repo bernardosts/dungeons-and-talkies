@@ -181,6 +181,41 @@ class HarnessDispatcher:
         except Exception:  # noqa: BLE001, S110  # a closed/unknown room must NOT crash the run
             pass
 
+    def _emit_turn_failure(self, room_id: str, turn_seq: int, message: str) -> None:
+        """Emit the COMPANION PAIR for ONE failed run (W-ERRFRAME): harness_state(failed)
+        plus exactly ONE room-wide Error wire frame carrying the diagnostic message.
+
+        OQ3 consistency rule (harness-state-rulings.md) + triage item 14 ruling (b):
+        the Error frame and harness_state(failed) are companions for the SAME failure --
+        harness_state(failed) is the room-wide lifecycle signal; the Error frame (internal
+        event type "turn_error", mapped by the bridge to the frozen Error wire frame, which
+        carries only {message}) is the machine-readable diagnostic carrier. Both are
+        emitted TOGETHER, never one without the other, and NEVER twice for one failed run:
+        every call site is a single terminal site that returns immediately after (paths 1-2)
+        or sits behind the A5 not-IDLE guard (path 3), and every normal exit sets IDLE
+        before returning -- so no run can reach two of these sites.
+
+        ORDERING (documented contract; do not flip casually): harness_state(failed) FIRST,
+        then the Error frame -- the lifecycle truth lands first, and the Error frame is the
+        additive diagnostic that FOLLOWS it (BRIDGE_TEXT narration is additive too and is
+        NOT replaced by this frame). No retry/backoff ships with this frame (item 14
+        ruling: deferred).
+
+        GUARDED like every lifecycle emit: both emissions swallow emitter exceptions (a
+        closed/unknown room must NOT crash the failure reporting itself). The message is
+        ASCII-sanitized here; call sites pass a fixed "turn failed: ..." format with no
+        secrets and no stack traces (dynamic provider/exception text is coerced to ASCII
+        with '?' replacements).
+        """
+        self._emit_harness_state(room_id, "failed", turn_seq)
+        if self._emitter is None:
+            return
+        safe = message.encode("ascii", "replace").decode("ascii")
+        try:
+            self._emitter(room_id, "turn_error", {"message": safe})
+        except Exception:  # noqa: BLE001, S110  # a closed/unknown room must NOT crash the failure report
+            pass
+
     async def run_turn(self, room_id: str) -> None:
         """Run one turn for a room, then any turns queued while it was running.
 
@@ -239,6 +274,10 @@ class HarnessDispatcher:
         # run starts and before any graph work.
         self._emit_harness_state(room_id, "started", seq)
         state: dict[str, object] | None = initial_state
+        # W-ERRFRAME (failure path 3): the escapee's text, captured for the companion
+        # Error frame's message; empty when no exception escapes (then every normal exit
+        # has already set IDLE and the finally guard skips).
+        failure_detail = ""
         try:
             while True:
                 task = asyncio.create_task(
@@ -261,9 +300,12 @@ class HarnessDispatcher:
                             self._emitter(room_id, "narration", {"text": HARD_STOP_TEXT})
                     except Exception:  # noqa: BLE001, S110  # a closed/unknown room must NOT crash the hard stop
                         pass
-                    # H2a: the hard stop is a run FAILURE (OQ3 option (i) FULL); emit
-                    # harness_state(failed) with the SAME turn_seq as this run's started.
-                    self._emit_harness_state(room_id, "failed", seq)
+                    # H2a + W-ERRFRAME: the hard stop is a run FAILURE (OQ3 option (i) FULL);
+                    # emit the companion pair (harness_state(failed) + ONE Error frame) with the
+                    # SAME turn_seq as this run's started. Single terminal site: returns below.
+                    self._emit_turn_failure(
+                        room_id, seq, "turn failed: recursion cap exceeded (hard stop)"
+                    )
                     self._run_state[room_id] = RunState.IDLE
                     return
                 interrupts = state.get("__interrupt__") or []  # interrupt-HELD pattern (no raise)
@@ -274,11 +316,18 @@ class HarnessDispatcher:
                     # {stage, message}; seeded {} at run start, written by llm_node /
                     # apply_dm_decision on provider failure) means the run FAILED even though
                     # the graph exited normally -- emit "failed" INSTEAD of "complete".
+                    # W-ERRFRAME (failure path 1): the failed branch emits the companion pair
+                    # (harness_state(failed) + ONE Error frame, recorded stage/message); the
+                    # complete branch is unchanged. Single terminal site: returns below.
                     recorded_error = state.get("error") if isinstance(state, dict) else None
-                    terminal = (
-                        "failed" if isinstance(recorded_error, dict) and recorded_error else "complete"
-                    )
-                    self._emit_harness_state(room_id, terminal, seq)
+                    if isinstance(recorded_error, dict) and recorded_error:
+                        stage = str(recorded_error.get("stage") or "unknown")
+                        detail = str(recorded_error.get("message") or "unknown error")
+                        self._emit_turn_failure(
+                            room_id, seq, f"turn failed: {stage}: {detail}"
+                        )
+                    else:
+                        self._emit_harness_state(room_id, "complete", seq)
                     self._run_state[room_id] = RunState.IDLE
                     return  # published / done
                 # Gate open: the DM must decide. Emit one pending_approval per held approval so the DM sees the
@@ -331,6 +380,9 @@ class HarnessDispatcher:
                 state = None
                 # Loop resumes: ainvoke(None, config, control=control) continues at apply_dm_decision.
 
+        except BaseException as exc:  # capture the escapee's text for the failure report, then RE-RAISE
+            failure_detail = str(exc)
+            raise
         finally:
             # A5 (triage item 13): abnormal-exit run_state guard. Every NORMAL exit
             # inside the loop sets IDLE before returning; the ONLY way to leave this
@@ -343,12 +395,18 @@ class HarnessDispatcher:
             # so a parked run keeps PAUSED_AT_GATE while the gate is open. Gate closing
             # stays in run_turn's finally (this fixes the STATE only, no double-close).
             if self._run_state.get(room_id) is not RunState.IDLE:
-                # H2a "failed" (exception path, OQ3 option (i)): an exception escaping the
-                # gate loop is a run failure; emit BEFORE the IDLE reset. _emit_harness_state
-                # is guarded and cannot raise, so A5's reset guard stays intact. Every NORMAL
-                # exit (complete, recorded-error failed, recursion-cap failed, drain) sets
-                # IDLE before returning, so this cannot double-emit for those paths.
-                self._emit_harness_state(room_id, "failed", self._turn_seqs.get(room_id, 0))
+                # H2a "failed" + W-ERRFRAME (exception path, OQ3 option (i)): an exception
+                # escaping the gate loop is a run failure; emit the companion pair
+                # (harness_state(failed) + ONE Error frame carrying the escapee's text)
+                # BEFORE the IDLE reset. _emit_turn_failure is guarded and cannot raise, so
+                # A5's reset guard stays intact. Every NORMAL exit (complete, recorded-error
+                # failed, recursion-cap failed, drain) sets IDLE before returning, so this
+                # cannot double-emit for those paths (no run reaches BOTH a terminal-path
+                # failed pair AND this guard: the terminal paths return only after IDLE).
+                detail = failure_detail or "unexpected dispatcher failure"
+                self._emit_turn_failure(
+                    room_id, self._turn_seqs.get(room_id, 0), f"turn failed: {detail}"
+                )
                 self._run_state[room_id] = RunState.IDLE
 
     def _fresh_state(self, room_id: str) -> dict[str, object]:

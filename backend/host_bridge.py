@@ -245,6 +245,9 @@ class HostBridge:
         "harness_state" is a run-lifecycle frame (H2a): like "room_status" it is LIVE-ONLY --
         mapped by _build_event to a room-wide HarnessState and pushed via _emit_to_room, with NO
         record_event persist and no seq; a closed/unknown room cannot raise from this branch.
+        "turn_error" is the W-ERRFRAME companion of harness_state(failed): like "harness_state"
+        it is LIVE-ONLY -- mapped by _build_event to a room-wide Error frame (frozen wire type,
+        {message} only) and pushed via _emit_to_room, with NO record_event persist and no seq.
         """
         if room_id is None:
             return
@@ -384,6 +387,12 @@ class HostBridge:
                 state=str(data.get("state", "")),
                 turn_seq=int(data.get("turn_seq", 0)),
             )
+        if event_type == "turn_error":
+            # W-ERRFRAME: the dispatcher's companion Error frame for ONE failed run
+            # (emitted together with harness_state(failed), right after it). Same live-only
+            # treatment as harness_state: room-wide via the sink, no record_event, no seq;
+            # the frozen Error wire type carries only {message}.
+            return Error(message=str(data.get("message", "")))
         if event_type == "event":
             if seq is None:
                 raise ValueError(

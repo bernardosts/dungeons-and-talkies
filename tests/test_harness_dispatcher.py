@@ -897,6 +897,196 @@ def test_harness_state_failed_on_exception_with_a5_guard_intact():
 
 
 # --------------------------------------------------------------------------- #
+# W-ERRFRAME: the Error frame companion of harness_state(failed).
+# Each of the three turn-failure paths emits EXACTLY ONE internal "turn_error"
+# event (bridge-mapped to the room-wide Error wire frame) together with its
+# harness_state(failed), in the documented order (failed FIRST, turn_error second).
+# Exactly-once pin: the per-path tests below each assert count == 1 for BOTH frames.
+# --------------------------------------------------------------------------- #
+
+
+def _te(events: list[tuple[str, str, Any]], room_id: str) -> list[Any]:
+    """The payloads of every turn_error (Error-frame) event for room_id, in order."""
+    return [p for rid, et, p in events if et == "turn_error" and rid == room_id]
+
+
+def _assert_companion_pair(
+    events: list[tuple[str, str, Any]], room_id: str, seq: int, message: str
+) -> None:
+    """Pin the W-ERRFRAME contract for ONE failed run: exactly ONE harness_state
+    (failed) with the run's seq and EXACTLY ONE turn_error carrying the message,
+    in the documented order (harness_state(failed) FIRST, turn_error second)."""
+    failed = [
+        p for rid, et, p in events
+        if et == "harness_state" and rid == room_id and p["state"] == "failed"
+    ]
+    errors = _te(events, room_id)
+    assert len(failed) == 1, "exactly one harness_state(failed) per failed run"
+    assert len(errors) == 1, "exactly one Error frame per failed run (never two)"
+    assert failed[0]["turn_seq"] == seq
+    assert errors[0]["message"] == message
+    # Documented ordering: harness_state(failed) precedes the companion Error frame.
+    hs_idx = next(
+        i for i, (r, et, p) in enumerate(events)
+        if et == "harness_state" and r == room_id and p["state"] == "failed"
+    )
+    te_idx = next(i for i, (rid2, et, _) in enumerate(events) if et == "turn_error" and rid2 == room_id)
+    assert hs_idx < te_idx
+
+
+def test_w_errframe_recorded_error_emits_companion_pair():
+    """W-ERRFRAME path (1): a recorded State error emits harness_state(failed) PLUS one
+    Error frame carrying "turn failed: {stage}: {message}" from the recorded DEF-3 shape."""
+    room_id = "room-wef-llm-fail"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            await disp.run_turn(room_id)
+
+            _assert_companion_pair(
+                events, room_id, 1, "turn failed: llm_node: provider down"
+            )
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+
+        asyncio.run(_run_graph_test(FakeEngine(), BoomAdapter(content=""), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_w_errframe_recursion_cap_emits_companion_pair(monkeypatch) -> None:
+    """W-ERRFRAME path (2): the recursion-cap hard stop emits harness_state(failed) PLUS
+    one Error frame with the recursion-cap wording -- alongside, NOT instead of, the
+    HARD_STOP narration (additive, not a replacement)."""
+    import langgraph._internal._config as _lg_config
+
+    monkeypatch.setattr(
+        _lg_config, "DEFAULT_RECURSION_LIMIT", _lg_config._DefaultRecursionLimit(12)
+    )
+
+    room_id = "room-wef-recursion"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            await disp.run_turn(room_id)
+
+            _assert_companion_pair(
+                events, room_id, 1, "turn failed: recursion cap exceeded (hard stop)"
+            )
+            # The HARD_STOP narration still fires (the Error frame does not replace it).
+            assert [
+                e for e in events
+                if e[1] == "narration" and e[2] == {"text": dispatcher.HARD_STOP_TEXT}
+            ]
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+
+        adapter = FakeAdapter(
+            content="",
+            tool_calls=[{"name": "dice.roll", "args": {"expression": "2d6"}}],
+        )
+        asyncio.run(_run_graph_test(FakeEngine(), adapter, _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_w_errframe_dispatcher_exception_emits_companion_pair():
+    """W-ERRFRAME path (3): an exception escaping the gate loop emits harness_state
+    (failed) PLUS one Error frame carrying the escapee's str -- exactly once (the A5
+    finally fires once per exit and the terminal paths never reach it)."""
+    room_id = "room-wef-crash"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+
+            async def _boom(_room_id: str) -> dict[str, Any]:
+                await asyncio.sleep(0.01)
+                raise RuntimeError("wait_for_decision exploded")
+
+            disp._wait_for_decision = _boom  # type: ignore[method-assign]
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            crashed = False
+            try:
+                await task
+            except RuntimeError:
+                crashed = True
+            assert crashed
+            _assert_companion_pair(
+                events, room_id, 1, "turn failed: wait_for_decision exploded"
+            )
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_w_errframe_guarded_emitter_does_not_crash_failed_run():
+    """W-ERRFRAME guard: an emitter that raises ON THE Error EMIT (closed/unknown-room
+    class of failure) must NOT crash the failure reporting itself -- the failed run
+    still completes, still lands IDLE, and the companion Error emission was attempted.
+    Scoped to the turn_error emit: other emit paths keep their existing guard posture
+    (unchanged by this unit)."""
+    room_id = "room-wef-guard"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            seen: list[tuple[str, str, Any]] = []
+
+            def _hostile(rid: str, et: str, p: Any) -> None:
+                seen.append((rid, et, p))
+                if et == "turn_error":
+                    raise RuntimeError("sink exploded")
+
+            disp.register_emitter(_hostile)
+            await disp.run_turn(room_id)  # must NOT raise despite the hostile Error emit
+            # The companion Error emission was attempted (and its raise swallowed).
+            assert "turn_error" in [et for _, et, _ in seen]
+            # The harness_state(failed) lifecycle frame still went through.
+            failed = [
+                p for _, et, p in seen
+                if et == "harness_state" and p["state"] == "failed"
+            ]
+            assert len(failed) == 1
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+
+        asyncio.run(_run_graph_test(FakeEngine(), BoomAdapter(content=""), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_w_errframe_drained_cancel_emits_neither_failed_nor_error():
+    """W-ERRFRAME negative pin: the GraphDrained cancel path (case-b cooperative drain)
+    emits NEITHER harness_state(failed) NOR an Error frame -- a drain is not a failure."""
+    room_id = "room-wef-drain"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            state = _base_state(room_id=room_id, session_id="session-1", phase="ACTIVE", done=False)
+            task = asyncio.create_task(disp._run_until_complete(room_id, state))
+            await asyncio.sleep(0.05)
+            disp.control_for(room_id).request_drain("cancel")
+            await task
+            states = [p["state"] for _, et, p in events if et == "harness_state"]
+            assert "failed" not in states
+            assert _te(events, room_id) == []
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+
+        asyncio.run(_run_graph_test(FakeEngine(), SlowAdapter(content="Slow turn."), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+# --------------------------------------------------------------------------- #
 # H2b: harness_state gate_resolved/canceled/reaped emissions + idle-cancel silence.
 # gate_resolved rides the control-plane event (payload {"turn_seq": seq}); the bridge
 # emit arm turns it into the room-wide HarnessState frame (bridge tests cover that hop).

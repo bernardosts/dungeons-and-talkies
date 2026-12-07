@@ -3422,6 +3422,66 @@ def test_emit_harness_state_closed_room_does_not_raise(tmp_path) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# W-ERRFRAME: the internal "turn_error" event maps to the frozen Error wire frame,
+# fanned out room-wide like harness_state (live-only, no persistence, no seq).
+# --------------------------------------------------------------------------- #
+
+
+def test_build_event_turn_error():
+    """_build_event maps (turn_error, {message}) to an Error frame carrying the message."""
+    bridge, _, _ = _bridge()
+    msg = bridge._build_event("turn_error", {"message": "turn failed: llm_node: provider down"})
+    assert isinstance(msg, Error)
+    assert msg.message == "turn failed: llm_node: provider down"
+
+
+def test_emit_turn_error_fans_out_room_wide_and_does_not_persist(tmp_path) -> None:
+    """emit("turn_error", ...) pushes the room-wide Error frame to EVERY connection bound
+    to the room and persists NOTHING (harness_state precedent: live-only, no record_event,
+    no seq on the wire -- the frozen Error type carries only {message})."""
+    async def step() -> None:
+        store = JsonlEventStore(tmp_path)
+        bridge, registry, manager = _bridge_with_store(store)
+        rid = _room()
+        manager.create_room(rid, "code")  # consumes seq 1
+        registry.register("c1", None, Role.PLAYER)
+        registry.register("c2", None, Role.DM)
+        registry.bind_connection("c1", rid)
+        registry.bind_connection("c2", rid)
+        bridge._sink.subscribe("c1")
+        bridge._sink.subscribe("c2")
+
+        bridge.emit(rid, "turn_error", {"message": "turn failed: recursion cap exceeded (hard stop)"})
+
+        # Room-wide fan-out: BOTH bound connections received the Error frame.
+        for conn in ("c1", "c2"):
+            frames = bridge._sink.drain(conn)
+            assert len(frames) == 1
+            assert json.loads(frames[0]) == {
+                "type": "error",
+                "message": "turn failed: recursion cap exceeded (hard stop)",
+                "room_id": None,
+            }
+        # LIVE-ONLY: no store event beyond room_created (no record_event call).
+        assert [e.kind for e in store.replay(rid)] == ["room_created"]
+
+    asyncio.run(step())
+
+
+def test_emit_turn_error_unknown_room_does_not_raise() -> None:
+    """A room the manager dropped must NOT crash the emit: the turn_error path never
+    touches record_event, so no RoomNotFoundError can propagate."""
+    async def step() -> None:
+        bridge, registry, sink = _bridge()
+        registry.register("c1", None, Role.PLAYER)
+        sink.subscribe("c1")
+        bridge.emit("no-such-room", "turn_error", {"message": "turn failed: x: y"})
+        assert sink.all_frames() == []
+
+    asyncio.run(step())
+
+
+# --------------------------------------------------------------------------- #
 # H3 (OQ1 robust option): join/resume run-state snapshot, sender-scoped.
 # RUNNING -> one HarnessState(started); PAUSED_AT_GATE -> started + the held
 # pending_approval re-emissions; IDLE/no run -> nothing (frame set unchanged).
