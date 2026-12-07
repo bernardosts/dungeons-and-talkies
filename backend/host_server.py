@@ -253,6 +253,14 @@ def create_app(
         dispatcher = HarnessDispatcher(
             engine_client, app.state.adapter, tiers, app.state.saver, room_manager
         )
+        # E2E-U3 (DEF-4): bind the engine's tool schemas into the dispatcher's live deps so
+        # llm_node can hand them to bind_tools. The engine session is guaranteed alive here (it
+        # was entered above). The getattr guard keeps injected test fakes (which lack the seam)
+        # working; on the built path a failing fetch RE-RAISES -- the engine is already a
+        # boot-kill dependency, and binding empty silently would recreate DEF-4 invisibly.
+        if hasattr(engine_client, "list_tool_schemas"):
+            schemas = await engine_client.list_tool_schemas()
+            dispatcher.register_tools(schemas)
         sink = WirePushSink()
         registry = ConnectionRegistry()
         # U8 / D1: ROOM_CREATE (world.create) and SESSION_START (session.create) need the engine

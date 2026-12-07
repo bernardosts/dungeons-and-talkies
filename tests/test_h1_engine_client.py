@@ -317,3 +317,39 @@ def test_assemble_context_roster_refresh_is_not_inert():
     result = asyncio.run(_amain())
     assert result["roster"] == [ROSTER_ITEM]
     assert result["context"]["roster"] == [ROSTER_ITEM]
+
+
+def test_list_tool_schemas_returns_bind_ready_schemas(tmp_path):
+    """(E2E-U3 / Q6-1) list_tool_schemas passes the FULL MCP tool schemas
+    through in bind-ready dict form: 16 entries, non-empty name/description/
+    parameters, parameters.type == "object", and dice.roll carries
+    `expression` in properties (pins FastMCP's derivation from the flat type
+    hints). The name-only list_tools stays untouched beside it."""
+    async def _amain():
+        async with EngineClient(data_dir=str(tmp_path)) as engine:
+            return await engine.list_tool_schemas()
+
+    schemas = asyncio.run(_amain())
+    assert isinstance(schemas, list)
+    assert len(schemas) == 16
+    assert {s["name"] for s in schemas} == V1_TOOL_NAMES
+    for schema in schemas:
+        assert set(schema.keys()) == {"name", "description", "parameters"}
+        assert schema["name"], "tool name must be non-empty"
+        # NOTE (E2E-U3 deviation): only dice.roll's tool function carries a
+        # docstring today, so FastMCP passes through a non-empty description
+        # ONLY for it; the other 15 engine tools return "". Asserting
+        # non-empty descriptions for ALL tools would require engine-side
+        # docstrings (out of U3's allowed file scope) -- filed as a finding.
+        assert isinstance(schema["description"], str), (
+            f"tool {schema['name']!r} description must be a string"
+        )
+        assert schema["parameters"], f"tool {schema['name']!r} must carry parameters"
+        assert schema["parameters"].get("type") == "object", (
+            f"tool {schema['name']!r} inputSchema must be an object schema"
+        )
+    dice = next(s for s in schemas if s["name"] == "dice.roll")
+    assert dice["description"], "dice.roll must carry its docstring as description"
+    assert "expression" in dice["parameters"].get("properties", {}), (
+        "dice.roll must expose the flat `expression` parameter"
+    )

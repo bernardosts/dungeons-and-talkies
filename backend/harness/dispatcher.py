@@ -50,6 +50,10 @@ class HarnessDispatcher:
             # Emitter sink (set via register_emitter); None until the host bridge wires it. Read live by nodes.
             "emitter": None,
         }
+        # Keep the deps reference: build_graph stores this SAME dict as the
+        # module-global _DEPS the nodes read live, so register_tools/register_emitter
+        # can populate entries after construction (E2E-U3).
+        self._deps = deps
         self._graph = build_graph(deps)
         # Per-room state (all dicts keyed by room_id).
         self._run_state: dict[str, RunState] = {}
@@ -75,6 +79,17 @@ class HarnessDispatcher:
         """
         self._emitter = emitter
         set_emitter(emitter)
+
+    def register_tools(self, tools: list[dict]) -> None:
+        """Bind the engine tool schemas the LLM sees on subsequent passes.
+
+        Mutates the SAME deps dict build_graph registered as the module-global
+        _DEPS (llm_node reads _DEPS["tools"] live at call time), so this can run
+        after __init__ -- the host server calls it during lifespan, once the
+        engine session is alive. Turns started before registration simply bind
+        the empty default (same live-read contract as register_emitter).
+        """
+        self._deps["tools"] = list(tools)
 
     # --------------------------------------------------------------------------- #
     # Primitive accessors (HostRunHandle resolves these through the dispatcher)

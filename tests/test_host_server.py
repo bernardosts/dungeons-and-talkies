@@ -805,3 +805,93 @@ def test_w1_cancel_releases_composed_manager_lock() -> None:
         state = client.app.state
         rid = _w1_active_room_via_bridge(state)
         asyncio.run(_w1_cancel_scenario(state.dispatcher, state.room_mgr, rid, adapter))
+
+
+# --------------------------------------------------------------------------- #
+# E2E-U3 (DEF-4): lifespan populates the dispatcher's tool schemas
+# --------------------------------------------------------------------------- #
+
+
+_U3_SCHEMAS: list[dict] = [
+    {
+        "name": "dice.roll",
+        "description": "Roll a dice expression.",
+        "parameters": {
+            "type": "object",
+            "properties": {"expression": {"type": "string"}},
+            "required": ["expression"],
+        },
+    },
+    {
+        "name": "character.create",
+        "description": "Create a character.",
+        "parameters": {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}, "name": {"type": "string"}},
+            "required": ["session_id", "name"],
+        },
+    },
+]
+
+
+class _SchemaEngine(FakeEngine):
+    """FakeEngine WITH the schema seam: the lifespan must await
+    list_tool_schemas and register the result into the dispatcher's live deps."""
+
+    async def list_tool_schemas(self) -> list[dict]:
+        return [dict(schema) for schema in _U3_SCHEMAS]
+
+
+class _BoomSchemaEngine(FakeEngine):
+    """Engine whose schema fetch fails: the lifespan must RE-RAISE (boot
+    dependency -- never swallow to an empty tool list silently)."""
+
+    async def list_tool_schemas(self) -> list[dict]:
+        raise RuntimeError("schema fetch exploded")
+
+
+def test_u3_lifespan_populates_dispatcher_tools_from_engine() -> None:
+    """(E2E-U3 seam) With an engine exposing list_tool_schemas, the lifespan
+    binds the fetched schemas into the dispatcher's deps BEFORE any turn can
+    run -- proving the DEF-4 fix on the REAL composition path."""
+    app = create_app(
+        engine=_SchemaEngine(),
+        saver=InMemorySaver(),
+        adapter=FakeAdapter(),
+        event_store=_hermetic_store(),
+    )
+    with TestClient(app):
+        tools = app.state.dispatcher._deps["tools"]
+        assert tools == _U3_SCHEMAS, (
+            "the lifespan must populate deps['tools'] from list_tool_schemas"
+        )
+
+
+def test_u3_boot_fails_loudly_when_schema_fetch_fails() -> None:
+    """(E2E-U3 failure mode) A failing list_tool_schemas aborts boot: the
+    engine is already a boot-kill dependency, so binding empty silently would
+    recreate DEF-4 invisibly."""
+    app = create_app(
+        engine=_BoomSchemaEngine(),
+        saver=InMemorySaver(),
+        adapter=FakeAdapter(),
+        event_store=_hermetic_store(),
+    )
+    try:
+        with TestClient(app):
+            raise AssertionError("boot must not succeed with a failing schema fetch")
+    except RuntimeError as exc:
+        assert "schema fetch exploded" in str(exc)
+
+
+def test_u3_engine_without_schema_seam_still_boots() -> None:
+    """(E2E-U3 guard) Injected fakes WITHOUT list_tool_schemas keep booting
+    (getattr guard); deps['tools'] stays the empty default."""
+    app = create_app(
+        engine=FakeEngine(),
+        saver=InMemorySaver(),
+        adapter=FakeAdapter(),
+        event_store=_hermetic_store(),
+    )
+    with TestClient(app):
+        assert app.state.dispatcher._deps["tools"] == []

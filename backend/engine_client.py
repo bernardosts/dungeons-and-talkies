@@ -93,6 +93,28 @@ class EngineClient:
         result = await self._require_session().list_tools()
         return sorted(tool.name for tool in result.tools)
 
+    async def list_tool_schemas(self) -> list[dict]:
+        """Return the engine's full tool schemas in bind-ready dict form.
+
+        Each entry is ``{"name", "description", "parameters"}`` with the MCP
+        ``Tool.inputSchema`` passed through verbatim: FastMCP derives it from
+        the tool's flat Python type hints, so it is already JSON Schema with
+        the flat positional parameters the harness calls tools with (see
+        tool-contract.md). This is the schema source for ``bind_tools``;
+        engine-locked passthrough keeps local copies from drifting. The
+        name-only :meth:`list_tools` stays untouched for callers that just
+        need names.
+        """
+        result = await self._require_session().list_tools()
+        return [
+            {
+                "name": tool.name,
+                "description": tool.description or "",
+                "parameters": tool.inputSchema,
+            }
+            for tool in result.tools
+        ]
+
     async def call_tool(
         self, name: str, arguments: dict | None = None
     ) -> dict:
