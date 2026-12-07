@@ -9,6 +9,7 @@ ASCII only. Modern type syntax. No emoji/arrows/box-drawing anywhere."""
 
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 
@@ -607,3 +608,188 @@ def test_b3u1_restart_rebuilds_rooms_from_event_store() -> None:
         assert room is not None, "manager must rebuild the room from the injected store at boot"
         assert room.room_id == room_id
         assert room.invite_code == "INV1"
+
+
+# --------------------------------------------------------------------------- #
+# W1 regression: ONE manager for dispatcher + bridge (composition-split proof).
+# These tests drive the REAL create_app composition: rooms are created ONLY on
+# app.state.room_mgr (the manager the bridge holds), then app.state.dispatcher
+# must see them. On the split-manager master the dispatcher reaches for the
+# cancel.ROOM_MANAGER singleton instead and every run crashes with
+# RoomNotFoundError before any try block.
+# --------------------------------------------------------------------------- #
+
+
+class _W1RecordingAdapter:
+    """Adapter double recording each run's message lists (shape mirrors
+    tests/test_host_bridge.py _RecordingAdapter, defined locally on purpose: the
+    repo shares only the public FakeSession double across test files). The seeded
+    dm_instruction shows up as a "DM instruction: ..." prompt line."""
+
+    def __init__(self, content: str = "") -> None:
+        self.content = content
+        self.seen_messages: list[list[dict]] = []
+
+    def bind_tools(self, tools: object) -> object:
+        outer = self
+
+        class _Bound:
+            async def invoke(self, messages: list[dict]) -> object:
+                outer.seen_messages.append(messages)
+
+                class _Resp:
+                    pass
+
+                resp = _Resp()
+                resp.content = outer.content
+                resp.tool_calls = []
+                return resp
+
+        return _Bound()
+
+    def _extract_content(self, response: object) -> str:
+        return response.content
+
+
+class _W1BlockingAdapter:
+    """Adapter whose model call parks on an asyncio.Event, keeping a run RUNNING
+    so the cancel test can observe the composed-manager lock lifecycle."""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+        self.seen_messages: list[list[dict]] = []
+
+    def bind_tools(self, tools: object) -> object:
+        outer = self
+
+        class _Bound:
+            async def invoke(self, messages: list[dict]) -> object:
+                outer.seen_messages.append(messages)
+                await outer.release.wait()
+
+                class _Resp:
+                    pass
+
+                resp = _Resp()
+                resp.content = ""
+                resp.tool_calls = []
+                return resp
+
+        return _Bound()
+
+    def _extract_content(self, response: object) -> str:
+        return response.content
+
+
+def _w1_app(adapter: object) -> object:
+    """create_app with all-injected components (hermetic store, no real engine/db)."""
+    return create_app(
+        engine=FakeEngine(),
+        saver=InMemorySaver(),
+        adapter=adapter,
+        event_store=_hermetic_store(),
+    )
+
+
+def _w1_active_room_via_bridge(app_state: object) -> str:
+    """Create room + session through the REAL bridge handlers, so the room exists
+    ONLY on app.state.room_mgr -- the manager create_app composed and handed to
+    the bridge. Returns the room_id."""
+    from backend.wire.messages import RoomCreate, SessionStart
+
+    async def _create() -> str:
+        conn = app_state.registry.register("conn-w1", None, Role.DM)
+        events = await app_state.bridge._on_room_create(
+            RoomCreate(name="DM"), app_state.registry, conn
+        )
+        room_id = events[0].payload["room_id"]
+        await app_state.bridge._on_session_start(
+            SessionStart(room_id=room_id), app_state.registry, conn
+        )
+        return room_id
+
+    return asyncio.run(_create())
+
+
+def test_w1_dispatcher_manager_is_the_composed_room_manager() -> None:
+    """W1 white-box identity: the dispatcher must operate on the SAME
+    RoomSessionManager instance create_app composed onto app.state.room_mgr (and
+    gave to the bridge). Private poke is established style (tests already poke
+    dispatcher._emitter and _decision_waiters)."""
+    with TestClient(_w1_app(FakeAdapter())) as client:
+        assert client.app.state.dispatcher._manager is client.app.state.room_mgr
+
+
+def test_w1_run_turn_on_composed_room_does_not_raise() -> None:
+    """W1 (a) the red->green proof: a room created ONLY on app.state.room_mgr
+    (via the real bridge handler path) must be runnable by
+    app.state.dispatcher.run_turn. On the split-manager master this raises
+    RoomNotFoundError BEFORE any try block -- the crash that made prod RUN_TURN
+    100% dead. Also W1 (c): the composed lock is not held before or after."""
+    adapter = _W1RecordingAdapter(content="The candles gutter out.")
+    with TestClient(_w1_app(adapter)) as client:
+        room_mgr = client.app.state.room_mgr
+        rid = _w1_active_room_via_bridge(client.app.state)
+        assert room_mgr.is_locked(rid) is False
+        asyncio.run(client.app.state.dispatcher.run_turn(rid))
+        assert room_mgr.is_locked(rid) is False
+
+
+def test_w1_steer_on_composed_manager_folds_into_run() -> None:
+    """W1 (b): a pending steer written on app.state.room_mgr folds into the run's
+    dm_instruction (the adapter prompt carries it), and a SECOND run seeds empty
+    (read-and-clear)."""
+    adapter = _W1RecordingAdapter(content="The candles gutter out.")
+    with TestClient(_w1_app(adapter)) as client:
+        state = client.app.state
+        rid = _w1_active_room_via_bridge(state)
+        state.room_mgr.set_pending_steer(rid, "make it spooky")
+        asyncio.run(state.dispatcher.run_turn(rid))
+        assert len(adapter.seen_messages) == 1
+        first_prompt = "\n".join(
+            m.get("content", "") for m in adapter.seen_messages[0]
+        )
+        assert "DM instruction: make it spooky" in first_prompt
+        # Second run: the slot was taken (read-and-clear), so the fold seeds empty.
+        asyncio.run(state.dispatcher.run_turn(rid))
+        assert len(adapter.seen_messages) == 2
+        second_prompt = "\n".join(
+            m.get("content", "") for m in adapter.seen_messages[1]
+        )
+        assert "DM instruction: none" in second_prompt
+
+
+async def _w1_cancel_scenario(dispatcher: object, room_mgr: object, rid: str, adapter: object) -> None:
+    """Drive a run to RUNNING (the adapter parks), assert the composed lock is held
+    during the run (W1 (c) during-run half), cancel, then assert the cancel released
+    the COMPOSED manager lock. W1 RISK 1 proof: with the dispatcher fixed but
+    handle_cancel still releasing on the singleton, end_turn would silently no-op
+    (end_turn does not require the room) and the lock assert below would fail --
+    a stuck-busy room forever."""
+    from backend.harness.cancel import RunState
+
+    loop = asyncio.get_event_loop()
+    task = asyncio.create_task(dispatcher.run_turn(rid))
+    deadline = loop.time() + 2.0
+    while loop.time() < deadline and dispatcher.run_state_for(rid) is not RunState.RUNNING:
+        await asyncio.sleep(0.01)
+    assert dispatcher.run_state_for(rid) is RunState.RUNNING, "run never reached RUNNING"
+    assert room_mgr.is_locked(rid) is True, "lock must be held while the run is in flight"
+    await dispatcher.on_cancel(rid)
+    assert room_mgr.is_locked(rid) is False, (
+        "cancel must release the lock on the COMPOSED manager "
+        "(dispatcher-fix-without-cancel-fix leaks it: handle_cancel would "
+        "end_turn the singleton, which does not know the room)"
+    )
+    adapter.release.set()  # let the parked model call return so the run drains
+    await asyncio.wait_for(task, timeout=5.0)
+
+
+def test_w1_cancel_releases_composed_manager_lock() -> None:
+    """W1 (d): with a run in flight, dispatcher.on_cancel releases the composed
+    manager's lock (would fail under dispatcher-fix-without-cancel-fix)."""
+    adapter = _W1BlockingAdapter()
+    with TestClient(_w1_app(adapter)) as client:
+        state = client.app.state
+        rid = _w1_active_room_via_bridge(state)
+        asyncio.run(_w1_cancel_scenario(state.dispatcher, state.room_mgr, rid, adapter))

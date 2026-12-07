@@ -242,13 +242,18 @@ def create_app(
         # Adapter: injected or default with graceful LLMError fallback.
         app.state.adapter = adapter if adapter is not None else _build_adapter(None)
 
-        # Composition (dispatcher needs the engine, adapter, tiers, and entered saver; bridge needs the
-        # dispatcher, room manager, registry, and sink).
-        dispatcher = HarnessDispatcher(engine_client, app.state.adapter, tiers, app.state.saver)
-        sink = WirePushSink()
+        # Composition (dispatcher needs the engine, adapter, tiers, entered saver, and the room
+        # manager; bridge needs the dispatcher, room manager, registry, and sink).
         # B3-U1: event store for room persistence. Injected (tests) or the production default
         # JsonlEventStore(), which resolves its root from env DNT_EVENT_ROOT or ./dnt-data/rooms/.
+        # W1: the room manager is built BEFORE the dispatcher and passed into BOTH the dispatcher
+        # and the bridge, so exactly ONE manager instance owns room state (locks, steer slot,
+        # event store) for the whole app.
         room_manager = RoomSessionManager(event_store if event_store is not None else JsonlEventStore())
+        dispatcher = HarnessDispatcher(
+            engine_client, app.state.adapter, tiers, app.state.saver, room_manager
+        )
+        sink = WirePushSink()
         registry = ConnectionRegistry()
         # U8 / D1: ROOM_CREATE (world.create) and SESSION_START (session.create) need the engine
         # handle; pass the same client the dispatcher got (injected fake in tests, spawned in prod).

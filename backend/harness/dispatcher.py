@@ -2,7 +2,7 @@
 
 Owns the per-room run state and exposes thin primitive accessors that HostRunHandle resolves.
 Imports stdlib + langgraph + harness primitives (abort, cancel, turn_graph, turn_bookkeeping)
-+ ROOM_MANAGER. ASCII only. Modern type syntax. No emoji/arrows/box-drawing anywhere."""
++ the injected RoomSessionManager. ASCII only. Modern type syntax. No emoji/arrows/box-drawing anywhere."""
 
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ import logging
 from langgraph.errors import GraphDrained, GraphRecursionError
 from langgraph.runtime import RunControl
 
-from backend.harness.cancel import ROOM_MANAGER, RunState, handle_cancel
+from backend.harness.cancel import RunState, handle_cancel
 from backend.harness.host_run_handle import HostRunHandle
 from backend.harness.turn_bookkeeping import TurnBookkeeping, make_turn_bookkeeping
 from backend.harness.turn_graph import Emitter, build_graph, set_emitter
+from backend.room_session import RoomSessionManager
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +30,16 @@ class HarnessDispatcher:
         adapter: object,
         tiers: dict[str, object],
         saver: object,
+        manager: RoomSessionManager,
     ) -> None:
         self._engine = engine
         self._adapter = adapter
         self._tiers = tiers
         self._saver = saver
+        # W1: the composition root (host_server create_app) injects the SAME manager it gives
+        # the bridge, so rooms, locks, steer slots and the event store meet on ONE instance.
+        # Required on purpose: a default would silently reintroduce the split.
+        self._manager = manager
         # Build the graph ONCE and reuse it; one graph drives many turns per room.
         deps: dict[str, object] = {
             "engine": engine,
@@ -108,15 +114,15 @@ class HarnessDispatcher:
     async def run_turn(self, room_id: str) -> None:
         """Run one turn for a room, then any turns queued while it was running.
 
-        Single-invocation invariant via ROOM_MANAGER.begin_turn/end_turn: if the room is
+        Single-invocation invariant via self._manager.begin_turn/end_turn: if the room is
         busy when called, the trigger is queued and this call returns (no drop). Otherwise
         the run holds the lock for the whole turn (including any interrupt/resume cycle),
         then loops to drain the queue. The lock is ALWAYS released in the finally even on
         failure or cancel, so a cancel from another coroutine observes the room released."""
         while True:
-            if not ROOM_MANAGER.begin_turn(room_id):
+            if not self._manager.begin_turn(room_id):
                 # Room busy: do NOT drop the trigger; queue it for when the lock frees.
-                ROOM_MANAGER.enqueue_run_turn(room_id, room_id)
+                self._manager.enqueue_run_turn(room_id, room_id)
                 return
             try:
                 state = self._fresh_state(room_id)
@@ -125,8 +131,8 @@ class HarnessDispatcher:
                 # Every exit (normal, drain, recursion error, exception) closes the gate so a stuck
                 # gate cannot permanently block run_turn for this room (dispatch.py requires no gate).
                 self._emit_gate(room_id, "gate_resolved")
-                ROOM_MANAGER.end_turn(room_id)
-            token = ROOM_MANAGER.pop_queued_run_turn(room_id)
+                self._manager.end_turn(room_id)
+            token = self._manager.pop_queued_run_turn(room_id)
             if token is None:
                 return
 
@@ -197,11 +203,11 @@ class HarnessDispatcher:
 
     def _fresh_state(self, room_id: str) -> dict[str, object]:
         """Seed one turn's initial graph state from the room machine + flushed round lines."""
-        session = ROOM_MANAGER.get_room(room_id)
+        session = self._manager.get_room(room_id)
         # B5-U1: fold a pending DM steer (if any) into this run's dm_instruction.
         # Read-and-clear: the steer reaches the LLM as the instruction of exactly ONE
         # run (it also stays a recent_chat buffer line -- both deliveries intended).
-        pending_steer = ROOM_MANAGER.take_pending_steer(room_id)
+        pending_steer = self._manager.take_pending_steer(room_id)
         return {
             "room_id": room_id,
             "phase": session.phase.value,
@@ -217,7 +223,7 @@ class HarnessDispatcher:
             "narration": [],
             "roster": [],
             "encounter": None,
-            "recent_chat": ROOM_MANAGER.flush_buffer(room_id),
+            "recent_chat": self._manager.flush_buffer(room_id),
             "recent_events": [],
             "dm_instruction": pending_steer if pending_steer is not None else "",
             "dm_decision": None,
@@ -256,8 +262,9 @@ class HarnessDispatcher:
         handle = HostRunHandle(self, room_id)
         # Run the cancel FIRST: it writes __canceled__ (case-a) / drains (case-b) and releases
         # the lock. Only after does resolving the parked waiter resume the loop with the marker
-        # already present in the checkpoint.
-        outcome = await handle_cancel(room_id, handle)
+        # already present in the checkpoint. self._manager is passed explicitly so handle_cancel
+        # releases the lock on the SAME manager run_turn acquired it on (W1 RISK 1).
+        outcome = await handle_cancel(room_id, handle, self._manager)
         future = self._decision_waiters.get(room_id)
         if future is not None and not future.done():
             future.set_result({"action": "decline", "approval_id": None})

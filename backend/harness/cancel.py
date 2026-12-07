@@ -58,12 +58,19 @@ class CancelOutcome:
         self.aborted = aborted
 
 
-# Module-level shared RoomSessionManager singleton so tests can exercise the same
-# release path the host would use (lock release + clearing the in-flight thinking).
+# Module-level shared RoomSessionManager singleton. TRANSITIONAL: it survives only as the
+# fallback default of handle_cancel (test_harness_cancel.py pins its existence and calls
+# handle_cancel two-arg) and as a test fixture. The dispatcher never relies on the default:
+# it passes its injected manager explicitly (W1). Singleton deletion is a separate
+# cleanup unit.
 ROOM_MANAGER = RoomSessionManager()
 
 
-async def handle_cancel(room_id: str, run_handle: RunHandle) -> CancelOutcome:
+async def handle_cancel(
+    room_id: str,
+    run_handle: RunHandle,
+    manager: RoomSessionManager | None = None,
+) -> CancelOutcome:
     """Dispatch a cancel request on a dispatcher-owned RunState.
 
     Two cases must not be conflated:
@@ -77,8 +84,12 @@ async def handle_cancel(room_id: str, run_handle: RunHandle) -> CancelOutcome:
     - IDLE: nothing is active - return a no-op outcome.
 
     On both aborted cases (PAUSED_AT_GATE and RUNNING) the in-flight room lock is released
-    through the shared singleton, and the run's bookkeeping is marked aborted (made non-replayable)
-    as a common post-cancel step. IDLE returns early with no lock release (nothing was locked).
+    through `manager` -- the same RoomSessionManager the run acquired the lock on (the
+    dispatcher passes its injected manager) -- and the run's bookkeeping is marked aborted
+    (made non-replayable) as a common post-cancel step. `manager=None` falls back to the
+    module singleton TRANSITIONALLY (existing two-arg call sites); releasing on a manager
+    that does not know the room would silently no-op and leak the lock (W1 RISK 1).
+    IDLE returns early with no lock release (nothing was locked).
     """
     run_state = run_handle.run_state()
     if run_state is RunState.IDLE:
@@ -108,8 +119,9 @@ async def handle_cancel(room_id: str, run_handle: RunHandle) -> CancelOutcome:
     # eviction hook; cancel is the opposite of completion, so calling it would evict the very
     # aborted seq just recorded and leave the canceled turn replayable.
 
-    # Release the in-flight room lock through the shared singleton.
-    ROOM_MANAGER.end_turn(room_id)
+    # Release the in-flight room lock through the caller's manager (singleton fallback is
+    # transitional; see the handle_cancel docstring).
+    (manager if manager is not None else ROOM_MANAGER).end_turn(room_id)
 
     return CancelOutcome(
         case=run_state,

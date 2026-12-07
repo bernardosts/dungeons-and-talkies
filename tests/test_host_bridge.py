@@ -1031,7 +1031,7 @@ async def test_steer_with_resolved_waiter_is_noop_not_resurrect() -> None:
 
     registry = ConnectionRegistry()
     sink = WirePushSink()
-    disp = HarnessDispatcher(None, _RecordingAdapter(), {}, None)
+    disp = HarnessDispatcher(None, _RecordingAdapter(), {}, None, ROOM_MANAGER)
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code")
     # Mirror the cancel-resolved waiter: done future still parked in the dict.
@@ -1113,7 +1113,7 @@ async def test_steer_then_run_turn_seeds_dm_instruction() -> None:
     )
     assert events == []
     adapter = _RecordingAdapter(content="The candles gutter out.")
-    disp = HarnessDispatcher(None, adapter, {}, None)
+    disp = HarnessDispatcher(None, adapter, {}, None, ROOM_MANAGER)
     try:
         await disp.run_turn(rid)
         assert len(adapter.seen_messages) == 1

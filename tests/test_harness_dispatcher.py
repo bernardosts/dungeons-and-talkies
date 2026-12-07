@@ -220,7 +220,7 @@ def _gate_adapter() -> FakeAdapter:
 async def _run_graph_test(engine: Any, adapter: Any, body: Any) -> None:
     db = os.path.join(tempfile.gettempdir(), f"dnt_disp_{uuid.uuid4().hex}.db")
     async with AsyncSqliteSaver.from_conn_string(db) as saver:
-        disp = HarnessDispatcher(engine, adapter, FakeTiers(), saver)
+        disp = HarnessDispatcher(engine, adapter, FakeTiers(), saver, ROOM_MANAGER)
         await body(disp)
 
 
