@@ -215,10 +215,13 @@ async def _run_resume_flow(
         assert len(interrupts) == 1
         assert deps["engine"].call_log == []  # held, not committed yet
 
+        # NEW-4/A6: echo the GENERATED approval_id (ids are now uuid-unique, so
+        # the old hardcoded "approval-1" no longer matches).
+        held_id = interrupts[0].value["approvals"][0]["approval_id"]
         action = "approve" if approve else "decline"
         await graph.aupdate_state(
             cfg,
-            {"__interrupt__": True, "dm_decision": {"action": action, "approval_id": "approval-1"}},
+            {"__interrupt__": True, "dm_decision": {"action": action, "approval_id": held_id}},
             as_node="await_dm_decision",
         )
         return await graph.ainvoke(None, cfg)
@@ -374,7 +377,10 @@ def test_execute_tools_gated_holds() -> None:
     result = asyncio.run(tg.execute_tools(_base_state(response_tools=[{"name": "character.create", "args": {"session_id": "s", "name": "G"}}])))
     assert result["tool_results"] == []
     assert len(result["pending_approvals"]) == 1
-    assert result["pending_approvals"][0]["approval_id"] == "approval-1"
+    # NEW-4/A6: the id is an opaque unique string (uuid-suffixed), not a
+    # per-pending-set counter value; pin the shape, not the exact number.
+    approval_id = result["pending_approvals"][0]["approval_id"]
+    assert isinstance(approval_id, str) and approval_id.startswith("approval-")
     assert result["pending_approvals"][0]["tier"] == "gated"
     assert engine.call_log == []  # gated call never executed here
 
@@ -961,3 +967,104 @@ def test_no_emitter_registered_is_noop() -> None:
     graph = _build_graph(_deps(FakeEngine(), FakeAdapter(content="silent")))
     result = asyncio.run(graph.ainvoke(_base_state()))
     assert result.get("done") is True
+
+
+# --------------------------------------------------------------------------- #
+# A6 (NEW-4): approval_id uniqueness
+# --------------------------------------------------------------------------- #
+
+
+def _gated_call(name: str = "character.create") -> dict[str, Any]:
+    return {"name": name, "args": {"session_id": "s-1", "name": "Gnome"}}
+
+
+def test_approval_ids_unique_across_consecutive_gates_in_one_turn() -> None:
+    """Two gates in ONE turn (first gate resolved, second opens) get distinct ids.
+
+    NEW-4 regression: ids used to be f"approval-{len(pending)+1}", which restarts
+    at approval-1 for every gate once the pending list empties.
+    """
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    r1 = asyncio.run(tg.execute_tools(_base_state(response_tools=[_gated_call()])))
+    assert len(r1["pending_approvals"]) == 1
+    first_id = r1["pending_approvals"][0]["approval_id"]
+    # First gate resolved (decline clears it); pending is now empty again.
+    resolved = asyncio.run(
+        tg.apply_dm_decision(
+            _base_state(
+                response_tools=[],
+                pending_approvals=r1["pending_approvals"],
+                dm_decision={"action": "decline", "approval_id": first_id},
+            )
+        )
+    )
+    assert resolved["pending_approvals"] == []
+    r2 = asyncio.run(tg.execute_tools(_base_state(response_tools=[_gated_call()])))
+    assert len(r2["pending_approvals"]) == 1
+    second_id = r2["pending_approvals"][0]["approval_id"]
+    assert second_id != first_id, "consecutive gates in one turn must not reuse an approval_id"
+
+
+def test_approval_ids_unique_across_turns() -> None:
+    """Two gates in two turns (_fresh_state seeds pending_approvals: []) get distinct ids."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    turn1 = asyncio.run(tg.execute_tools(_base_state(response_tools=[_gated_call()])))
+    turn2 = asyncio.run(tg.execute_tools(_base_state(response_tools=[_gated_call()])))  # fresh pending list
+    id1 = turn1["pending_approvals"][0]["approval_id"]
+    id2 = turn2["pending_approvals"][0]["approval_id"]
+    assert id1 != id2, "the next turn must not restart the approval id space"
+
+
+def test_approval_ids_unique_within_one_multi_approval_gate() -> None:
+    """Two GATED calls in ONE batch get two distinct ids."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = asyncio.run(
+        tg.execute_tools(_base_state(response_tools=[_gated_call("character.create"), _gated_call("encounter.create")]))
+    )
+    ids = [a["approval_id"] for a in result["pending_approvals"]]
+    assert len(ids) == 2
+    assert ids[0] != ids[1]
+
+
+def test_approval_id_matching_unchanged_with_generated_ids() -> None:
+    """Decision matching is id-exact: approve-by-generated-id resolves only that
+    approval; a stale/foreign id is dropped exactly as before (nothing matches,
+    everything stays pending, nothing executes)."""
+    engine = FakeEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    result = asyncio.run(
+        tg.execute_tools(_base_state(response_tools=[_gated_call("character.create"), _gated_call("encounter.create")]))
+    )
+    first_id = result["pending_approvals"][0]["approval_id"]
+    second_id = result["pending_approvals"][1]["approval_id"]
+
+    # Approve by the SECOND generated id: only that approval resolves and executes.
+    decided = asyncio.run(
+        tg.apply_dm_decision(
+            _base_state(
+                response_tools=[],
+                pending_approvals=result["pending_approvals"],
+                dm_decision={"action": "approve", "approval_id": second_id},
+            )
+        )
+    )
+    assert [a["approval_id"] for a in decided["pending_approvals"]] == [first_id]
+    assert len(decided["tool_results"]) == 1
+    assert decided["tool_results"][0]["tool"] == "encounter.create"
+    assert engine.call_log == [("encounter.create", {"session_id": "s-1", "name": "Gnome"})]
+
+    # Stale/foreign id: dropped, nothing matched, everything stays pending.
+    stale = asyncio.run(
+        tg.apply_dm_decision(
+            _base_state(
+                response_tools=[],
+                pending_approvals=result["pending_approvals"],
+                dm_decision={"action": "approve", "approval_id": "approval-1"},
+            )
+        )
+    )
+    assert [a["approval_id"] for a in stale["pending_approvals"]] == [first_id, second_id]
+    assert stale["tool_results"] == []

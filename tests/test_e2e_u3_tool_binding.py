@@ -361,13 +361,14 @@ def test_gated_tool_leg_end_to_end() -> None:
             approvals = [e for e in events if e[1] == "pending_approval"]
             assert len(approvals) == 1, f"expected one pending_approval, got {events!r}"
             payload = approvals[0][2]
-            assert payload["approval_id"] == "approval-1"
+            # NEW-4/A6: approval ids are uuid-unique, opaque strings; echo the emitted id.
+            assert payload["approval_id"].startswith("approval-")
             assert payload["tool"] == "character.create"
 
             # Held, NOT executed while the gate is open.
             assert engine.call_log == [], "a GATED tool must not execute before approval"
 
-            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": payload["approval_id"]})
             await task
 
             assert adapter.bound_tools == _sanitized(SCHEMAS), "the gated turn must bind the sanitized registered schemas"

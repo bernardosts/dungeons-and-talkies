@@ -291,9 +291,13 @@ def test_gate_hold_and_resume():
     _active_room(room_id)
     try:
         async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
             task = asyncio.create_task(disp.run_turn(room_id))
             assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE)
-            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            # NEW-4/A6: echo the generated uuid approval id from the emitted payload.
+            approval_id = next(p["approval_id"] for _, et, p in events if et == "pending_approval")
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": approval_id})
             await task
             cfg = disp.config_for(room_id)
             st = await disp.graph.ainvoke(None, config=cfg)
@@ -318,9 +322,13 @@ def test_run_state_is_running_during_resumed_run():
     _active_room(room_id)
     try:
         async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
             task = asyncio.create_task(disp.run_turn(room_id))
             assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE)
-            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            # NEW-4/A6: echo the generated uuid approval id from the emitted payload.
+            approval_id = next(p["approval_id"] for _, et, p in events if et == "pending_approval")
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": approval_id})
             # The resumed phase is deliberately slow, so RUNNING is observable mid-resume.
             assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.RUNNING)
             await task  # the run must still complete normally
@@ -421,10 +429,11 @@ def test_gate_open_emits_pending_approval():
             assert len(approvals) == 1
             rid, _et, payload = approvals[0]
             assert rid == room_id
-            assert payload["approval_id"] == "approval-1"
+            # NEW-4/A6: approval ids are uuid-unique, opaque strings; echo the emitted id.
+            assert payload["approval_id"].startswith("approval-")
             assert payload["tool"] == "character.create"
 
-            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": payload["approval_id"]})
             await task
 
         adapter = TwoPhaseAdapter(
@@ -462,7 +471,9 @@ def test_gate_resume_emits_gate_resolved_after_pending_approval():
             assert await _poll_until(lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE)
             assert [e for e in events if e[1] == "pending_approval"]  # gate prompt went out
 
-            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            # NEW-4/A6: echo the generated uuid approval id from the emitted payload.
+            approval_id = next(p["approval_id"] for _, et, p in events if et == "pending_approval")
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": approval_id})
             await task  # run has fully returned; both close points must have fired
 
             kinds = [e[1] for e in events]
@@ -638,6 +649,8 @@ def test_aupdate_state_crash_resets_run_state():
     _active_room(room_id)
     try:
         async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
             task = asyncio.create_task(disp.run_turn(room_id))
             assert await _poll_until(
                 lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
@@ -647,7 +660,13 @@ def test_aupdate_state_crash_resets_run_state():
                 raise RuntimeError("aupdate_state exploded")
 
             disp._graph.aupdate_state = _boom  # type: ignore[method-assign]
-            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            # NEW-4/A6: echo the generated uuid approval id from the emitted payload.
+            approval_id = next(
+                p["approval_id"]
+                for _, et, p in events
+                if et == "pending_approval"
+            )
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": approval_id})
             crashed = False
             try:
                 await task
@@ -671,6 +690,8 @@ def test_park_stays_paused_until_decision():
     _active_room(room_id)
     try:
         async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
             task = asyncio.create_task(disp.run_turn(room_id))
             assert await _poll_until(
                 lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
@@ -680,7 +701,9 @@ def test_park_stays_paused_until_decision():
             for _ in range(10):
                 await asyncio.sleep(0.05)
                 assert disp.run_state_for(room_id) == dispatcher.RunState.PAUSED_AT_GATE
-            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            # NEW-4/A6: echo the generated uuid approval id from the emitted payload.
+            approval_id = next(p["approval_id"] for _, et, p in events if et == "pending_approval")
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": approval_id})
             await task
             assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
             cfg = disp.config_for(room_id)

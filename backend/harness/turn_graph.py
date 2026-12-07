@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import operator
+import uuid
 from collections.abc import Callable, Mapping
 from typing import Annotated, Any, TypedDict
 
@@ -24,6 +25,25 @@ def replace(_prev, new):
 def increment(prev: int, new: int) -> int:
     """Reducer that accumulates an integer delta (turn_count)."""
     return (prev or 0) + (new or 0)
+
+
+def new_approval_id() -> str:
+    """Generate a globally-unique approval_id (NEW-4 / A6).
+
+    The id is an opaque string on the wire (the frontend only echoes it back), so
+    its VALUE pattern carries no contract. Uniqueness is structural: an approval_id
+    identifies ONE held approval, across every gate of every turn, for the lifetime
+    of the process. A per-pending-set counter (the old f"approval-{len+1}")
+    restarted at approval-1 for every gate once the pending list emptied, so a
+    stale decision replayed while the next gate was parked could match the WRONG
+    tool. uuid4 is used (not a process-local counter) because pending_approvals
+    ARE persisted in the LangGraph SQLite checkpoint and the checkpoint DB
+    survives process restarts (host_server.py: DNT_CHECKPOINT_DB): a counter
+    seeded at import could re-issue an id that a resumed pre-restart checkpoint
+    still holds pending. The thread_id counter (dispatcher _turn_seqs) also
+    resets at startup, so stale per-turn checkpoints ARE reachable after restart.
+    """
+    return f"approval-{uuid.uuid4().hex}"
 
 
 # Shared dependencies (engine, adapter, tiers, checkpoint) registered by set_dependencies() and read
@@ -312,7 +332,7 @@ async def execute_tools(state: State) -> State:
         if tier.value >= 2:  # GATED: HOLD for DM approval, do not execute
             pending_approvals.append(
                 {
-                    "approval_id": f"approval-{len(pending_approvals) + 1}",
+                    "approval_id": new_approval_id(),
                     "tool": name,
                     "args": args,
                     "summary": f"{name}: {json.dumps(args, ensure_ascii=True)}",
