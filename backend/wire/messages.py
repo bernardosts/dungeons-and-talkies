@@ -238,6 +238,26 @@ class RoomStatus(_WireMessageBase):
 
 
 @dataclass
+class HarnessState(_WireMessageBase):
+    """harness_state: a live-only run-lifecycle notification (H1 wire contract).
+
+    Same class of fact as :class:`RoomStatus`: a room-wide, live-only typed
+    frame (never persisted, no wire ``seq``, ``room_id`` null on the wire).
+
+    ``state`` is one of ``"started" | "queued" | "gate_resolved" |
+    "complete" | "failed" | "canceled" | "reaped"``. The set is documented
+    here (not enforced on parse): this mirrors how RoomStatus handles its
+    ``status`` set -- presence-only validation, no membership check.
+    ``turn_seq`` is the dispatcher's per-room monotonic turn sequence; the
+    start/complete frames of one run share the same ``turn_seq``.
+    """
+
+    _TYPE = "harness_state"
+    state: str
+    turn_seq: int
+
+
+@dataclass
 class PendingApproval(_WireMessageBase):
     """pending_approval: a pending DM approval request."""
 
@@ -291,6 +311,7 @@ WIRE_SERVER_TYPES = frozenset(
         "narration",
         "event",
         "room_status",
+        "harness_state",
         "pending_approval",
         "error",
         "history",
@@ -321,6 +342,7 @@ _DISPATCH: dict[str, type[WireMessage]] = {
     "narration": Narration,
     "event": Event,
     "room_status": RoomStatus,
+    "harness_state": HarnessState,
     "pending_approval": PendingApproval,
     "error": Error,
     "history": History,
@@ -440,6 +462,12 @@ def from_json(raw: str) -> WireMessage:
         raise WireValidationError("event requires non-null 'seq', 'kind' and 'payload'")
     if cls is RoomStatus and (parsed.get("status") is None):
         raise WireValidationError("room_status requires a non-null 'status'")
+    if cls is HarnessState and (
+        parsed.get("state") is None or parsed.get("turn_seq") is None
+    ):
+        raise WireValidationError(
+            "harness_state requires non-null 'state' and 'turn_seq'"
+        )
     if cls is PendingApproval and (
         parsed.get("approval_id") is None
         or parsed.get("tool") is None

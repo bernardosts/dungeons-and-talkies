@@ -34,10 +34,11 @@ from backend.wire import (
 
 # SessionStart (U4) is not yet re-exported from the backend.wire package
 # (the package __init__ is out of U4's touch scope), so it is imported from
-# the defining module directly. RoomClose (B6-U2) is imported the same way.
-from backend.wire.messages import RoomClose, SessionStart
+# the defining module directly. RoomClose (B6-U2) and HarnessState (H1) are
+# imported the same way (the package __init__ is out of this unit's scope).
+from backend.wire.messages import HarnessState, RoomClose, SessionStart
 
-# The 18 message types: 12 client + 6 server.
+# The 19 message types: 12 client + 7 server.
 TYPES = [
     ("room.create", RoomCreate),
     ("room.join", RoomJoin),
@@ -54,6 +55,7 @@ TYPES = [
     ("narration", Narration),
     ("event", Event),
     ("room_status", RoomStatus),
+    ("harness_state", HarnessState),
     ("pending_approval", PendingApproval),
     ("error", Error),
     ("history", History),
@@ -82,14 +84,15 @@ TYPE_FIELDS = {
     "narration": {"text": "hi"},
     "event": {"seq": 1, "kind": "state", "payload": {"x": 1}},
     "room_status": {"status": "open"},
+    "harness_state": {"state": "started", "turn_seq": 3},
     "pending_approval": {"approval_id": "a1", "tool": "dice.roll", "summary": "roll"},
     "error": {"message": "boom"},
     "history": {"narration": ["n1"], "roster": {"a": 1}, "encounter": {"b": 1}},
 }
 
 
-def test_round_trip_for_all_18_types():
-    """from_json(msg.to_json()) == msg for every one of the 18 types."""
+def test_round_trip_for_all_types():
+    """from_json(msg.to_json()) == msg for every one of the 19 types."""
     for type_, cls in TYPES:
         msg = cls(**TYPE_FIELDS[type_])
         assert from_json(msg.to_json()) == msg
@@ -126,8 +129,8 @@ def test_approval_omits_and_includes_edits():
     assert data_with_edits["edits"] == {"e": 1}
 
 
-def test_from_json_maps_each_of_18_types_to_correct_dataclass():
-    """18 assertions: each known type string maps to its dataclass."""
+def test_from_json_maps_each_type_to_correct_dataclass():
+    """Each known type string maps to its dataclass (19 assertions)."""
     for type_, cls in TYPES:
         raw = {"type": type_, "room_id": "r1", **TYPE_FIELDS[type_]}
         # room.create is the bootstrap message and must NOT carry a room_id.
@@ -182,8 +185,8 @@ def test_deterministic_room_create_string():
 def test_all_types_cover_and_disjoint():
     assert ALL_TYPES == WIRE_CLIENT_TYPES | WIRE_SERVER_TYPES
     assert len(WIRE_CLIENT_TYPES) == 12
-    assert len(WIRE_SERVER_TYPES) == 6
-    assert len(ALL_TYPES) == 18
+    assert len(WIRE_SERVER_TYPES) == 7
+    assert len(ALL_TYPES) == 19
     assert WIRE_CLIENT_TYPES.isdisjoint(WIRE_SERVER_TYPES)
 
 
@@ -214,6 +217,54 @@ def test_session_start_round_trip_through_dispatch_path():
     assert msg == SessionStart(room_id="r1", title="Hook")
 
 
+# HarnessState (H1): live-only server lifecycle frame, same class of fact as
+# room_status (live-only, never persisted, room_id null on the wire).
+
+HARNESS_STATES = (
+    "started",
+    "queued",
+    "gate_resolved",
+    "complete",
+    "failed",
+    "canceled",
+    "reaped",
+)
+
+
+def test_harness_state_round_trip_through_dispatch_path():
+    """Serialize a HarnessState -> _DISPATCH resolves it -> from_json yields
+    the same dataclass. Proves harness_state is a recognized server type on
+    the same parse path every wire test uses."""
+    from backend.wire.messages import _DISPATCH
+
+    assert _DISPATCH["harness_state"] is HarnessState
+    assert "harness_state" in WIRE_SERVER_TYPES
+    frame = HarnessState(state="started", turn_seq=7).to_json()
+    data = json.loads(frame)
+    assert data["type"] == "harness_state"
+    assert data["state"] == "started"
+    assert data["turn_seq"] == 7
+    assert data["room_id"] is None
+    msg = from_json(frame)
+    assert isinstance(msg, HarnessState)
+    assert msg == HarnessState(state="started", turn_seq=7)
+
+
+def test_harness_state_round_trips_for_every_state():
+    """Serialize -> parse -> equal for every documented state value."""
+    for state in HARNESS_STATES:
+        msg = HarnessState(state=state, turn_seq=1)
+        assert from_json(msg.to_json()) == msg
+
+
+def test_harness_state_accepts_undocumented_state_value():
+    """Consistency with RoomStatus: the state set is documented, not enforced
+    on parse (RoomStatus.status membership is likewise unenforced)."""
+    msg = from_json('{"type":"harness_state","state":"future","turn_seq":1}')
+    assert isinstance(msg, HarnessState)
+    assert msg.state == "future"
+
+
 def test_unknown_message_type_is_unknown_message_type():
     """UnknownMessageType subclasses WireValidationError."""
     assert issubclass(UnknownMessageType, WireValidationError)
@@ -239,6 +290,9 @@ def test_missing_required_payload_fields_raise():
         '{"type":"event","seq":1,"kind":"state"}',
         '{"type":"event","kind":"state","payload":{}}',
         '{"type":"room_status"}',
+        '{"type":"harness_state"}',
+        '{"type":"harness_state","state":"started"}',
+        '{"type":"harness_state","turn_seq":3}',
         '{"type":"pending_approval","tool":"t"}',
         '{"type":"error"}',
         '{"type":"history","roster":{},"encounter":{}}',
