@@ -168,68 +168,83 @@ class HarnessDispatcher:
         self._controls[room_id] = control
         self._run_state[room_id] = RunState.RUNNING
         state: dict[str, object] | None = initial_state
-        while True:
-            task = asyncio.create_task(
-                self._graph.ainvoke(state, config=self._configs[room_id], control=control)
-            )
-            try:
-                state = await task
-            except GraphDrained:
-                # Cooperative drain (cancel case-b): run stops at a super-step boundary.
-                self._run_state[room_id] = RunState.IDLE
-                return
-            except GraphRecursionError:
-                # Hard stop: max_iterations exceeded (request-lifecycle.md:502-504). Make the
-                # stop OBSERVABLE (E2E-U4): record the error, narrate ONE controlled closing
-                # line, then end the turn cleanly. The emit is GUARDED like llm_node's bridge
-                # (turn_graph.py): a closed/unknown room must not crash the hard stop itself.
-                logger.error("room %s: turn hit the recursion cap; hard stop", room_id)
+        try:
+            while True:
+                task = asyncio.create_task(
+                    self._graph.ainvoke(state, config=self._configs[room_id], control=control)
+                )
                 try:
-                    if self._emitter is not None:
-                        self._emitter(room_id, "narration", {"text": HARD_STOP_TEXT})
-                except Exception:  # noqa: BLE001, S110  # a closed/unknown room must NOT crash the hard stop
-                    pass
+                    state = await task
+                except GraphDrained:
+                    # Cooperative drain (cancel case-b): run stops at a super-step boundary.
+                    self._run_state[room_id] = RunState.IDLE
+                    return
+                except GraphRecursionError:
+                    # Hard stop: max_iterations exceeded (request-lifecycle.md:502-504). Make the
+                    # stop OBSERVABLE (E2E-U4): record the error, narrate ONE controlled closing
+                    # line, then end the turn cleanly. The emit is GUARDED like llm_node's bridge
+                    # (turn_graph.py): a closed/unknown room must not crash the hard stop itself.
+                    logger.error("room %s: turn hit the recursion cap; hard stop", room_id)
+                    try:
+                        if self._emitter is not None:
+                            self._emitter(room_id, "narration", {"text": HARD_STOP_TEXT})
+                    except Exception:  # noqa: BLE001, S110  # a closed/unknown room must NOT crash the hard stop
+                        pass
+                    self._run_state[room_id] = RunState.IDLE
+                    return
+                interrupts = state.get("__interrupt__") or []  # interrupt-HELD pattern (no raise)
+                if not interrupts:
+                    self._run_state[room_id] = RunState.IDLE
+                    return  # published / done
+                # Gate open: the DM must decide. Emit one pending_approval per held approval so the DM sees the
+                # request promptly, before we park and wait for the decision (interrupt stays HELD).
+                if self._emitter is not None:
+                    for _intr in interrupts:
+                        payload = getattr(_intr, "value", _intr)
+                        approvals = payload.get("approvals") if isinstance(payload, dict) else None
+                        if approvals:
+                            for approval in approvals:
+                                self._emitter(
+                                    room_id,
+                                    "pending_approval",
+                                    {
+                                        "approval_id": approval.get("approval_id"),
+                                        "tool": approval.get("tool"),
+                                        "summary": approval.get("summary"),
+                                    },
+                                )
+                # Gate open: interrupt is HELD; park and wait for the DM decision (reaped on timeout).
+                self._run_state[room_id] = RunState.PAUSED_AT_GATE
+                decision = await self._wait_for_decision(room_id)
+                # The pause is resolved (DM approval, cancel, or reaper auto-decline). Close the gate
+                # BEFORE resuming so a following run_turn routes instead of being rejected.
+                self._emit_gate(room_id, "gate_resolved")
+                # The decision just resolved: the run is RESUMING and is RUNNING again. Without
+                # this reset run_state stays stale at PAUSED_AT_GATE for the whole resumed run,
+                # which makes _on_steer wrongly refuse steers and handle_cancel take the wrong
+                # (mark_canceled instead of drain) branch.
+                self._run_state[room_id] = RunState.RUNNING
+                await self._graph.aupdate_state(
+                    self._configs[room_id],
+                    {"__interrupt__": True, "dm_decision": decision},
+                    as_node="await_dm_decision",
+                )
+                state = None
+                # Loop resumes: ainvoke(None, config, control=control) continues at apply_dm_decision.
+
+        finally:
+            # A5 (triage item 13): abnormal-exit run_state guard. Every NORMAL exit
+            # inside the loop sets IDLE before returning; the ONLY way to leave this
+            # frame with a non-IDLE state is an exception escaping the loop (e.g.
+            # _wait_for_decision or aupdate_state raising, or a non-drain/non-recursion
+            # error from ainvoke), which would strand _run_state at PAUSED_AT_GATE or
+            # RUNNING -- the stale-state failure the resume comment describes
+            # (handle_cancel takes the wrong branch on a dead run). This cannot touch a
+            # parked run: parking is an AWAIT inside the loop (the frame has not exited),
+            # so a parked run keeps PAUSED_AT_GATE while the gate is open. Gate closing
+            # stays in run_turn's finally (this fixes the STATE only, no double-close).
+            if self._run_state.get(room_id) is not RunState.IDLE:
                 self._run_state[room_id] = RunState.IDLE
-                return
-            interrupts = state.get("__interrupt__") or []  # interrupt-HELD pattern (no raise)
-            if not interrupts:
-                self._run_state[room_id] = RunState.IDLE
-                return  # published / done
-            # Gate open: the DM must decide. Emit one pending_approval per held approval so the DM sees the
-            # request promptly, before we park and wait for the decision (interrupt stays HELD).
-            if self._emitter is not None:
-                for _intr in interrupts:
-                    payload = getattr(_intr, "value", _intr)
-                    approvals = payload.get("approvals") if isinstance(payload, dict) else None
-                    if approvals:
-                        for approval in approvals:
-                            self._emitter(
-                                room_id,
-                                "pending_approval",
-                                {
-                                    "approval_id": approval.get("approval_id"),
-                                    "tool": approval.get("tool"),
-                                    "summary": approval.get("summary"),
-                                },
-                            )
-            # Gate open: interrupt is HELD; park and wait for the DM decision (reaped on timeout).
-            self._run_state[room_id] = RunState.PAUSED_AT_GATE
-            decision = await self._wait_for_decision(room_id)
-            # The pause is resolved (DM approval, cancel, or reaper auto-decline). Close the gate
-            # BEFORE resuming so a following run_turn routes instead of being rejected.
-            self._emit_gate(room_id, "gate_resolved")
-            # The decision just resolved: the run is RESUMING and is RUNNING again. Without
-            # this reset run_state stays stale at PAUSED_AT_GATE for the whole resumed run,
-            # which makes _on_steer wrongly refuse steers and handle_cancel take the wrong
-            # (mark_canceled instead of drain) branch.
-            self._run_state[room_id] = RunState.RUNNING
-            await self._graph.aupdate_state(
-                self._configs[room_id],
-                {"__interrupt__": True, "dm_decision": decision},
-                as_node="await_dm_decision",
-            )
-            state = None
-            # Loop resumes: ainvoke(None, config, control=control) continues at apply_dm_decision.
 
     def _fresh_state(self, room_id: str) -> dict[str, object]:
         """Seed one turn's initial graph state from the room machine + flushed round lines."""

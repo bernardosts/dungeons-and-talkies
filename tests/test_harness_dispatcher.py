@@ -575,3 +575,118 @@ def test_run_turn_finally_emits_gate_resolved_without_gate():
         )
     finally:
         ROOM_MANAGER.close_room(room_id)
+
+
+# --------------------------------------------------------------------------- #
+# A5 regression (triage item 13): _run_until_complete must not strand
+# _run_state at PAUSED_AT_GATE (or RUNNING) when an exception escapes the loop.
+# --------------------------------------------------------------------------- #
+
+
+def test_wait_for_decision_crash_resets_run_state():
+    """(A5) If _wait_for_decision raises while the run is parked, the exception still
+    escapes run_turn, but the finally inside _run_until_complete must reset the stale
+    PAUSED_AT_GATE to IDLE. Without the reset, handle_cancel takes the
+    mark_canceled branch on a dead run instead of the IDLE no-op branch, and the room
+    state leaks as 'parked' forever. RED before the try/finally lands."""
+    room_id = "room-crash-wait"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+
+            async def _boom(_room_id: str) -> dict[str, Any]:
+                # Yield first so the PAUSED_AT_GATE park is observable to the poll
+                # (a raise with no await point never lets the scheduler interleave).
+                await asyncio.sleep(0.01)
+                raise RuntimeError("wait_for_decision exploded")
+
+            disp._wait_for_decision = _boom  # type: ignore[method-assign]
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            crashed = False
+            try:
+                await task
+            except RuntimeError:
+                crashed = True  # the exception must STILL escape (fix resets state, not raises)
+            assert crashed
+            # The dust settles: no leaked PAUSED_AT_GATE after an abnormal exit.
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+            # run_turn's finally still closed the gate and released the lock.
+            assert any(e[1] == "gate_resolved" for e in events)
+            assert ROOM_MANAGER.is_thinking(room_id) is False
+            # Cancel-after-crash takes the IDLE branch: no-op, nothing aborted.
+            outcome = await disp.on_cancel(room_id)
+            assert outcome.case is dispatcher.RunState.IDLE
+            assert outcome.aborted is False
+            assert outcome.lock_released is False
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_aupdate_state_crash_resets_run_state():
+    """(A5) Same class of defect on the resume side: if aupdate_state raises after the
+    decision resolved, the run strands at RUNNING (a live-drain state on a dead run:
+    handle_cancel would 'drain' a corpse). The finally must reset to IDLE as well.
+    RED before the try/finally lands."""
+    room_id = "room-crash-aupdate"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+
+            async def _boom(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("aupdate_state exploded")
+
+            disp._graph.aupdate_state = _boom  # type: ignore[method-assign]
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            crashed = False
+            try:
+                await task
+            except RuntimeError:
+                crashed = True
+            assert crashed
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+            assert ROOM_MANAGER.is_thinking(room_id) is False
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_park_stays_paused_until_decision():
+    """(A5 over-correction guard) The crash reset must only fire on FRAME EXIT. A parked
+    run is an AWAIT inside the loop, not an exit: while the gate is open the state must
+    STAY PAUSED_AT_GATE (cancel case-a semantics depend on it), and the normal
+    decision-resumed run still ends IDLE/done."""
+    room_id = "room-park-stable"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            # Hold the gate open across several scheduler turns: a finally that reset on
+            # park (not exit) would flip this to IDLE within milliseconds.
+            for _ in range(10):
+                await asyncio.sleep(0.05)
+                assert disp.run_state_for(room_id) == dispatcher.RunState.PAUSED_AT_GATE
+            disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
+            await task
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+            cfg = disp.config_for(room_id)
+            st = await disp.graph.ainvoke(None, config=cfg)
+            assert st.get("done") is True
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
