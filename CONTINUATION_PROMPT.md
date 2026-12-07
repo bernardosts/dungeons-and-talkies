@@ -440,13 +440,13 @@ B3 coordinator decisions (recorded for future units):
 
 **Strategy: BACKEND-FIRST (locked -- see the Strategy decision under Architecture above).** The
 backend DoD is achieved: B1-B7 + the integration pass are merged, and the wire-freeze sweep is
-DONE on `feature/wf-scoping` (pending merge -- see below). The next work surface is the FIRST
+DONE and merged (fast-forward `7a65bfb..410c78e` -- see below). The next work surface is the FIRST
 FRONTEND SLICE against the frozen-candidate wire contract.
 
 **HB3-1..HB3-6 + HB3-8 + HB3-9 + HB3-10 + S1, B1 (U1-U8), B2, B3 (U1-U3), and B4 (U1-U3) are DONE and merged.**
 Preflight **P1-P5 are ALL FIXED**. The wire-freeze sweep (S1-S4 scoping, A1-A6, harness_state
-H1-H4 + docs, SSE 409, Error frame, seq.py deletion) is DONE on branch `feature/wf-scoping` at
-`2fabda2`, NOT yet merged to `master`.
+H1-H4 + docs, SSE 409, Error frame, seq.py deletion) is DONE and merged (fast-forward
+`7a65bfb..410c78e`, branch deleted).
 
 ### B4 history snapshot -- DONE (2026-07-29)
 
@@ -556,11 +556,10 @@ Reviewer flags (non-blocking): `EngineClient` still lacks `encounter_get` (encou
 write-only/absent); engine `character.list` scan covers npcs/ only with world_id (pre-existing call
 shape -- verify PC coverage when the frontend needs it); mid-fanout sink failure = partial delivery.
 
-**Next immediate step:** the wire-freeze sweep is **DONE on `feature/wf-scoping`** (`2fabda2`,
-693-test baseline, pending fast-forward merge to `master`) -- see the "Wire-freeze sweep -- DONE"
-section below. Then: (1) merge `feature/wf-scoping` -> `master` (fast-forward) and delete the
-branch; (2) the FIRST FRONTEND SLICE is the next work surface -- the wire contract is now a
-frozen candidate (harness_state + Error frame + SSE 409 all landed); (3) work the OPEN carry items
+**Next immediate step:** the wire-freeze sweep is **DONE and merged** (`410c78e`,
+693-test baseline) -- see the "Wire-freeze sweep -- DONE" section below. Then: (1) the FIRST
+FRONTEND SLICE is the next work surface -- the wire contract is now a
+frozen candidate (harness_state + Error frame + SSE 409 all landed); (2) work the OPEN carry items
 in the carry-list section. Environment: `.venv/bin/python` (693-test baseline),
 `.venv/bin/ruff`, ASCII-only hard, co-author convention per
 AGENTS.md (final `-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)"`, no `--trailer`, `</dev/null>`).
@@ -597,11 +596,11 @@ a dedicated run (gated `world.create` + `session.create` approved via wire -> ex
 names, `gated: true`, narration references the world). Full chain proven live: sanitized bind ->
 model tool_calls -> resolve -> real `dice.roll` result -> `tool_results` -> narration quoting the roll.
 
-### Wire-freeze sweep -- DONE on feature/wf-scoping (2026-07-30, pending merge)
+### Wire-freeze sweep -- DONE and merged (2026-07-30)
 
-Branch `feature/wf-scoping` at `2fabda2` (18 commits from `a5c9b35`), NOT yet merged to `master`
-(master at `7a65bfb`). Fast-forward merge + branch deletion is the next step, then the first
-frontend slice. Full suite **693 passed** (was 646). Every unit went through brief -> implement ->
+Branch `feature/wf-scoping` (18 commits from `a5c9b35`) fast-forward merged to `master`
+at `410c78e`, branch deleted. Full suite **693 passed** (was 646). Every unit went through
+brief -> implement ->
 independent adversarial review -> commit. Review artifacts under `/tmp` are ephemeral -- the
 triage verdicts and rulings are recorded INLINE so they survive.
 
@@ -726,10 +725,10 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `2fabda2` (wire: delete the dead EventSequence module and its
-  stale README entry) -- branch `feature/wf-scoping` (18 commits from `a5c9b35`: `a5c9b35`,
+- Latest commit at time of handoff: `410c78e` (docs: record the wire-freeze sweep in the
+  continuation artifact) on `master` -- `feature/wf-scoping` (18 commits from `a5c9b35`: `a5c9b35`,
   `b065355`, `30451a0`, `04128e8`, `7ff026b`, `950ec4f`, `ad93a99`, `64c0e19`, `bc87d63`,
   `73f9189`, `2703c2d`, `e290c23`, `74e20b5`, `e41a85a`, `f774e22`, `e8d80ff`, `9f334ad`,
-  `2fabda2`), PENDING fast-forward merge to `master` (master at `7a65bfb`).
+  `2fabda2`, `410c78e`) was fast-forward merged and deleted.
   Test baseline: **693 passed**. `master` is ahead of `origin/master` (NOT pushed, by design).
   Working tree clean except this CONTINUATION_PROMPT.md update.
