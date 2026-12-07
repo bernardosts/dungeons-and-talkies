@@ -57,9 +57,19 @@ class FakeBoundModel:
         self._adapter = adapter
 
     def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+        # Recording seam (E2E-U4 Q6.1): capture the messages of every invoke on the
+        # adapter so tests can inspect what each LLM pass actually saw. The adapter
+        # lives longer than any one bound model (bind_tools returns a fresh model per
+        # pass), so the record lives there. Additive: defaults keep every existing
+        # test's behavior untouched.
+        self._adapter.calls.append([dict(message) for message in messages])
+        self._adapter._invoke_count += 1
         if self._adapter.raise_on_invoke:
             raise RuntimeError("model boom")
-        return FakeResponse(content=self._adapter.content, tool_calls=self._adapter.tool_calls)
+        tool_calls = self._adapter.tool_calls
+        if self._adapter.once and self._adapter._invoke_count > 1:
+            tool_calls = []  # stateful double: tool_call once, narration-only after
+        return FakeResponse(content=self._adapter.content, tool_calls=tool_calls)
 
     async def ainvoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
         return self.invoke(messages)
@@ -73,10 +83,18 @@ class FakeAdapter:
         content: str = "",
         tool_calls: list[dict[str, Any]] | None = None,
         raise_on_invoke: bool = False,
+        once: bool = False,
     ) -> None:
         self.content = content
         self.tool_calls = list(tool_calls) if tool_calls is not None else []
         self.raise_on_invoke = raise_on_invoke
+        # Recording seam (E2E-U4 Q6.1): messages captured per invoke (the re-break
+        # detector -- the suite was blind to the messages argument before).
+        self.calls: list[list[dict[str, Any]]] = []
+        self._invoke_count = 0
+        # once=True makes this adapter a stateful double: the tool_calls fire on the
+        # FIRST invoke only; every later invoke is narration-only (closes the loop).
+        self.once = once
 
     def bind_tools(self, tools: list[Any]) -> FakeBoundModel:
         return FakeBoundModel(self)
@@ -788,6 +806,126 @@ def test_graph_level_error_path_survives_raising_emitter() -> None:
     assert result["done"] is True
     turn_complete = [ev for ev in calls if ev[1] == "event" and ev[2] == {"kind": "turn_complete"}]
     assert len(turn_complete) == 1
+
+
+def test_two_pass_tool_loop_closes() -> None:
+    """THE E2E-U4 regression: tool results reach the SECOND LLM pass and the loop closes.
+
+    A stateful double returns a dice.roll tool_call on the first invoke and is
+    narration-only after. Through the real compiled graph (ainvoke): the turn must
+    complete (done True), the engine sees exactly ONE flat call, and the pass-2
+    captured messages must contain a user message carrying the tool name and the
+    structured result (json fragment) -- DEF-5 was that pass 2 saw the identical
+    context and could not narrate consequences.
+    """
+    engine = FakeEngine()
+    adapter = FakeAdapter(
+        content="A 17 -- the gate shudders open.",
+        tool_calls=[{"name": "dice.roll", "args": {"expression": "2d6"}, "id": "c1", "type": "tool_call"}],
+        once=True,
+    )
+    graph = _build_graph(_deps(engine, adapter))
+    result = asyncio.run(graph.ainvoke(_base_state()))
+
+    assert result["done"] is True
+    assert engine.call_log == [("dice.roll", {"expression": "2d6"})]  # exactly one flat call
+    assert len(adapter.calls) == 2  # pass 1 (tool_call) + pass 2 (narration)
+
+    # Pass 2 (THE regression): a user message carries the tool name AND the result payload.
+    pass2_users = [m for m in adapter.calls[1] if m["role"] == "user"]
+    assert any(
+        m["content"].count("dice.roll") >= 1
+        and '"success": true' in m["content"]
+        and '"expression": "2d6"' in m["content"]
+        for m in pass2_users
+    ), f"pass-2 messages lack the tool result: {pass2_users}"
+
+    # Pass 1: no tool results yet -- rendered as "none" (pass-1 shape unchanged).
+    pass1_tool_line = [m for m in adapter.calls[0] if "Tool results this turn" in m["content"]]
+    assert pass1_tool_line and pass1_tool_line[0]["content"].endswith("none")
+
+
+def test_pass1_messages_render_tool_results_none() -> None:
+    """Pass-1 shape pin (E2E-U4 Q6.3): with no tool results yet, the third user message
+    renders the empty tool_results as "none" -- the no-tools path keeps its original shape
+    (exactly three user messages; the tools-free turn reads identically to before E2E-U4)."""
+    engine = FakeEngine()
+    adapter = FakeAdapter(content="The torch flickers.")
+    graph = _build_graph(_deps(engine, adapter))
+    result = asyncio.run(graph.ainvoke(_base_state()))
+
+    assert result["done"] is True
+    assert len(adapter.calls) == 1
+    users = [m for m in adapter.calls[0] if m["role"] == "user"]
+    assert len(users) == 3  # objective/roster/encounter + chat/events/summary + tool results
+    tool_line = users[-1]["content"]
+    assert tool_line.startswith("Tool results this turn (0 entries): ")
+    assert tool_line.endswith("none")
+    assert engine.call_log == []
+
+
+def test_gated_approve_result_reaches_post_resume_pass() -> None:
+    """Gated approve leg (E2E-U4 Q6.4): the SAME fix point feeds approved results back.
+
+    Drive the hold + resume flow with the recording one-shot adapter: pass 1 holds the
+    gated character.create; the DM approves; apply_dm_decision commits it; the final
+    post-resume llm_node call must see the gated result (tool name + structured payload,
+    gated: true) in its rebuilt context messages, and the turn then completes. (LangGraph
+    replays the pre-gate super-step on resume, so there may be an extra replayed call
+    carrying the OLD context; the assertion pins the LAST call, the one after the
+    decision was applied.)
+    """
+    cfg = {"configurable": {"thread_id": "e2e-u4-gated-leg"}}
+    engine = FakeEngine()
+    adapter = FakeAdapter(
+        content="spell",
+        tool_calls=[{"name": "character.create", "args": {"session_id": "s-1", "name": "Gnome"}}],
+        once=True,
+    )
+    resumed = asyncio.run(_run_resume_flow(_deps(engine, adapter), cfg, approve=True))
+
+    assert resumed["done"] is True  # narration-only pass after the decision closed the loop
+    assert engine.call_log == [("character.create", {"session_id": "s-1", "name": "Gnome"})]
+    assert len(adapter.calls) >= 2  # pre-gate pass + post-resume pass(es)
+
+    post_resume_users = [m for m in adapter.calls[-1] if m["role"] == "user"]
+    assert any(
+        "character.create" in m["content"]
+        and '"success": true' in m["content"]
+        and '"gated": true' in m["content"]
+        for m in post_resume_users
+    ), f"post-resume messages lack the gated result: {post_resume_users}"
+
+
+def test_fresh_state_seeds_empty_tool_results() -> None:
+    """Scoping pin (E2E-U4 Q6.6): _fresh_state() seeds tool_results == [] at run start, so
+    the operator.add accumulator is per-RUN and nothing leaks across turns (the context
+    tail rendered to the LLM can only ever hold THIS turn's results)."""
+    from types import SimpleNamespace
+
+    from backend.harness.dispatcher import HarnessDispatcher
+
+    class _StubManager:
+        """Minimal manager stub: _fresh_state reads room/steer/buffer only."""
+
+        def get_room(self, room_id: str) -> object:
+            return SimpleNamespace(
+                phase=SimpleNamespace(value="ACTIVE"),
+                session_id="session-1",
+                world_id="world-1",
+            )
+
+        def take_pending_steer(self, room_id: str) -> None:
+            return None
+
+        def flush_buffer(self, room_id: str) -> list[dict[str, Any]]:
+            return []
+
+    disp = HarnessDispatcher(
+        engine=None, adapter=None, tiers=None, saver=None, manager=_StubManager()  # type: ignore[arg-type]
+    )
+    state = disp._fresh_state("room-1")
+    assert state["tool_results"] == []
 
 
 def test_no_emitter_registered_is_noop() -> None:

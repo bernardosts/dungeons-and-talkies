@@ -89,6 +89,11 @@ def assemble_context(state: State) -> State:
     Idempotent; safe to run before every LLM call. If session_id is set, roster and encounter
     are refreshed from the engine. If any engine call raises, the error is recorded in the
     result's "error" key and the seeded roster/encounter are kept (never crash).
+
+    Tool-results feedback (E2E-U4): context carries the per-turn tool_results TAIL (last 10)
+    so the next LLM pass sees the structured consequences of its own tool calls (the loop's
+    feedback leg). The tail is bounded ON PURPOSE -- the recursion cap makes >10 results per
+    turn pathological; do not "fix" it by removing the slice without a token-cost analysis.
     """
     seeded_roster = state.get("roster") or []
     seeded_encounter = state.get("encounter")
@@ -100,6 +105,7 @@ def assemble_context(state: State) -> State:
         "recent_events": list(state.get("recent_events") or [])[-20:],
         "roster": seeded_roster,
         "encounter": seeded_encounter,
+        "tool_results": list(state.get("tool_results") or [])[-10:],
     }
 
     session_id = state.get("session_id")
@@ -136,7 +142,14 @@ SYSTEM_PROMPT = (
 
 
 def _build_context_messages(context: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Build concise user messages from the assembled context payload (never the raw full history)."""
+    """Build concise user messages from the assembled context payload (never the raw full history).
+
+    Three user messages: objective/roster/encounter, then chat/events/summary, then the
+    per-turn tool results (E2E-U4: this is the loop-closing feedback -- without it the
+    second pass saw the identical context and could not narrate consequences). Tool results
+    are the bounded tail assembled by assemble_context (last 10 per turn, ASCII-safe json);
+    empty renders as "none" so the no-tools path stays close to the original shape.
+    """
     recent_chat = list((context.get("recent_chat") or [])[-10:])
     recent_events = list((context.get("recent_events") or [])[-20:])
 
@@ -158,6 +171,16 @@ def _build_context_messages(context: Mapping[str, Any]) -> list[dict[str, Any]]:
                 f"Recent chat ({len(recent_chat)} entries): {json.dumps(recent_chat, ensure_ascii=True)}\n"
                 f"Recent events ({len(recent_events)} entries): {json.dumps(recent_events, ensure_ascii=True)}\n"
                 f"Incremental summary: {context.get('incremental_summary') or 'none'}"
+            ),
+        }
+    )
+    tool_results = list(context.get("tool_results") or [])
+    messages.append(
+        {
+            "role": "user",
+            "content": (
+                f"Tool results this turn ({len(tool_results)} entries): "
+                f"{json.dumps(tool_results, ensure_ascii=True) if tool_results else 'none'}"
             ),
         }
     )

@@ -22,6 +22,7 @@ Constraints honored here:
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import tempfile
 import uuid
@@ -502,6 +503,55 @@ def test_cancel_at_gate_emits_gate_resolved():
             assert closes and all(i > first_pending for i in closes)
 
         asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_recursion_cap_is_observable(caplog, monkeypatch) -> None:
+    """(E2E-U4 Q6.5) A model that never stops calling tools hits the graph recursion cap;
+    the hard stop must be OBSERVABLE (request-lifecycle.md:502-504): logger.error fires,
+    a controlled closing narration is emitted through the emitter, and the run state
+    returns to IDLE. Today the except GraphRecursionError branch swallows everything
+    silently -- this test is the red-on-revert guard for that silence."""
+    # The installed langgraph (1.2.24) defaults recursion_limit to 10007 (NOT 25 as the
+    # design brief assumed): riding that cap in a test would take ~10k super-steps and
+    # ~1.4GB of checkpoint writes. Pin a small cap for THIS test only, via the module
+    # default langgraph's ensure_config reads at call time. Production config is
+    # untouched -- this is a test-scoped bound, same spirit as the brief's "do not set
+    # recursion_limit" (which forbids a PRODUCT change, not a test fixture).
+    import langgraph._internal._config as _lg_config
+
+    monkeypatch.setattr(
+        _lg_config, "DEFAULT_RECURSION_LIMIT", _lg_config._DefaultRecursionLimit(12)
+    )
+
+    room_id = "room-recursion"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            await disp.run_turn(room_id)
+            # Hard stop still ends the turn cleanly: IDLE, no crash out of run_turn.
+            assert disp.run_state_for(room_id) == dispatcher.RunState.IDLE
+            # Exactly ONE controlled closing narration frame via the emitter.
+            hard_stops = [
+                e for e in events if e[1] == "narration" and e[2] == {"text": dispatcher.HARD_STOP_TEXT}
+            ]
+            assert len(hard_stops) == 1
+            assert hard_stops[0][0] == room_id
+
+        # An AUTO tool (dice.roll) always re-emitted: llm_node/execute_tools loop until
+        # langgraph's recursion cap raises GraphRecursionError inside the dispatcher.
+        adapter = FakeAdapter(
+            content="",
+            tool_calls=[{"name": "dice.roll", "args": {"expression": "2d6"}}],
+        )
+        with caplog.at_level(logging.ERROR, logger="backend.harness.dispatcher"):
+            asyncio.run(_run_graph_test(FakeEngine(), adapter, _body))
+        assert any("recursion" in r.message.lower() for r in caplog.records), (
+            f"expected a recursion-cap error log, got: {[r.message for r in caplog.records]}"
+        )
     finally:
         ROOM_MANAGER.close_room(room_id)
 

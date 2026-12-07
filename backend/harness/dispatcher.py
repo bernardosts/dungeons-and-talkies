@@ -20,6 +20,12 @@ from backend.room_session import RoomSessionManager
 
 logger = logging.getLogger(__name__)
 
+# Fixed system closing narration for the recursion hard stop (request-lifecycle.md:502-504:
+# "max_iterations reached -> hard stop: record the error, publish a controlled closing
+# narration, and end the turn cleanly"). ASCII-only; wording is a stakeholder sign-off item --
+# change here (same convention as turn_graph.BRIDGE_TEXT).
+HARD_STOP_TEXT = "The moment fades -- the tale will resume when the dust settles."
+
 
 class HarnessDispatcher:
     """Turn-graph host for one room: owns run state and exposes primitive accessors."""
@@ -173,9 +179,18 @@ class HarnessDispatcher:
                 self._run_state[room_id] = RunState.IDLE
                 return
             except GraphRecursionError:
-                # Hard stop: max_iterations exceeded (request-lifecycle.md section 12).
+                # Hard stop: max_iterations exceeded (request-lifecycle.md:502-504). Make the
+                # stop OBSERVABLE (E2E-U4): record the error, narrate ONE controlled closing
+                # line, then end the turn cleanly. The emit is GUARDED like llm_node's bridge
+                # (turn_graph.py): a closed/unknown room must not crash the hard stop itself.
+                logger.error("room %s: turn hit the recursion cap; hard stop", room_id)
+                try:
+                    if self._emitter is not None:
+                        self._emitter(room_id, "narration", {"text": HARD_STOP_TEXT})
+                except Exception:  # noqa: BLE001, S110  # a closed/unknown room must NOT crash the hard stop
+                    pass
                 self._run_state[room_id] = RunState.IDLE
-                return  # published / done
+                return
             interrupts = state.get("__interrupt__") or []  # interrupt-HELD pattern (no raise)
             if not interrupts:
                 self._run_state[room_id] = RunState.IDLE
