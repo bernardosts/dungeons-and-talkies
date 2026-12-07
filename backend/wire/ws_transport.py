@@ -178,6 +178,12 @@ class WebSocketSession:
 
             handler = self._handlers.get(result.action)
             if handler is None:
+                # A4: never silently skip an unregistered action -- a future
+                # DispatchAction without a handler must surface as an explicit
+                # error on this connection, not vanish. Exactly one error is
+                # emitted here (the handler is not called); the sink drops it
+                # as a no-op if the connection is already unsubscribed.
+                self._emit_error(f"not implemented: {result.action.name}")
                 continue
             try:
                 events = await handler(msg, self._registry, self._conn)

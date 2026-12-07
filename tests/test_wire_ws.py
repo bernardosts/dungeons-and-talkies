@@ -192,17 +192,37 @@ def test_malformed_frame_emits_default_error_event() -> None:
     assert isinstance(from_json(frames[0]), Error)
 
 
-def test_action_without_registered_handler_pushes_nothing() -> None:
+def test_action_without_registered_handler_emits_not_implemented_error() -> None:
+    # A4: an unregistered action must NOT vanish silently; the loop emits one
+    # Error frame naming the action, and the normal flow for other actions is
+    # unaffected (the next frame still reaches its registered handler).
     registry, conn = _dm()
     sink = WirePushSink()
-    adapter = FakeAdapter([RoomLeave(room_id="room-1").to_json()])
+    adapter = FakeAdapter(
+        [
+            RoomLeave(room_id="room-1").to_json(),
+            Chat(text="still works", room_id="room-1").to_json(),
+        ]
+    )
+
+    async def handler(
+        message: WireMessage, _reg: ConnectionRegistry, _conn: Connection
+    ) -> list[WireMessage]:
+        return [Narration(text="echo")]
 
     session = WebSocketSession(conn, adapter, registry, sink=sink)
-    # No handler registered for CHAT_JOIN.
+    # No handler registered for ROOM_LEAVE; CHAT_APPEND has one.
+    session.register_handler(DispatchAction.CHAT_APPEND, handler)
 
     frames = asyncio.run(_serve(session, conn, sink))
 
-    assert frames == []
+    assert len(frames) == 2
+    first = from_json(frames[0])
+    assert isinstance(first, Error)
+    assert "not implemented" in first.message
+    assert "ROOM_LEAVE" in first.message
+    # Normal flow unaffected: the second frame was handled normally.
+    assert from_json(frames[1]) == Narration(text="echo")
 
 
 def test_handler_exception_is_reported_as_error_event() -> None:

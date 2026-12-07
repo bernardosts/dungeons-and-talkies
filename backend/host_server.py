@@ -99,6 +99,12 @@ class _HttpInboundSession:
             return
         handler = self._handlers.get(result.action)
         if handler is None:
+            # A4: never silently skip an unregistered action -- emit one explicit
+            # error on this connection (the action's enum member name is included
+            # so the client can tell WHICH action is missing). The sink drops the
+            # frame as a no-op if the connection is already unsubscribed (closed
+            # SSE stream), so this cannot crash on a disconnected client.
+            self._emit_error(f"not implemented: {result.action.name}")
             return
         try:
             events = await handler(msg, self._registry, self._conn)

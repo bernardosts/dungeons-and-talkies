@@ -21,6 +21,7 @@ from backend.event_store import JsonlEventStore
 from backend.harness.llm_adapter import LLMAdapter
 from backend.host_server import create_app
 from backend.wire.dispatch import DispatchAction
+from backend.wire.messages import from_json
 from backend.wire.session_registry import Role
 
 
@@ -895,3 +896,63 @@ def test_u3_engine_without_schema_seam_still_boots() -> None:
     )
     with TestClient(app):
         assert app.state.dispatcher._deps["tools"] == []
+
+
+def test_http_inbound_unregistered_action_emits_not_implemented_error() -> None:
+    """(A4) The SSE-deployment dispatch core must NOT silently skip an action with no
+    registered handler: the client on that connection receives exactly one error frame
+    naming the action, and the normal flow for other actions is unaffected."""
+    from backend.host_server import _HttpInboundSession
+    from backend.wire.messages import Chat, Error, Narration
+    from backend.wire.session_registry import ConnectionRegistry
+    from backend.wire.ws_transport import WirePushSink
+
+    registry = ConnectionRegistry()
+    conn = registry.register("conn-a", "dm", Role.DM)
+    registry.bind_connection(conn.conn_id, "room-1")
+    sink = WirePushSink()
+    sink.subscribe(conn.conn_id)
+
+    session = _HttpInboundSession(conn=conn, registry=registry, sink=sink)
+    # No handlers registered: any routed action hits the None-handler path.
+
+    asyncio.run(session.process(Chat(text="hello", room_id="room-1")))
+
+    frames = [from_json(f) for f in sink.drain(conn.conn_id)]
+    assert len(frames) == 1
+    assert isinstance(frames[0], Error)
+    assert "not implemented" in frames[0].message
+    assert "CHAT_APPEND" in frames[0].message
+
+    # Normal flow otherwise unaffected: with a handler registered, the same
+    # connection pushes the handler's events and no error frame.
+    async def handler(
+        message: object, _reg: object, _conn: object
+    ) -> list[object]:
+        return [Narration(text="echo")]
+
+    session.register_handler(DispatchAction.CHAT_APPEND, handler)
+    asyncio.run(session.process(Chat(text="again", room_id="room-1")))
+    frames = [from_json(f) for f in sink.drain(conn.conn_id)]
+    assert frames == [Narration(text="echo")]
+
+
+def test_http_inbound_unregistered_action_closed_sink_does_not_crash() -> None:
+    """(A4 guard) The error path must not crash when the sink is already closed
+    (unsubscribed): push to an unsubscribed connection is a no-op, so the error is
+    dropped silently at the transport edge, not raised."""
+    from backend.host_server import _HttpInboundSession
+    from backend.wire.messages import Chat
+    from backend.wire.session_registry import ConnectionRegistry
+    from backend.wire.ws_transport import WirePushSink
+
+    registry = ConnectionRegistry()
+    conn = registry.register("conn-b", "dm", Role.DM)
+    registry.bind_connection(conn.conn_id, "room-1")
+    sink = WirePushSink()
+    # Never subscribed (simulates a closed SSE stream / disconnect).
+
+    session = _HttpInboundSession(conn=conn, registry=registry, sink=sink)
+    asyncio.run(session.process(Chat(text="hello", room_id="room-1")))  # must not raise
+
+    assert sink.all_frames() == []
