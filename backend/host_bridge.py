@@ -122,8 +122,17 @@ NARRATION_HISTORY_TAIL = 100
 # set -- but the guard's INTENT applies to it all the same: the "narration" fold
 # arm in RoomSessionManager._fold_event MUST stay, or a durable log containing
 # narration would brick every rebuild (_rebuild iterates all rooms).
+#
+# B7-U2 (ruling 2): "membership_changed" joins the set so the D1 guard stays in sync
+# with its fold arm (RoomSessionManager._fold_event already folds it -- no duplication).
+# CAVEAT: production membership fan-out does NOT go through emit() -- the membership
+# mutations (mark_pending / set_character) append the store event themselves, and a
+# second append via emit() would double the seq space. Through the generic emit seam
+# this kind carries the FOLD shape {"identity", "character_id"}; the LIVE join fan-out
+# in _on_room_join instead pushes the roster snapshot {"roster": {...}} on the wire
+# while REUSING the mutation's store seq (no append of its own).
 _EMIT_PERSISTABLE_KINDS = frozenset(
-    {"turn_complete", "dm_tool_result", "room_joined", "room_left"}
+    {"turn_complete", "dm_tool_result", "room_joined", "room_left", "membership_changed"}
 )
 
 
@@ -406,8 +415,33 @@ class HostBridge:
         role = Role.DM if existing_role is Role.DM else Role.PLAYER
         registry.register(conn.conn_id, identity=msg.name, role=role)
         registry.bind_connection(conn.conn_id, room.room_id)
-        if msg.name not in room.members():
+        new_member = msg.name not in room.members()
+        if new_member:
             self._room_manager.mark_pending(room.room_id, msg.name)
+            # B7-U2 (membership roster wire feed, ruling 4): the membership map just
+            # changed, so EVERY bound member -- INCLUDING the joiner -- must learn the
+            # new roster. mark_pending already appended the store event above
+            # (persist-before-fan-out, B3-U2 contract); the wire Event REUSES that exact
+            # store seq via last_seq_for (never a second append) and carries the roster
+            # SNAPSHOT -- same semantics as History.roster below (identity ->
+            # character_id-or-None; dict() re-copies so the frame cannot alias live
+            # state). Ruled choice: the joiner's own echo is harmless (it already sees
+            # itself in History.roster) and keeps the seam uniform. Ordering note: the
+            # sink push happens while the handler runs, i.e. BEFORE the transport pushes
+            # the handler's return frames, so the joiner's socket observes this Event
+            # before History -- harmless: both carry the same roster data.
+            membership_seq = self._room_manager.last_seq_for(
+                room.room_id, "membership_changed"
+            )
+            self._emit_to_room(
+                room.room_id,
+                Event(
+                    seq=membership_seq,
+                    kind="membership_changed",
+                    payload={"roster": dict(room.members())},
+                ),
+            )
+        # Rejoin by an existing name mutates nothing: no fan-out, no append (idempotent).
         # Persist BEFORE emitting (B3-U2): the manager appends room_joined (a wire-only,
         # no-op-fold kind) and the wire Event carries the assigned store seq.
         seq = self._room_manager.record_event(
@@ -462,6 +496,13 @@ class HostBridge:
         # room.leave is a room-machine message: it does NOT enter the harness
         # (request-lifecycle.md section 1). Minimal v1 = unbind THIS connection from the
         # room. Deliberately does NOT touch phase and does NOT remove membership:
+        # B7-U2 audit (ruling 4 named this path as a fan-out site): the backend has NO
+        # member-removal API at all (session_state exposes only set_membership/get/
+        # is_pending; removal would need session_state.py, outside this unit's scope),
+        # so leave mutates no membership and emits NO membership_changed -- the roster
+        # every bound member sees is unchanged. Membership survival is a prior pinned
+        # decision (test_room_leave_preserves_membership, "decision 2 guard"). If a
+        # future unit adds real member removal, that unit owns the fan-out.
         # membership is an identity->character_id roster binding (roster is
         # engine-derived, request-lifecycle.md section 3.1 step 3), and the specs never
         # say leave drops it. Flagged as an assumption.

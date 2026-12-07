@@ -2741,8 +2741,13 @@ async def test_session_start_success_emits_room_status_active_room_wide(tmp_path
 @pytest.mark.asyncio
 async def test_room_join_returns_room_status_to_joiner_only() -> None:
     """Emission point B: the joiner receives [History, Event(room_joined), RoomStatus]
-    in that order (sender-only via the handler return); OTHER room members receive
-    NOTHING new -- the join handler pushes nothing to the sink."""
+    in that order (sender-only via the handler return). SUPERSEDED BY B7-U2 (ruling 4):
+    the old "the join handler pushes nothing to the sink" proof is gone -- a NEW member's
+    join now fans exactly ONE membership_changed to every bound member's sink (the
+    RoomStatus itself remains sender-only via the handler return, so this test's namesake
+    contract is unchanged)."""
+    from backend.wire.messages import from_json
+
     bridge, registry, sink = _bridge()
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code")
@@ -2761,9 +2766,15 @@ async def test_room_join_returns_room_status_to_joiner_only() -> None:
     assert isinstance(result[2], RoomStatus)
     # The room is OPEN (never started): the joiner is told so (uppercase, ruling 2).
     assert result[2].status == "OPEN"
-    # Sender-only proof: neither the existing member nor the joiner sees any sink frame.
-    assert sink.drain("c-existing") == []
-    assert sink.drain("c-joiner") == []
+    # B7-U2: the ONLY sink traffic on join is the room-wide membership_changed fan-out --
+    # exactly one frame per bound member (existing member AND joiner), roster payload pinned.
+    for cid in ("c-existing", "c-joiner"):
+        frames = sink.drain(cid)
+        assert len(frames) == 1, cid
+        event = from_json(frames[0])
+        assert isinstance(event, Event), cid
+        assert event.kind == "membership_changed", cid
+        assert event.payload == {"roster": {"P1": None}}, cid
 
 
 @pytest.mark.asyncio
@@ -3009,3 +3020,244 @@ async def test_room_close_running_room_cancels_before_close_room(tmp_path) -> No
     assert dispatcher.cancel_calls == [rid]
     assert log == ["on_cancel", "close_room"]
     assert manager.get_room(rid).is_closed()
+
+
+# --------------------------------------------------------------------------- #
+# B7-U2: membership roster wire feed -- membership_changed fan-out on join.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_room_join_fans_out_membership_changed_room_wide(tmp_path) -> None:
+    """Ruling 1/4/5: a NEW member's join fans ONE membership_changed to EVERY bound
+    member's sink (existing member AND joiner -- the joiner's echo is the ruled-harmless
+    uniformity choice), the payload pinned as the roster SNAPSHOT
+    {"roster": {identity: character_id-or-None}} carrying the SAME map History.roster
+    holds, and the wire Event REUSES the store seq mark_pending appended -- the store
+    gains exactly ONE membership_changed (no double append)."""
+    from backend.wire.messages import from_json
+
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")
+    manager.set_character(rid, "DM", "char-dm")
+    dm = registry.register("c-dm", None, Role.DM)
+    registry.bind_connection("c-dm", rid)
+    joiner = registry.register("c-joiner", None, Role.PLAYER)
+    bridge._sink.subscribe("c-dm")
+    bridge._sink.subscribe("c-joiner")
+
+    result = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, joiner
+    )
+
+    # The joiner's handler return is UNCHANGED by the fan-out (B4 contract intact).
+    assert [type(m) for m in result] == [History, Event, RoomStatus]
+    expected_roster = {"DM": "char-dm", "P1": None}
+    assert result[0].roster == expected_roster  # History.roster == the fan-out roster
+    # Room-wide, EXACTLY one frame per bound member (idempotency: no double-emit).
+    membership_seq = manager.last_seq_for(rid, "membership_changed")
+    for cid in ("c-dm", "c-joiner"):
+        frames = bridge._sink.drain(cid)
+        assert len(frames) == 1, cid
+        event = from_json(frames[0])
+        assert isinstance(event, Event), cid
+        assert event.kind == "membership_changed", cid
+        assert event.seq == membership_seq, cid
+        assert event.payload == {"roster": expected_roster}, cid
+    # Store: exactly TWO membership_changed lines -- the DM setup above and the join's
+    # mark_pending -- never a THIRD one from the fan-out itself (it appends nothing).
+    kinds = [e.kind for e in store.replay(rid)]
+    assert kinds.count("membership_changed") == 2
+    assert kinds == [
+        "room_created",
+        "membership_changed",  # DM -> char-dm (test setup)
+        "membership_changed",  # P1 -> None (the join's mark_pending)
+        "room_joined",
+    ]
+    assert dm is not None  # (registered above; keeps the linter honest about usage)
+
+
+@pytest.mark.asyncio
+async def test_room_join_rejoin_by_existing_name_emits_no_membership_changed(
+    tmp_path,
+) -> None:
+    """B7-U2 idempotency guard: a join by a name ALREADY in the membership map mutates
+    nothing -- no new store event beyond room_joined, and NO fan-out frame at any bound
+    member (the roster did not change, so nobody needs to hear about it)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")
+    first = registry.register("c-first", None, Role.PLAYER)
+    result = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, first
+    )
+    assert isinstance(result[1], Event) and result[1].kind == "room_joined"
+    registry.register("c-watcher", None, Role.PLAYER)
+    registry.bind_connection("c-watcher", rid)
+    bridge._sink.subscribe("c-first")
+    bridge._sink.subscribe("c-watcher")
+    kinds_after_first_join = [e.kind for e in store.replay(rid)]
+
+    # Rejoin with the SAME name from a different conn: membership is unchanged.
+    rejoined = registry.register("c-rejoin", None, Role.PLAYER)
+    result2 = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, rejoined
+    )
+    assert isinstance(result2[1], Event) and result2[1].kind == "room_joined"
+
+    assert bridge._sink.drain("c-first") == []
+    assert bridge._sink.drain("c-watcher") == []
+    kinds_after_rejoin = [e.kind for e in store.replay(rid)]
+    assert kinds_after_rejoin.count("membership_changed") == 1  # only the first join's
+    assert kinds_after_rejoin == kinds_after_first_join + ["room_joined"]
+
+
+@pytest.mark.asyncio
+async def test_room_leave_fans_out_no_membership_changed(tmp_path) -> None:
+    """B7-U2 DEVIATION GUARD (documented deviation; ruling 4 named the leave path as a
+    fan-out site "with the member removed", but the backend has NO member-removal API --
+    membership survival on leave is a prior pinned decision, test_room_leave_preserves_
+    membership). The leave path therefore mutates no membership and emits NO
+    membership_changed. THIS test is the tripwire: if a future unit adds real member
+    removal, it must revisit that ruling -- and this test will fail loudly."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")
+    joiner = registry.register("c-joiner", None, Role.PLAYER)
+    bridge._sink.subscribe("c-joiner")
+    await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, joiner
+    )
+    assert len(bridge._sink.drain("c-joiner")) == 1  # the join fan-out itself
+    kinds_after_join = [e.kind for e in store.replay(rid)]
+
+    result = await bridge._on_room_leave(RoomLeave(room_id=rid), registry, joiner)
+
+    assert isinstance(result[0], Event) and result[0].kind == "room_left"
+    assert bridge._sink.all_frames() == []  # leave fans NOTHING out
+    # The ONLY new durable line is the pre-existing room_left ack -- no membership_changed.
+    new_kinds = [e.kind for e in store.replay(rid)][len(kinds_after_join):]
+    assert new_kinds == ["room_left"]
+    assert manager.get_room(rid).members() == {"P1": None}  # membership preserved
+
+
+@pytest.mark.asyncio
+async def test_resume_replays_membership_changed_to_players(tmp_path) -> None:
+    """Ruling 3: membership_changed is NOT in the resume exclusion set -- a player
+    resuming after the join receives it among the replayed events, seq-carrying, with
+    the store's PERSISTED payload shape {"identity", "character_id"} (replay replays
+    the durable line verbatim; the roster snapshot only exists on the live fan-out).
+    The DM-only dm_tool_result exclusion is untouched (its own test stays green)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code")
+    manager.set_character(rid, "DM", "char-dm")
+    joiner = registry.register("c-joiner", None, Role.PLAYER)
+    await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, joiner
+    )
+
+    watcher = registry.register("c-watcher", None, Role.PLAYER)  # a PLAYER conn, not DM
+    registry.bind_connection("c-watcher", rid)
+    replayed = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, watcher)
+
+    membership_events = [e for e in replayed if e.kind == "membership_changed"]
+    assert len(membership_events) == 2  # the DM setup line + the join's mark_pending line
+    join_event = membership_events[-1]  # seq-ascending: the join's line is the latest
+    assert join_event.payload == {"identity": "P1", "character_id": None}
+    assert join_event.seq == manager.last_seq_for(rid, "membership_changed")
+    # The replay is seq-ascending and complete minus the KNOWN exclusions: only
+    # room_joined is filtered (resume exclusion set); membership_changed survives.
+    assert [e.kind for e in replayed] == [
+        "room_created",
+        "membership_changed",
+        "membership_changed",
+    ]
+    seqs = [e.seq for e in replayed]
+    assert seqs == sorted(seqs)
+
+
+class _RaisingSink(WirePushSink):
+    """Failure-injection sink: push to the designated conn EXPLODES (used to prove
+    persist-before-fan-out ordering on the join fan-out path, ruling 2)."""
+
+    boom_conn = "c-boom"
+
+    def push(self, conn_id: str, msg) -> None:
+        if conn_id == self.boom_conn:
+            raise RuntimeError("sink blew up")
+        super().push(conn_id, msg)
+
+
+@pytest.mark.asyncio
+async def test_join_persists_membership_before_fan_out_failure(tmp_path) -> None:
+    """Ruling 2 (persist-before-fan-out): when the fan-out push EXPLODES mid-iteration,
+    the durable log already holds membership_changed (appended by mark_pending BEFORE
+    any push) -- the store survives the live-push failure and rebuild stays intact.
+    The exception propagates out of the handler (not swallowed here)."""
+    store = JsonlEventStore(tmp_path)
+    registry = ConnectionRegistry()
+    sink = _RaisingSink()
+    manager = RoomSessionManager(store)
+    bridge = HostBridge(FakeDispatcher(), manager, registry, sink)
+    rid = _room()
+    manager.create_room(rid, "code")
+    good = registry.register("c-good", None, Role.PLAYER)
+    registry.bind_connection("c-good", rid)
+    registry.register("c-boom", None, Role.PLAYER)
+    registry.bind_connection("c-boom", rid)
+    sink.subscribe("c-good")
+    sink.subscribe("c-boom")
+
+    with pytest.raises(RuntimeError):
+        await bridge._on_room_join(
+            RoomJoin(name="P1", invite_code="code", room_id=rid), registry, good
+        )
+
+    kinds = [e.kind for e in store.replay(rid)]
+    assert "membership_changed" in kinds  # persisted BEFORE the fan-out blew up
+    assert manager.get_room(rid).members() == {"P1": None}  # mutation survived too
+    # A manager rebuilt over the same store root folds the membership without error
+    # (no brick): the constructor's own _rebuild replays the durable log.
+    rebuilt = RoomSessionManager(JsonlEventStore(tmp_path))
+    assert rebuilt.get_room(rid).members() == {"P1": None}
+
+
+def test_emit_membership_changed_persists_and_rebuild_folds_it(tmp_path) -> None:
+    """Ruling 2 allow-list: membership_changed is now emit-persistable. The GENERIC emit
+    seam carries the FOLD shape ({"identity", "character_id"} -- what _fold_event
+    consumes), the wire frame carries the manager-assigned store seq, and a manager
+    rebuilt over the same store folds the membership back. (Production membership
+    fan-out does NOT use this seam -- mark_pending already persisted the event -- but
+    the D1 guard now matches the fold arm, so no rebuild can ever be bricked by a
+    kind emitted through it.)"""
+    from backend.wire.messages import from_json
+
+    store = JsonlEventStore(tmp_path)
+    registry = ConnectionRegistry()
+    sink = WirePushSink()
+    manager = RoomSessionManager(store)
+    bridge = HostBridge(FakeDispatcher(), manager, registry, sink)
+    rid = _room()
+    manager.create_room(rid, "code")
+    registry.register("c-a", None, Role.PLAYER)
+    registry.bind_connection("c-a", rid)
+    sink.subscribe("c-a")
+
+    bridge.emit(
+        rid, "event", {"kind": "membership_changed", "payload": {
+            "identity": "P1", "character_id": None
+        }}
+    )
+
+    stored = [(e.seq, e.kind) for e in store.replay(rid)]
+    assert stored == [(1, "room_created"), (2, "membership_changed")]
+    wire = from_json(sink.drain("c-a")[0])
+    assert wire.kind == "membership_changed" and wire.seq == 2
+    rebuilt = RoomSessionManager(JsonlEventStore(tmp_path))  # restart over the same root
+    assert rebuilt.get_room(rid).members() == {"P1": None}

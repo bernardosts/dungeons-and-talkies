@@ -668,3 +668,26 @@ def test_narration_rebuild_regression_store_replay_unchanged(tmp_path):
     assert [k for (_, k, _) in before] == [
         "room_created", "narration", "narration", "narration",
     ]
+
+
+def test_membership_changed_via_record_event_folds_on_rebuild(tmp_path):
+    """B7-U2 (ruling 2 fold-arm reuse proof): a membership_changed line persisted
+    through the GENERIC record_event seam (the same seam HostBridge.emit uses for
+    allowlisted kinds -- the production membership fan-out does NOT append a second
+    line, but the D1 allow-list entry makes this seam legal for the kind) folds back
+    into membership on rebuild through the EXISTING fold arm -- no duplicate arm, no
+    ValueError, membership reconstructed exactly."""
+    manager, _store = _make_manager(tmp_path)
+    manager.create_room("room-mc", "inv-mc")
+    manager.record_event(
+        "room-mc", "membership_changed", {"identity": "P1", "character_id": None}
+    )
+    manager.record_event(
+        "room-mc", "membership_changed", {"identity": "P1", "character_id": "char-1"}
+    )
+
+    rebuilt = RoomSessionManager(JsonlEventStore(tmp_path))  # restart over the same root
+    room = rebuilt.get_room("room-mc")
+    assert room.members() == {"P1": "char-1"}  # last line wins, fold order = seq order
+    assert rebuilt.get_character("room-mc", "P1") == "char-1"
+    assert rebuilt.pending_members("room-mc") == []
