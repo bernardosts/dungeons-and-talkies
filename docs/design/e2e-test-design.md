@@ -88,8 +88,8 @@ Every call returns a plain-dict envelope. `asyncio.run(_run(name, args))`.
 
 NOTE on #12/#13: apply hp to the entity sheets (source of truth for roster) AND
 push the same values into participant_state (manual combat snapshot). Assert both
-independently. Character.list by session_id scans ONLY the characters/ dir, so
-it shows the 3 PCs (NPCs are excluded).
+independently. Character.list by session_id lists exactly the session's indexed
+characters, so it shows the 3 PCs (NPCs are excluded -- they are world entities).
 
 ## 4. Test structure (matches tests/test_engine.py)
 

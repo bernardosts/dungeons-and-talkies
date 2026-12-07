@@ -115,6 +115,8 @@ A single gameplay session within a world.
 | `current_encounter_id` | string | No | Active encounter ID |
 | `notes` | string | No | Free-text session notes |
 
+**Listing authority:** `characters` (the member index) is the authoritative source for roster reads - `character.list(session_id)` lists exactly the ids in this index (same as `session.get`).
+
 ---
 
 ### Character

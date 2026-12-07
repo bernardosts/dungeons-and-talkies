@@ -307,6 +307,8 @@ List characters in a session or world.
 }
 ```
 
+**Scoping semantics:** `session_id` is an entity-level scope - the listing is exactly the session's characters, resolved via the session's character index (`Session.characters`, the listing authority; matches the `session.get` roster). An unknown `session_id` returns the `SESSION_NOT_FOUND` error envelope (fail explicit, never silent-empty). `world_id` without `session_id` validates the world (`WORLD_NOT_FOUND` if unknown), then field-filters scanned `characters/` and `npcs/` entities by their `world_id` field (the directory only enumerates; the field selects). When both are given, session membership wins and the world field filter applies on top. Both `None` returns `{characters: []}`. The `type` filter applies on both paths. Session-scoped NPC listing is out of V1 scope: NPCs are world entities, reachable via the `world_id` path or `npc.get`.
+
 **Projection note (public-field view):** this response projects stored fields to a UI-friendly shape. `level` = stored `class_level`; `hp` = `{hp_current}/{hp_max}`; `status` = derived from `conditions` and HP ratio (`healthy` | `wounded` | `down`, etc.), matching the roster description in scope.md. The stored Character schema (data-model.md) uses `class_level`, `hp_current`, `hp_max`, `conditions`; this list view does not expose those raw fields.
 
 ---

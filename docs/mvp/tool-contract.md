@@ -103,10 +103,10 @@ Because every CREATE/UPDATE baseline is `gated`, no entity-creation or consequen
 - **When to use:** Any time the roster is needed (context assembly, UI).
 - **Arguments:** `session_id` (str | None, optional), `world_id` (str | None, optional), `type` (str | None, optional). All optional.
 - **Return:** `{characters: [{id, name, class, level, hp: "cur/max", status}]}` where `status` is `healthy` | `wounded` | `down`.
-- **Error handling:** returns `error_envelope` only on genuine engine failure (`INTERNAL_ERROR`); a failed sheet parse is skipped, not surfaced.
+- **Error handling:** returns `error_envelope` with `SESSION_NOT_FOUND` (unknown `session_id`), `WORLD_NOT_FOUND` (unknown `world_id`), or on genuine engine failure (`INTERNAL_ERROR`); entries that fail to resolve or parse are defensively skipped, not surfaced.
 - **Approval tier:** `auto` (read).
 
-**Scoping semantics (authoritative).** The engine always scans `characters/*.md` and, when `world_id` is provided, also `npcs/*.md`; it filters **only by `type`** - `session_id` and `world_id` select *directories*, not entity scopes. If both `session_id` and `world_id` are `None`, it returns an empty array (`{characters: []}`). So a bare call returns the full character directory, and `session_id` does NOT, by itself, scope the roster - document/consume this gap rather than relying on it.
+**Scoping semantics (authoritative).** `session_id` is an entity-level scope: the engine lists exactly the session's characters via the session's character index (`Session.characters` - the listing authority, matching the `session.get` roster precedent), resolving each member with `store.get_character`. An unknown `session_id` returns a `SESSION_NOT_FOUND` envelope (fail explicit, never silent-empty). `world_id` without `session_id` validates the world (`WORLD_NOT_FOUND` if unknown), then scans `characters/` and `npcs/` and field-filters entities by their `world_id` FIELD - the directory only enumerates; the field selects. When both are given, session membership wins and the `world_id` field filter applies on top (a no-op on well-formed data, since `character.create` copies the world from the session). Both `None` returns `{characters: []}`. The `type` filter applies on both paths. Session-scoped NPC listing is out of V1 scope: NPCs are world entities, reachable via the world path or `npc.get` (`npc.create`'s `session_id` is event attribution only; NPCs are never indexed on the session). Projection and approval tier are unchanged.
 
 ### npc.create
 
