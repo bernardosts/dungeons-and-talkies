@@ -8,7 +8,10 @@ Outbound server events stream over SSE (``text/event-stream``) and inbound clien
 a separate HTTP endpoint that shares the same sink + dispatch core as the WebSocket transport -- this is
 the SSE deployment. The WS transport has no outbound path, so it is not used here.
 The inbound endpoint resolves connections through the connection registry (register-if-absent),
-and an SSE disconnect removes the connection record from the registry.
+and an SSE disconnect removes the connection record from the registry. A SECOND concurrent SSE
+stream on a conn_id that already has an active stream is rejected with HTTP 409 (W-SSE409):
+WirePushSink keys ONE queue + subscribed-flag per conn_id, so two streams on one conn_id would
+split-brain the frames (the first to close discards the shared queue).
 
 Imports: stdlib + Starlette + backend.wire.* + backend.engine_client + harness + host_bridge + room_session.
 ASCII only. Modern type syntax. No emoji/arrows/box-drawing anywhere."""
@@ -118,7 +121,12 @@ class _HttpInboundSession:
             self._sink.push(self._conn.conn_id, event)
 
 
-async def _sse_gen(sink: WirePushSink, conn_id: str, registry: ConnectionRegistry) -> AsyncIterator[str]:
+async def _sse_gen(
+    sink: WirePushSink,
+    conn_id: str,
+    registry: ConnectionRegistry,
+    active_sse: set[str],
+) -> AsyncIterator[str]:
     """SSE body iterator for one connection.
 
     The generator wrapper is REQUIRED so Starlette's response teardown propagates to
@@ -127,29 +135,55 @@ async def _sse_gen(sink: WirePushSink, conn_id: str, registry: ConnectionRegistr
     -- yielding it again (as a naive ``data: {frame}\\n\\n``) would double-wrap and produce malformed
     SSE, which breaks the SSE-deployment end-to-end goal. The wrapper's only purpose is lifecycle.
     It also drops the connection record from the registry on teardown (OBS-2), so a disconnect does
-    not leak the record for the process lifetime.
+    not leak the record for the process lifetime, and releases the W-SSE409 active-stream mark --
+    the __aenter__/__aexit__ + finally pair is the leak-proof seam: disconnect, exception
+    mid-stream, and normal end all run it.
     """
     try:
         async with SSESession(sink, conn_id) as session:
             async for frame in session:
                 yield frame
     finally:
+        # W-SSE409: release the active-stream mark FIRST (before the registry hook below)
+        # so a 409 guard keyed on the mark never outlives the stream. Same teardown hook as
+        # OBS-2: the response teardown closes this generator, so this runs exactly when the
+        # SSE stream ends (same hook that stops SSESession's pump).
+        active_sse.discard(conn_id)
         # OBS-2: on client disconnect, drop the connection record so it does not leak for
-        # the process lifetime. The response teardown closes this generator, so this runs
-        # exactly when the SSE stream ends (same hook that stops SSESession's pump).
+        # the process lifetime.
         registry.remove(conn_id)
 
 
-def _sse_endpoint(request: Request) -> Response:
-    """GET /sse/{conn_id}: register the connection if absent (Role.PLAYER) and open the SSE stream."""
+async def _sse_endpoint(request: Request) -> Response:
+    """GET /sse/{conn_id}: reject a second concurrent stream (409), else register the connection
+    if absent (Role.PLAYER) and open the SSE stream.
+
+    W-SSE409: the guard check AND the active-mark happen in this coroutine's synchronous prologue
+    (no await between them), which is the only race-free seam under asyncio: a ``def`` endpoint would
+    run in starlette's threadpool (two GETs could race across threads), and marking inside
+    SSESession.__aenter__ is too late for the status code -- StreamingResponse sends the 200 headers
+    BEFORE iterating the body, so a 409 raised there would be a 500-after-200. The mark is released
+    in _sse_gen's finally (disconnect / exception / normal end).
+    """
     conn_id = request.path_params["conn_id"]
     app = request.app
+    active_sse: set[str] = app.state.active_sse_streams
+    # W-SSE409 guard: keyed on the active-stream mark, NOT on registry presence -- a conn removed
+    # from the registry but still draining must keep 409ing; after teardown a new GET succeeds.
+    if conn_id in active_sse:
+        # JSON error body, matching the /inbound error-response style (JSONResponse + "error" key).
+        return JSONResponse(
+            {"error": "sse stream already active for this connection"}, status_code=409
+        )
     # Register-if-absent: an existing record (e.g. a DM created by room.create) is never
-    # overwritten by the stream open.
+    # overwritten by the stream open. Done BEFORE marking so a failing register cannot leak a mark
+    # (the generator would never start to run its finally).
     if app.state.registry.get(conn_id) is None:
         app.state.registry.register(conn_id, identity=None, role=Role.PLAYER)
+    active_sse.add(conn_id)
     return StreamingResponse(
-        _sse_gen(app.state.sink, conn_id, app.state.registry), media_type="text/event-stream"
+        _sse_gen(app.state.sink, conn_id, app.state.registry, active_sse),
+        media_type="text/event-stream",
     )
 
 
@@ -262,6 +296,9 @@ def create_app(
             dispatcher.register_tools(schemas)
         sink = WirePushSink()
         registry = ConnectionRegistry()
+        # W-SSE409: per-conn_id active-SSE-stream marks. Guarded in _sse_endpoint (409 on a
+        # second concurrent stream); released in _sse_gen's finally on every teardown path.
+        app.state.active_sse_streams: set[str] = set()
         # U8 / D1: ROOM_CREATE (world.create) and SESSION_START (session.create) need the engine
         # handle; pass the same client the dispatcher got (injected fake in tests, spawned in prod).
         bridge = HostBridge(dispatcher, room_manager, registry, sink, engine=engine_client)

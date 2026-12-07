@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import tempfile
+from typing import Self
 
 from langgraph.checkpoint.memory import InMemorySaver
 from starlette.testclient import TestClient
@@ -956,3 +957,148 @@ def test_http_inbound_unregistered_action_closed_sink_does_not_crash() -> None:
     asyncio.run(session.process(Chat(text="hello", room_id="room-1")))  # must not raise
 
     assert sink.all_frames() == []
+
+
+# --------------------------------------------------------------------------- #
+# W-SSE409 (triage item 8 / HB3-1): reject a SECOND concurrent SSE stream per
+# conn_id with HTTP 409 while the first stream is active (stakeholder ruling:
+# option (a)). The WirePushSink keys ONE queue + subscribed-flag per conn_id,
+# so two concurrent streams would split-brain the frames; the guard keeps the
+# first stream untouched and releases the mark on any teardown path.
+# --------------------------------------------------------------------------- #
+
+
+def test_sse409_second_concurrent_get_is_rejected_and_first_stream_stays_healthy() -> None:
+    """A second GET on a conn_id with an active stream gets 409 (clear message,
+    JSON body matching the /inbound error style), and frames pushed AFTER the
+    409 still arrive on the FIRST stream (it stays subscribed and draining)."""
+    with TestClient(_app()) as client, client.stream("GET", "/sse/conn-409") as sse1:
+        assert sse1.status_code == 200
+        # Second concurrent GET on the same conn_id -> 409, not a second stream.
+        resp = client.get("/sse/conn-409")
+        assert resp.status_code == 409
+        assert "already active" in resp.json()["error"]
+        # Frames pushed after the 409 must still ride the FIRST stream: POST a
+        # chat frame for a nonexistent room (the handler pushes an error event).
+        post_resp = client.post(
+            "/inbound",
+            headers={"X-Conn-Id": "conn-409"},
+            content=b'{"type":"chat","room_id":"r1","text":"hello"}',
+        )
+        assert post_resp.status_code == 200
+        # B4-U2 pattern: iterate ONCE (a second iter_text() on a consumed stream
+        # raises httpx StreamConsumed).
+        stream = sse1.iter_text()
+        collected: list[str] = []
+        for _ in range(50):
+            try:
+                frame = next(stream)
+            except StopIteration:
+                break
+            collected.append(frame)
+            if any("\"type\":\"error\"" in frame for frame in collected):
+                break
+        assert collected, "the first stream must still receive frames after the 409"
+
+
+def test_sse409_new_get_succeeds_after_first_stream_closes() -> None:
+    """Teardown releases the mark: once the first stream's context exits, the
+    active-set no longer holds the conn_id and a fresh GET opens 200 again."""
+    with TestClient(_app()) as client:
+        conn_id = "conn-409b"
+        with client.stream("GET", f"/sse/{conn_id}") as sse1:
+            assert sse1.status_code == 200
+            assert conn_id in client.app.state.active_sse_streams
+        assert conn_id not in client.app.state.active_sse_streams
+        with client.stream("GET", f"/sse/{conn_id}") as sse2:
+            assert sse2.status_code == 200
+
+
+def test_sse409_guard_does_not_depend_on_registry_presence() -> None:
+    """The 409 check is keyed on the active-stream mark, NOT on registry
+    presence: a conn whose registry record is removed while its stream is still
+    draining must still 409; after real teardown a new GET succeeds (the
+    register-if-absent path re-registers)."""
+    with TestClient(_app()) as client:
+        conn_id = "conn-409c"
+        with client.stream("GET", f"/sse/{conn_id}") as sse:
+            assert sse.status_code == 200
+            # Drop the registry record mid-stream (normally done only by
+            # _sse_gen's teardown, OBS-2); the guard must be unaffected.
+            client.app.state.registry.remove(conn_id)
+            assert client.app.state.registry.get(conn_id) is None
+            resp = client.get(f"/sse/{conn_id}")
+            assert resp.status_code == 409
+        # After teardown the mark is gone: a new GET succeeds again.
+        with client.stream("GET", f"/sse/{conn_id}") as sse2:
+            assert sse2.status_code == 200
+
+
+def test_sse409_other_conn_id_streams_are_unaffected() -> None:
+    """The guard is per-conn_id: a 409 on conn-x must not mark or block
+    conn-y, and a second stream on a different conn_id opens 200 while the
+    first stream is still open."""
+    with TestClient(_app()) as client, client.stream("GET", "/sse/conn-x") as sse_x:
+        assert sse_x.status_code == 200
+        # A rejected second GET on conn-x must not leak a mark for conn-y.
+        assert client.get("/sse/conn-x").status_code == 409
+        assert client.app.state.active_sse_streams == {"conn-x"}
+        # A stream on a DIFFERENT conn_id is unaffected by conn-x's guard.
+        with client.stream("GET", "/sse/conn-y") as sse_y:
+            assert sse_y.status_code == 200
+
+
+def test_sse409_exception_mid_stream_clears_the_mark() -> None:
+    """W-SSE409 leak-proofing (white-box on _sse_gen): a stream whose body
+    iterator raises mid-stream must release BOTH the active mark and the
+    registry record (the finally pair), so a later GET on the conn succeeds.
+    Drives the real _sse_gen with a fake session that yields one frame then
+    explodes."""
+    from unittest import mock
+
+    from backend.host_server import _sse_gen
+
+    class _BoomSession:
+        """Fake SSESession: one frame, then RuntimeError on the next pull."""
+
+        def __init__(self, sink: object, conn_id: str) -> None:
+            self._sink = sink
+            self._conn_id = conn_id
+            self._first = True
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
+        def __aiter__(self) -> Self:
+            return self
+
+        async def __anext__(self) -> str:
+            if self._first:
+                self._first = False
+                return "data: hello\n\n"
+            raise RuntimeError("boom mid-stream")
+
+    with TestClient(_app()) as client:
+        active = client.app.state.active_sse_streams
+        registry = client.app.state.registry
+        active.add("conn-boom")
+        registry.register("conn-boom", identity=None, role=Role.PLAYER)
+
+        async def consume() -> None:
+            with mock.patch("backend.host_server.SSESession", _BoomSession):
+                try:
+                    async for _ in _sse_gen(
+                        client.app.state.sink, "conn-boom", registry, active
+                    ):
+                        pass
+                except RuntimeError:
+                    pass
+
+        asyncio.run(consume())
+        # Both teardown hooks ran despite the exception: mark released, and a
+        # subsequent GET on this conn would succeed (registry re-registers).
+        assert "conn-boom" not in active
+        assert registry.get("conn-boom") is None
