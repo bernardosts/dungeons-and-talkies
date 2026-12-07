@@ -269,9 +269,11 @@ resume, and not a buffered turn; it ABORTS the graph and releases the per-room l
   (section 3.2); approvals are routed to the running graph (section 3.4).
 - A `run_turn` issued while thinking is queued (section 4) and processed only when the lock
   frees (i.e., after the current run streams).
-- Wire signal: the backend emits `room_status` with an in-flight marker (or a dedicated
-  `harness_state: "thinking"` event) so the frontend can show the waiting state. This is
-  a wire detail (harness.md section 13), not harness-internal.
+- Wire signal (SHIPPED): the backend emits a room-wide, live-only `harness_state` event --
+  `state: "started"` once the run begins, or `state: "queued"` when a `run_turn` arrives
+  while the room is busy -- so the frontend can show the waiting state (the `room_status`
+  in-flight-marker alternative was NOT shipped). This is a wire detail (harness.md section 13,
+  wire-endpoints.md section 5), not harness-internal.
 - Cancel issued while the run is in progress (thinking, streaming, or a gate-pause): it is
   honored as a mid-turn abort (section 3.3) - the graph aborts, the per-room lock is released,
   and the turn is fully rolled back; the pending gate (if any) is aborted with it.
