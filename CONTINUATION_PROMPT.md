@@ -208,13 +208,10 @@ scratch in ordered Units, all merged to `master` (current HEAD `d661877`):
 - Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code);
   harness.md:36 world.create reconciliation. (The stale `host_bridge.py:86` seq comment flag is
   CLOSED -- the whole `_seq` mechanism was removed in B3-U2. HB3-6b steer folding is CLOSED by B5.)
-- **W1 (NEW, from B5 review): manager/dispatcher composition split.** `host_server.py:251`
-  composes its own `RoomSessionManager` while `HarnessDispatcher` reads the module singleton
-  `cancel.ROOM_MANAGER` (`cancel.py:63`). Consequences: the dispatcher's `get_room`/`flush_buffer`/
-  `take_pending_steer` operate on a DIFFERENT manager than the bridge writes to, so the B5-U1
-  dm_instruction fold is prod-inert (tests inject/patch around this). PRE-EXISTING at a301a17,
-  verified by the B5 reviewer; fix belongs to the integration pass (single composition root or
-  inject the manager into the dispatcher).
+- **W1 (from B5 review): manager/dispatcher composition split. CLOSED** by the integration pass
+  (merge `660e591`): `HarnessDispatcher` takes a REQUIRED `manager` ctor arg; all 7 singleton uses
+  became `self._manager`; `host_server.py` builds the manager before the dispatcher and passes it in.
+  The defect was worse than registered: every prod RUN_TURN hard-crashed with `RoomNotFoundError`.
 
 ## What Was Done Just Now
 
@@ -334,8 +331,8 @@ The remaining backend work to carry the DoD:
 
 Plus an **end-to-end integration pass** (real engine subprocess + real LLM env -- the built path was
 historically under-tested; see the "Two defects" lesson). B3+B4+B5 were the largest and are DONE; B1
-carried the most design risk and is DONE. Recommended order now: **integration pass (absorb W1)**
--> wire-freeze sweep -> first frontend slice.
+carried the most design risk and is DONE. **The integration pass (W1 + E2E-U1..U5) is DONE.**
+Recommended order now: wire-freeze sweep -> first frontend slice.
 
 **Do not start the frontend until B1-B7 + the integration pass are done** (backend-first). When the
 backend is 100% ready, freeze the wire contract, then any frontend (web chat, Telegram bot, etc.) can
@@ -556,17 +553,57 @@ Reviewer flags (non-blocking): `EngineClient` still lacks `encounter_get` (encou
 write-only/absent); engine `character.list` scan covers npcs/ only with world_id (pre-existing call
 shape -- verify PC coverage when the frontend needs it); mid-fanout sink failure = partial delivery.
 
-**Next immediate step:** **the integration pass** -- single composition root absorbing **W1** (the
-manager/dispatcher composition split; until fixed, the B5-U1 fold is prod-inert), then the
-end-to-end run with the real engine subprocess + real LLM env. After that: wire-freeze sweep (carries:
-the `messages.py:185-186` Resume docstring -- still false; steer veto-only revisit; request-
-lifecycle.md:271-272 in-flight marker; B6 notes: session_start absent from WIRE_CLIENT_TYPES,
-error-intro drift; the deferred sheet-fetch message + player sheet-EDIT path -- membership binding
-is the free authz key; B7 flags: encounter_get, npc-only character.list scan) -> first frontend
-slice. Environment: `.venv/bin/python` (604-test baseline), `.venv/bin/ruff`, ASCII-only
-hard, co-author convention per AGENTS.md (`-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)", no
-`--trailer`, `</dev/null>`). Workflow per unit: brief -> implement -> independent adversarial review ->
-commit on PASS.
+**Next immediate step:** **the wire-freeze sweep**, then the first frontend slice. Environment:
+`.venv/bin/python` (646-test baseline), `.venv/bin/ruff`, ASCII-only hard, co-author convention per
+AGENTS.md (final `-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)"`, no `--trailer`, `</dev/null>`).
+Workflow per unit: brief -> implement -> independent adversarial review -> commit on PASS.
+
+### Integration pass -- DONE (merged, 2026-12-07)
+
+W1 absorbed (`660e591`) plus five E2E defect units on `feature/integration-e2e`, fast-forward merged
+at `8105f68`, branch deleted. The built path (real engine MCP subprocess + real LLM via OpenRouter,
+`nvidia/nemotron-3.5-lightning:free`) has now been driven end-to-end THREE times with a TestClient
+driver (`/tmp/dnt_e2e_final_driver3.py`, `/tmp/dnt_e2e_approve_driver.py` -- `/tmp` ephemeral):
+
+- **E2E-U1 `978fb0c`** -- llm_node invocation to the real langchain surface (`ainvoke`, public
+  `LLMAdapter.extract_content`); doubles re-pointed at the real contract; built-contract test added.
+- **E2E-U2 `3ccee6d`** -- failed turns observable: State `error` {stage, message} + bridge narration
+  + `_fresh_state` seed. (Retry/backoff + wire Error frame OUT of scope, flagged U2b.)
+- **E2E-U3 `590554c`** -- engine tool schemas bound: `EngineClient.list_tool_schemas` passthrough +
+  `register_tools` late-binding seam; fail-loud boot on schema-fetch failure. Non-blocking findings:
+  15/16 engine descriptions are EMPTY engine-side; the module-global `_DEPS` last-build-wins hazard
+  is pre-existing and WORSE than documented (two-dispatcher probe: A's turn ran on B's adapter).
+- **E2E-U4 `e10afb0`** -- tool loop closed: bounded tool-results tail rendered into the rebuilt
+  context (stateless per spec; no ToolMessage replay); recursion hard stop now logged + narrated.
+  Deferred+flagged: decline-blindness (declined gated tools leave no trace; re-proposal loops bounded
+  only by the recursion cap); `incremental_summary` is NOT a tool-result carrier.
+- **E2E-U5 `8105f68`** -- DEF-5/DEF-6 from live pass #2: dotted engine tool names 400 the whole
+  request (OpenAI function-name grammar) -- sanitize at bind, resolve before tier lookup
+  (`backend/harness/tool_names.py`); error channel now captures the provider body
+  (`LLMAdapter.describe_error`, 500-char ASCII-safe cap, str fallback). Reviewer non-blockers: cap
+  is pre-escape; collision ValueError in execute_tools crashes the node (not an error record).
+
+**Live verdict: PASS-with-notes.** Real narration on the wire; gated tool held -> `pending_approval`
+frame -> reaper auto-decline -> clean resume + consequence narration; approve round-trip verified in
+a dedicated run (gated `world.create` + `session.create` approved via wire -> executed, real dotted
+names, `gated: true`, narration references the world). Full chain proven live: sanitized bind ->
+model tool_calls -> resolve -> real `dice.roll` result -> `tool_results` -> narration quoting the roll.
+
+### Wire-freeze sweep carry list (now includes integration-pass items)
+Pre-existing: `messages.py:185-186` Resume docstring false seq claim; steer veto-only revisit;
+`request-lifecycle.md:271-272` in-flight marker; `session_start` absent from WIRE_CLIENT_TYPES/docs
+table; `request-lifecycle.md:104`; deferred `character.sheet` frame + player sheet-EDIT path;
+B7 flags (`encounter_get` missing, npc-only `character.list` scan); HB3-1 concurrent-SSE-same-conn_id;
+OBS-3 dead `HostServer` facade; dead `backend/wire/replay.py` `EventLog`; unregistered actions
+silently skipped; B2 flags (poll->acquire race, inline-await head-of-line blocking, non-dict result
+passthrough); S1 flags; U2b retry/backoff + wire Error frame; U4 decline-blindness.
+NEW from integration passes: DEF-6 capture unproven against a live provider 400 (unit-tested only);
+NEW-2 (unverified) -- scenario B narration claimed "no active world / two DM Narrators" while
+`world_bound` + `session_started` had fired and exactly one character existed: inspect
+`assemble_context` roster/encounter payload for a fresh room (LLM embellishment vs misleading
+context); NEW-4 (cosmetic) -- `approval_id: "approval-1"` reused within a turn; driver-side NEW-1
+(frame classifier must match `_TYPE`, not `kind`/`type`) is a /tmp-driver lesson only, product
+unaffected.
 
 Carried flags: HB3-1 concurrent-SSE-streams-same-conn_id; OBS-3 (`HostServer` facade dead code); stale
 `host_bridge.py:86` seq comment; S1 review flags (`gate_resolved` emit ordering, no try/finally
@@ -584,8 +621,8 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `f964f90` (docs: B7 close-out). `master` is at `f964f90`.
-  Recent history: `f964f90` (docs: B7), `c2d1385` (B7 U2), `f80b33e` (B7 U1), `623d297` (docs: B6),
-  `c0415ee` (docs: B6 U3), `3ca6bc7` (B6 U2), `62f942c` (B6 U1), `e55642a` (docs: B5).
-  `master` is ahead of `origin/master` (NOT pushed). Working tree clean except this CONTINUATION_PROMPT.md
-  update.
+- Latest commit at time of handoff: `8105f68` (E2E-U5), merged from `feature/integration-e2e`
+  (deleted). Recent history: `8105f68` (E2E-U5), `e10afb0` (E2E-U4), `590554c` (E2E-U3), `3ccee6d`
+  (E2E-U2), `978fb0c` (E2E-U1), `660e591` (W1), `2cb6a0f` (docs: B7), `f964f90` (B7 U4).
+  Test baseline: **646 passed**. `master` is ahead of `origin/master` (NOT pushed, by design).
+  Working tree clean except this CONTINUATION_PROMPT.md update.
