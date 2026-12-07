@@ -321,7 +321,8 @@ def test_crossroads_full_session_consistency(env):
     assert asyncio.run(_run("npc.get", {"npc_id": grik}))["npc"]["hp_current"] == 5
     assert asyncio.run(_run("character.get", {"character_id": mira}))["character"]["hp_current"] == 14
     assert asyncio.run(_run("character.get", {"character_id": odo}))["character"]["hp_current"] == 0
-    # character.list (scans ONLY characters/, so the 3 PCs, NPCs excluded).
+    # character.list (session-scoped via the session's character index, so the
+    # 3 session PCs are listed; NPCs are world entities and never indexed here).
     listed = asyncio.run(_run("character.list", {"session_id": session_id}))["characters"]
     listed = {entry["name"]: entry for entry in listed}
     assert set(listed) == {KAELEN, MIRA, ODO}

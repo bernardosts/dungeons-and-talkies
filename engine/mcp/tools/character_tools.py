@@ -168,42 +168,71 @@ def register(server, store):
             if session_id is None and world_id is None:
                 return wrap_keyed_array([], "characters")
 
-            # Enumerate the relevant directories: always characters/, plus
-            # npcs/ when a world_id is given.
-            directory_paths = [os.path.dirname(store.character_path("x"))]
+            if session_id is not None:
+                # Session scope: list EXACTLY the session's characters via the
+                # session's character index (the listing authority, matching the
+                # session.get roster precedent). store.get_session raises
+                # SESSION_NOT_FOUND for unknown ids -- fail explicit, never
+                # silent-empty.
+                session = store.get_session(session_id)
+                entities: list[dict] = []
+                for char_id in session.get("characters", []):
+                    try:
+                        entity = store.get_character(char_id)
+                    except (DntError, yaml.YAMLError):
+                        # Skip entries that fail to resolve or parse (defensive).
+                        continue
+                    entities.append(entity)
+            else:
+                # World scope: validate the world (WORLD_NOT_FOUND if missing),
+                # then scan BOTH entity directories and filter by each entity's
+                # world_id FIELD -- the scan enumerates everything; the field
+                # (not the directory) selects the world. NPCs are world entities
+                # and are included for world scope only.
+                store.get_world(world_id)
+                entities = []
+                for directory in (
+                    os.path.dirname(store.character_path("x")),
+                    os.path.dirname(store.npc_path("x")),
+                ):
+                    for path in glob.glob(os.path.join(directory, "*.md")):
+                        entity = _read_markdown_safe(path)
+                        if entity is None:
+                            # Skip files that fail to parse (defensive).
+                            continue
+                        if entity.get("world_id") != world_id:
+                            continue
+                        entities.append(entity)
+
+            # When both params are given, session scope wins for membership and
+            # the world_id field filter applies on top (a no-op on well-formed
+            # data: character.create copies the world from the session).
             if world_id is not None:
-                directory_paths.append(os.path.dirname(store.npc_path("x")))
+                entities = [entity for entity in entities if entity.get("world_id") == world_id]
+
+            if type is not None:
+                entities = [entity for entity in entities if entity.get("type") == type]
 
             characters: list[dict] = []
-            for directory in directory_paths:
-                for path in glob.glob(os.path.join(directory, "*.md")):
-                    entity = _read_markdown_safe(path)
-                    if entity is None:
-                        # Skip files that fail to parse (defensive).
-                        continue
-                    if type is not None and entity.get("type") != type:
-                        continue
-                    character_id = entity.get("id")
-                    name = entity.get("name")
-                    class_level = entity.get("class_level")
-                    hp_current = entity.get("hp_current") or 0
-                    hp_max = entity.get("hp_max") or 0
-                    if hp_current <= 0:
-                        status = "down"
-                    elif hp_current <= hp_max * 0.5:
-                        status = "wounded"
-                    else:
-                        status = "healthy"
-                    characters.append(
-                        {
-                            "id": character_id,
-                            "name": name,
-                            "class": entity.get("class"),
-                            "level": class_level,
-                            "hp": f"{hp_current}/{hp_max}",
-                            "status": status,
-                        }
-                    )
+            for entity in entities:
+                hp_current = entity.get("hp_current") or 0
+                hp_max = entity.get("hp_max") or 0
+                if hp_current <= 0:
+                    status = "down"
+                elif hp_current <= hp_max * 0.5:
+                    status = "wounded"
+                else:
+                    status = "healthy"
+                characters.append(
+                    {
+                        "id": entity.get("id"),
+                        "name": entity.get("name"),
+                        "class": entity.get("class"),
+                        "level": entity.get("class_level"),
+                        "hp": f"{hp_current}/{hp_max}",
+                        "status": status,
+                    }
+                )
             return wrap_keyed_array(characters, "characters")
         except DntError as exc:
             return error_envelope(exc)
