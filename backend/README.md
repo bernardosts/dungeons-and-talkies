@@ -26,7 +26,7 @@ Wire layer (`wire/`, Unit 3, WebSocket / SSE):
 
 - `dispatch.py` - routes an inbound message to a `DispatchAction` (e.g. `CANCEL`, `RUN_TURN`) and returns a `RouteResult`.
 - `ws_transport.py`, `sse_transport.py` - WebSocket and SSE transports serving the frontend over the wire contract.
-- `messages.py`, `seq.py`, `session_registry.py` - additional wire-layer support modules.
+- `messages.py`, `session_registry.py` - additional wire-layer support modules.
 
 Harness (`harness/`, Units 4-6):
 

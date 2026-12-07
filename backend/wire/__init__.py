@@ -37,7 +37,6 @@ from .messages import (
     _WireMessageBase,
     from_json,
 )
-from .seq import EventSequence
 from .session_registry import Connection, ConnectionRegistry, Role
 from .sse_transport import SSESession, SSEStream, format_event
 from .ws_transport import WebSocketAdapter, WebSocketSession, WirePushSink
@@ -62,7 +61,6 @@ __all__ = [
     "DmToolCall",
     "Error",
     "Event",
-    "EventSequence",
     "History",
     "Narration",
     "PendingApproval",
