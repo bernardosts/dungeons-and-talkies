@@ -1031,7 +1031,9 @@ def test_h2b_idle_cancel_emits_no_harness_state():
 def test_h2b_reaper_emits_reaped_with_run_seq():
     """H2b: a reaper timeout on a parked gate emits EXACTLY ONE harness_state(reaped)
     carrying the parked run's seq, BEFORE the auto-decline resumes the run (so the frame
-    precedes the decision choke point's gate_resolved). NO narration is emitted here (H4)."""
+    precedes the decision choke point's gate_resolved). (H4 now adds the slow-DM narration
+    AFTER this frame -- covered by test_h4_reaper_narrates_the_slow_dm_line; the "timed out"
+    guard below stays valid: the narration text is the doc's slow-DM line, not "timed out".)"""
     room_id = "room-h2b-reaped"
     _active_room(room_id)
     try:
@@ -1061,5 +1063,78 @@ def test_h2b_reaper_emits_reaped_with_run_seq():
             assert not any(et == "narration" and "timed out" in str(p) for _, et, p in events)
 
         asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+# --------------------------------------------------------------------------- #
+# H4: reaper narration line (request-lifecycle.md section 12: the reaper
+# "auto-decline[s] the gated tool with a narrated 'the DM is slow to respond;
+# nothing happens'"). Ruling surprise-2: THE DOC IS RIGHT, FIX THE CODE.
+# --------------------------------------------------------------------------- #
+
+
+def test_h4_reaper_narrates_the_slow_dm_line():
+    """H4: a reaper timeout emits EXACTLY ONE narration frame carrying the promised
+    slow-DM line, plus the (kept) harness_state(reaped) frame, in the order
+    reaped THEN narration (the lifecycle fact first, then the words). The
+    auto-decline decision dict itself is unchanged: {"action": "decline",
+    "approval_id": None}."""
+    room_id = "room-h4-reaper-narration"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            disp._reaper_timeout = 0.05
+            task = asyncio.create_task(disp.run_turn(room_id))
+            assert await _poll_until(
+                lambda: disp.run_state_for(room_id), dispatcher.RunState.PAUSED_AT_GATE
+            )
+            await task  # reaper auto-declines; the run then resumes and completes
+
+            # EXACTLY ONE narration frame with the promised text (any other
+            # narration the resumed run may produce is out of H4's scope).
+            narrations = [
+                (rid, p) for rid, et, p in events
+                if et == "narration" and p == {"text": dispatcher.REAPER_NARRATION_TEXT}
+            ]
+            assert len(narrations) == 1
+            # Exactly ONE harness_state(reaped) (H2b contract kept).
+            reaped_idx = [
+                i for i, (_, et, p) in enumerate(events)
+                if et == "harness_state" and p["state"] == "reaped"
+            ]
+            assert len(reaped_idx) == 1
+            narration_idx = [
+                i for i, (_, et, p) in enumerate(events)
+                if et == "narration" and p == {"text": dispatcher.REAPER_NARRATION_TEXT}
+            ]
+            assert len(narration_idx) == 1
+            # Emission order: harness_state(reaped) BEFORE the narration frame.
+            assert reaped_idx[0] < narration_idx[0]
+
+        asyncio.run(_run_graph_test(FakeEngine(), _gate_adapter_two_phase(), _body))
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_h4_reaper_auto_decline_dict_unchanged():
+    """H4: the reaper's returned decision is STILL the auto-decline dict
+    {"action": "decline", "approval_id": None} -- the narration is an extra
+    OBSERVABLE frame, not a change of the resume payload."""
+    room_id = "room-h4-decline-dict"
+    _active_room(room_id)
+    try:
+        async def _body(disp: HarnessDispatcher) -> None:
+            events: list[tuple[str, str, Any]] = []
+            disp.register_emitter(lambda rid, et, p: events.append((rid, et, p)))
+            disp._reaper_timeout = 0.05
+            future = asyncio.get_event_loop().create_future()
+            disp._decision_waiters[room_id] = future
+            decision = await disp._wait_for_decision(room_id)
+            assert decision == {"action": "decline", "approval_id": None}
+
+        asyncio.run(_run_graph_test(FakeEngine(), FakeAdapter(content="x"), _body))
     finally:
         ROOM_MANAGER.close_room(room_id)

@@ -26,6 +26,13 @@ logger = logging.getLogger(__name__)
 # change here (same convention as turn_graph.BRIDGE_TEXT).
 HARD_STOP_TEXT = "The moment fades -- the tale will resume when the dust settles."
 
+# Fixed system narration for the reaper auto-decline (Unit H4; request-lifecycle.md section 12:
+# "Interrupt hangs (DM does not decide) -> reaper: after a timeout, auto-decline the gated
+# tool with a narrated 'the DM is slow to respond; nothing happens' and continue"). The wording is
+# the doc's literal promise, kept verbatim. ASCII-only; change here (same convention as
+# HARD_STOP_TEXT).
+REAPER_NARRATION_TEXT = "the DM is slow to respond; nothing happens"
+
 
 class HarnessDispatcher:
     """Turn-graph host for one room: owns run state and exposes primitive accessors."""
@@ -361,8 +368,17 @@ class HarnessDispatcher:
             # H2b: the reaper firing is an observable lifecycle fact -- emit harness_state(reaped)
             # with the parked run's seq BEFORE returning the auto-decline (the guarded emitter
             # helper cannot raise, so the reaper path can never be poisoned by a dead room).
-            # NO narration is emitted here (H4 owns the "the gate timed out" narration).
+            # H4: the reaper's lifecycle fact (harness_state(reaped), kept from H2b) is
+            # followed by the narrated closing line the spec promises (request-lifecycle.md
+            # section 12), emitted as a NORMAL narrator-line event through the SAME seam the
+            # recursion hard stop's narration uses, guarded the same way: a closed/unknown
+            # room must NOT crash the reaper path.
             self._emit_harness_state(room_id, "reaped", self._turn_seqs.get(room_id, 0))
+            try:
+                if self._emitter is not None:
+                    self._emitter(room_id, "narration", {"text": REAPER_NARRATION_TEXT})
+            except Exception:  # noqa: BLE001, S110  # a closed/unknown room must NOT crash the reaper
+                pass
             return {"action": "decline", "approval_id": None}
         finally:
             self._decision_waiters.pop(room_id, None)
