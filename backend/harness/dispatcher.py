@@ -231,6 +231,8 @@ class HarnessDispatcher:
             "__canceled__": False,
             "turn_count": 0,
             "incremental_summary": "",
+            # Run-level lifecycle error record, cleared at run start (request-lifecycle.md:293).
+            "error": {},
         }
 
     def set_room_decision(self, room_id: str, decision: dict[str, object]) -> None:

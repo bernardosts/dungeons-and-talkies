@@ -284,7 +284,14 @@ def test_llm_node_empty_response() -> None:
 
 
 def test_llm_node_adapter_error_is_recorded_not_raised() -> None:
-    """An adapter failure is recorded in state['error'] and never crashes the node."""
+    """An adapter failure is recorded in state['error'] and never crashes the node.
+
+    NOTE (E2E-U2): this is a NODE-LEVEL contract test only. A direct node call
+    bypasses langgraph's channel filtering, so it proves nothing about the
+    State-survival of the error key -- that is how DEF-3 shipped green. Only the
+    graph-level test (test_graph_level_failed_turn_observability, via ainvoke)
+    proves the channel survives a compiled run.
+    """
     adapter = FakeAdapter(content="x", raise_on_invoke=True)
     tg.set_dependencies(_deps(FakeEngine(), adapter))
     result = asyncio.run(tg.llm_node(_base_state()))
@@ -676,6 +683,42 @@ def test_llm_node_emits_narration_through_emitter() -> None:
     assert payload == {"text": "the dragon appears"}
 
 
+def test_graph_level_failed_turn_observability() -> None:
+    """GRAPH-LEVEL (E2E-U2 / DEF-3): a failing adapter yields an observable failed turn.
+
+    Compiled graph + ainvoke ONLY: langgraph filters node returns against the declared
+    State channels, so a direct node call cannot prove the ``error`` key survives (that
+    blind spot is how DEF-3 shipped: the node-level test below passes against a key a
+    compiled run silently drops). Asserts, through ainvoke:
+      * final state carries error == {"stage": "llm_node", ...} (the dropped channel);
+      * the recording emitter captured EXACTLY ONE bridge narration frame (BRIDGE_TEXT);
+      * turn_complete was still emitted (fail-forward: the turn completes observably).
+    """
+    events: list[tuple[str, str, object]] = []
+    engine = FakeEngine()
+    adapter = FakeAdapter(raise_on_invoke=True)
+    deps = _deps_with_emitter(engine, adapter, events)
+    graph = _build_graph(deps)
+    result = asyncio.run(graph.ainvoke(_base_state()))
+
+    # 1. The error record SURVIVES the compiled run (pre-fix: langgraph drops the
+    #    undeclared "error" key, so result has no "error" and this assert fails).
+    assert result.get("error") == {"stage": "llm_node", "message": "model boom"}
+
+    # 2. Exactly ONE bridge narration frame -- at most one bridge per turn.
+    bridges = [
+        ev for ev in events if ev[1] == "narration" and ev[2] == {"text": tg.BRIDGE_TEXT}
+    ]
+    assert len(bridges) == 1
+    assert bridges[0][0] == "room-1"
+    assert len([ev for ev in events if ev[1] == "narration"]) == 1
+
+    # 3. Fail-forward: the turn still publishes turn_complete.
+    assert result["done"] is True
+    turn_complete = [ev for ev in events if ev[1] == "event" and ev[2] == {"kind": "turn_complete"}]
+    assert len(turn_complete) == 1
+
+
 def test_publish_emits_turn_complete_event() -> None:
     """A completed turn emits one (event, {kind: turn_complete}) event at the terminal node."""
     events: list[tuple[str, str, object]] = []
@@ -684,6 +727,66 @@ def test_publish_emits_turn_complete_event() -> None:
     asyncio.run(graph.ainvoke(_base_state()))
 
     turn_complete = [ev for ev in events if ev[1] == "event" and ev[2] == {"kind": "turn_complete"}]
+    assert len(turn_complete) == 1
+
+
+def test_dispatcher_fresh_state_seeds_error_channel() -> None:
+    """dispatcher._fresh_state() seeds error == {} at run start (request-lifecycle.md:293).
+
+    The State ``error`` channel is a plain overwrite field cleared per run; without
+    this seed a stale checkpoint error could leak into a fresh turn.
+    """
+    from types import SimpleNamespace
+
+    from backend.harness.dispatcher import HarnessDispatcher
+
+    class _StubManager:
+        """Minimal manager stub: _fresh_state reads room/steer/buffer only."""
+
+        def get_room(self, room_id: str) -> object:
+            return SimpleNamespace(
+                phase=SimpleNamespace(value="ACTIVE"),
+                session_id="session-1",
+                world_id="world-1",
+            )
+
+        def take_pending_steer(self, room_id: str) -> None:
+            return None
+
+        def flush_buffer(self, room_id: str) -> list[dict[str, Any]]:
+            return []
+
+    disp = HarnessDispatcher(
+        engine=None, adapter=None, tiers=None, saver=None, manager=_StubManager()  # type: ignore[arg-type]
+    )
+    state = disp._fresh_state("room-1")
+    assert state["error"] == {}
+
+
+def test_graph_level_error_path_survives_raising_emitter() -> None:
+    """Guard test (E2E-U2 Q3): a raising emitter must NOT crash the failed turn.
+
+    Simulates the fail-loud narration branch (RoomNotFoundError/RoomClosedError on
+    a closed/unknown room): the bridge emit inside llm_node's error path is guarded,
+    so the error is still recorded in State and the turn still publishes.
+    """
+    calls: list[tuple[str, str, object]] = []
+
+    def _closed_room_emitter(room_id: str, event_type: str, payload: object) -> None:
+        calls.append((room_id, event_type, payload))
+        if event_type == "narration":
+            raise RuntimeError("room closed")  # fail-loud narration branch
+
+    deps = _deps(FakeEngine(), FakeAdapter(raise_on_invoke=True))
+    deps["emitter"] = _closed_room_emitter
+    graph = _build_graph(deps)
+    result = asyncio.run(graph.ainvoke(_base_state()))
+
+    # The bridge emit was attempted (and swallowed), the error is recorded, the turn publishes.
+    assert ("room-1", "narration", {"text": tg.BRIDGE_TEXT}) in calls
+    assert result.get("error") == {"stage": "llm_node", "message": "model boom"}
+    assert result["done"] is True
+    turn_complete = [ev for ev in calls if ev[1] == "event" and ev[2] == {"kind": "turn_complete"}]
     assert len(turn_complete) == 1
 
 

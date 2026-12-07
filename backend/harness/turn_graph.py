@@ -120,6 +120,11 @@ def assemble_context(state: State) -> State:
     return result
 
 
+# Fixed system bridge narration for a failed turn (request-lifecycle.md section 12: "record the error,
+# narrate a short bridge, and continue"). ASCII-only; wording is a stakeholder sign-off item -- change here.
+BRIDGE_TEXT = "The thread slips -- say on, and we roll right back into it."
+
+
 # System prompt for the llm_node: the DM role (narrator, pace-keeper, referee) with one mechanical
 # driver enforced. ASCII-only.
 SYSTEM_PROMPT = (
@@ -164,7 +169,11 @@ async def llm_node(state: State) -> State:
 
     Idempotent; safe to run before every pass. Any exception while building/binding/invoking the model is
     recorded in state["error"] ({"stage": "llm_node", "message": ...}) with an empty response and empty
-    response_tools; the node never crashes the graph.
+    response_tools; the node never crashes the graph. On failure the node also narrates ONE fixed system
+    bridge (BRIDGE_TEXT) through the emitter (request-lifecycle.md section 12), GUARDED so a closed/unknown
+    room cannot crash the turn. One-bridge-per-turn invariant: the error path empties response_tools, so
+    should_continue rule 5 routes straight to publish -- the error path can never loop back through
+    llm_node within a turn. If a future change lets it loop, bridges would repeat.
     """
     adapter = _DEPS["adapter"]
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, *_build_context_messages(state.get("context") or {})]
@@ -178,6 +187,15 @@ async def llm_node(state: State) -> State:
         narration = adapter.extract_content(response) or ""
         response_tools = list(getattr(response, "tool_calls", []) or [])
     except Exception as exc:  # never crash; record stage/message and return an empty response  # noqa: BLE001
+        # Narrate the ONE system bridge (request-lifecycle.md:487-488). The emit is GUARDED: the bridge's
+        # narration branch is fail-loud (RoomNotFoundError/RoomClosedError propagate), and an unguarded emit
+        # here would crash the very turn this path reports. Fail-forward: the State error record (the primary
+        # observability) is returned regardless of whether the emit succeeds.
+        try:
+            if _DEPS is not None and _DEPS.get("emitter"):
+                _DEPS["emitter"](state["room_id"], "narration", {"text": BRIDGE_TEXT})
+        except Exception:  # noqa: BLE001, S110  # a closed/unknown room must NOT crash the turn
+            pass
         return {
             "error": {"stage": "llm_node", "message": str(exc)},
             "last_response": {"narration": "", "tools": []},
@@ -448,6 +466,9 @@ class State(TypedDict):
     dm_decision: dict[str, Any] | None
     done: bool
     __canceled__: bool
+    # Run-level lifecycle error record {stage, message} (request-lifecycle.md:293,484). Plain overwrite
+    # channel (NO Annotated reducer): last writer wins; cleared at run start (_fresh_state seeds {}).
+    error: dict[str, Any]
     turn_count: Annotated[int, increment]
     incremental_summary: str
 

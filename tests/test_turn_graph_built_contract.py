@@ -50,6 +50,20 @@ class _BindableFakeChatModel(FakeListChatModel):
         return self
 
 
+class _FailingFakeChatModel(_BindableFakeChatModel):
+    """A real-Runnable fake whose ASYNC surface raises (E2E-U2 / DEF-3).
+
+    Extends ``_BindableFakeChatModel`` (bind_tools -> self) but overrides
+    ``ainvoke`` -- the real async surface llm_node awaits -- to raise. This is a
+    genuine langchain Runnable failing on the real surface, so the failure
+    travels through the REAL LLMAdapter into the REAL compiled graph exactly
+    like a live endpoint failure would (no fake-contract illusion).
+    """
+
+    async def ainvoke(self, messages, **kwargs):
+        raise RuntimeError("model boom")
+
+
 class _RecordingEmitter:
     """Recording Emitter fake: captures every (room_id, event_type, payload)."""
 
@@ -135,6 +149,58 @@ def test_empty_narration_emits_no_frame() -> None:
     assert "error" not in result, f"llm_node fell into the error path: {result.get('error')}"
     assert result["narration"] == []
     assert emitter.events == [], f"expected no emitted frames, got {emitter.events}"
+
+
+# --- DEF-3: a failed turn is observable through the COMPILED graph ---------
+
+
+def _graph_state() -> dict:
+    """Minimal full-graph input (no engine needed: session_id None skips roster refresh)."""
+    return {
+        "room_id": "room-1",
+        "phase": "ACTIVE",
+        "session_id": None,
+        "objective": "Obj",
+        "context": {},
+        "narration": [],
+        "response_tools": [],
+        "pending_approvals": [],
+        "done": False,
+    }
+
+
+def test_failed_turn_observable_through_compiled_graph() -> None:
+    """A REAL Runnable raising on ainvoke, through the REAL LLMAdapter into the
+    COMPILED graph, yields an observable failed turn (E2E-U2, no fake contract).
+
+    Goes through graph.ainvoke ONLY: direct node calls bypass langgraph's
+    channel filtering, which is how DEF-3 (the undeclared ``error`` key
+    silently dropped from State) shipped green. Red pre-fix on the very first
+    assertion: the final state has no ``error`` key.
+    """
+    adapter = LLMAdapter(chat_model=_FailingFakeChatModel(responses=["unused"]))
+    emitter = _RecordingEmitter()
+    deps = {"adapter": adapter, "tools": [], "emitter": emitter, "checkpoint": None}
+    graph = tg.build_graph(deps)
+    result = asyncio.run(graph.ainvoke(_graph_state()))
+
+    # 1. The error record SURVIVES the compiled run (the dropped channel, pre-fix).
+    assert result.get("error") == {"stage": "llm_node", "message": "model boom"}
+
+    # 2. Exactly ONE bridge narration frame through the emitter.
+    bridges = [
+        ev for ev in emitter.events if ev[1] == "narration" and ev[2] == {"text": tg.BRIDGE_TEXT}
+    ]
+    assert len(bridges) == 1
+    assert bridges[0][0] == "room-1"
+    assert len([ev for ev in emitter.events if ev[1] == "narration"]) == 1
+
+    # 3. Fail-forward: the turn still publishes turn_complete.
+    assert result["done"] is True
+    turn_complete = [
+        ev for ev in emitter.events if ev[1] == "event" and ev[2] == {"kind": "turn_complete"}
+    ]
+    assert len(turn_complete) == 1
 
 
 # --- The trap itself: the sync invoke result cannot be awaited -------------
