@@ -51,11 +51,11 @@ Verified facts grounding this section (from /tmp/dnt_u5_graph_abort_research.md)
 
 ## 5. Non-replayable bookkeeping - `backend/harness/turn_bookkeeping.py`
 
-Harness-side set of aborted turn seqs. This is DISTINCT from `backend/wire/replay.py` (which replays committed wire state events by seq for frontend reconnect via `EventLog.events_after`) - do NOT conflate them (adversarial G5). Wire replay has no "turn" concept and does not map to cancel bookkeeping; it correctly replays the canceled turn's COMMITTED notify-tier events (they stay committed per harness.md section 8).
+Harness-side set of aborted turn seqs. This is DISTINCT from the wire replay path (`EventStore.replay` via `RoomSessionManager.replay_events`, which replays committed wire state events by seq for frontend reconnect) - do NOT conflate them (adversarial G5). Wire replay has no "turn" concept and does not map to cancel bookkeeping; it correctly replays the canceled turn's COMMITTED notify-tier events (they stay committed per harness.md section 8).
 
 "Non-replayable" means the HARNESS will not resume or re-run the canceled turn - checked via `is_aborted(seq)` by the dispatcher's gate loop and the reaper (adversarial G7, closed by marking aborted BEFORE any resume path can act, plus the terminal marker in section 4). It does NOT mean wire replay drops the turn's events.
 
-- A per-room set `aborted_turn_seqs: set[int]`, keyed to the turn's seq. Per-room scope lines up with per-room `EventLog`/`EventSequence` (seq.py assigns seqs per EventLog = per room) (adversarial G6, committed).
+- A per-room set `aborted_turn_seqs: set[int]`, keyed to the turn's seq. Per-room scope lines up with the per-room seq space of the event store (`EventStore` assigns seqs per room) (adversarial G6, committed).
 - Eviction policy: `clear_completed(seq)` when the turn completes successfully (done via publish); oldest-first removal at a bounded size (e.g. 1024) so the set does not grow unbounded across hundreds of canceled turns (adversarial G6, closed).
 - `mark_aborted(seq)` / `is_aborted(seq)` / `clear_completed(seq)`.
 
@@ -136,7 +136,7 @@ Host wiring (Unit 6 / H2, `cf8a7ca`, no longer a block):
 - abort.py: drive a 3-node StateGraph with AsyncSqliteSaver, request drain mid-run, assert clean stop + checkpoint remains resumable (integrity ok) - reproduces the research experiment in the test suite. mark_canceled: assert the abandoned checkpoint carries __canceled__.
 - turn_graph.py (U5-4): assert should_continue routes a state with __canceled__=True to "publish" (-> END); add unit tests for the new State field and routing short-circuit.
 - cancel.py: stubbed RunHandle for each of the three states (IDLE/PAUSED_AT_GATE/RUNNING); assert lock released, aborted marked, buffer preserved, engine untouched, correct CancelOutcome per state.
-- turn_bookkeeping.py: mark/is_aborted/clear_completed semantics + bounded eviction + replay-distinction assertion (does not touch wire EventLog).
+- turn_bookkeeping.py: mark/is_aborted/clear_completed semantics + bounded eviction + replay-distinction assertion (does not touch the wire replay path).
 - Full suite green; ruff clean; ASCII sweep (grep -qP '[^\x00-\xFF]').
 
 ## 13. Decomposition (localdev)

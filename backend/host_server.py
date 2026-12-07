@@ -45,7 +45,7 @@ from backend.wire.session_registry import Connection, ConnectionRegistry, Role
 from backend.wire.sse_transport import SSESession
 from backend.wire.ws_transport import WirePushSink
 
-__all__ = ["HostServer", "create_app"]
+__all__ = ["create_app"]
 
 
 # A handler maps (message, registry, sender connection) -> awaitable server events to push.
@@ -185,13 +185,6 @@ async def _inbound_endpoint(request: Request) -> Response:
 
 def _health_endpoint(request: Request) -> Response:
     return JSONResponse({"status": "ok"})
-
-
-class HostServer:
-    """Convenience facade holding the assembled host-server stack and routes."""
-
-    def __init__(self, app: Starlette) -> None:
-        self.app = app
 
 
 def create_app(

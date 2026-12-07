@@ -1,8 +1,8 @@
 """Harness-side record of canceled turns so they are never resumed or re-run.
 
-Distinct from backend/wire/replay.py (which replays committed wire state events by seq for
-frontend reconnect via EventLog.events_after). Wire replay has NO turn concept and does NOT
-map to cancel bookkeeping; the canceled turn's COMMITTED notify-tier events still replay.
+Distinct from the wire replay path (EventStore / RoomSessionManager.replay_events, which replays
+committed wire state events by seq for frontend reconnect). Wire replay has NO turn concept and
+does NOT map to cancel bookkeeping; the canceled turn's COMMITTED notify-tier events still replay.
 
 "Non-replayable" here means the HARNESS will not resume/re-run the canceled turn (checked via
 is_aborted by the dispatcher gate loop and reaper), NOT that wire replay drops its events.

@@ -40,10 +40,10 @@ class EventSequence:
         """Reset the counter so the next ``next()`` returns 1 again.
 
         Intended for a fresh/empty sequence (or a standalone one). Do not call
-        it on an ``EventSequence`` that an ``EventLog`` already owns and has
-        stored events against: the next ``append`` would re-request seq 1,
-        which the store already holds, so that append becomes a silent no-op
-        instead of a new event.
+        it on an ``EventSequence`` that an owner has already assigned seqs
+        against: the next ``next()`` would re-issue seq 1, which the owner has
+        already stored, making the next stored event collide with an existing
+        seq instead of getting a new one.
         """
         with self._lock:
             self._counter = 0
