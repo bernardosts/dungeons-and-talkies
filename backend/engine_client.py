@@ -13,6 +13,7 @@ Lifecycle::
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
@@ -60,6 +61,8 @@ class EngineClient:
         self._session: ClientSession | None = None
         self._exit_stack: contextlib.AsyncExitStack | None = None
         self._started = False
+        # Event loop captured at start(); typed sync read seams bridge onto it.
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     async def start(self) -> None:
         """Spawn the engine subprocess and complete the MCP handshake."""
@@ -82,6 +85,7 @@ class EngineClient:
             ClientSession(read, write)
         )
         await self._session.initialize()
+        self._loop = asyncio.get_running_loop()
         self._started = True
 
     async def list_tools(self) -> list[str]:
@@ -118,6 +122,57 @@ class EngineClient:
             self._exit_stack = None
         self._session = None
         self._started = False
+        self._loop = None
+
+    def character_list(self, session_id: str) -> list[dict]:
+        """List the session's characters as the public roster view (sync seam).
+
+        Typed adapter over the generic ``character.list`` tool: the engine
+        returns a keyed array ``{"characters": [...]}`` (see the engine's
+        ``wrap_keyed_array`` envelope); this unwraps it to the bare
+        ``list[dict]`` the turn graph's roster refresh consumes. Engine error
+        envelopes and unexpected result shapes raise :class:`EngineError`
+        (callers such as the graph node guard and keep their seeded data).
+
+        Sync by design: the graph node (``assemble_context``) is a synchronous
+        function that langgraph runs on a worker thread, so the coroutine is
+        bridged onto the engine event loop captured in :meth:`start`. Calling
+        this from the engine loop's own thread would deadlock, so it raises
+        :class:`EngineError` instead of blocking forever.
+        """
+        self._require_session()
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            raise EngineError("engine client is not started; call start() first")
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            raise EngineError(
+                "character_list must not be called from the engine event loop "
+                "thread; it blocks on the engine loop"
+            )
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self.call_tool("character.list", {"session_id": session_id}), loop
+            )
+        except RuntimeError as exc:
+            raise EngineError(
+                f"engine tool 'character.list' could not be dispatched: {exc}"
+            ) from exc
+        payload = future.result()
+        if isinstance(payload, dict) and "error" in payload:
+            raise EngineError(
+                f"engine tool 'character.list' failed: {payload['error']}"
+            )
+        characters = payload.get("characters") if isinstance(payload, dict) else None
+        if not isinstance(characters, list):
+            raise EngineError(
+                "engine tool 'character.list' returned unexpected result shape: "
+                f"{str(payload)[:200]}"
+            )
+        return characters
 
     async def __aenter__(self) -> Self:
         await self.start()
