@@ -49,17 +49,26 @@ class FakeResponse:
 
 
 class FakeBoundModel:
-    """Async bound model returned by FakeAdapter.bind_tools."""
+    """Bound model returned by FakeAdapter.bind_tools.
+
+    Mirrors the REAL langchain Runnable contract: ``invoke`` is SYNC (returns
+    the message directly) and ``ainvoke`` is the async surface the harness must
+    await (see tests/test_turn_graph_built_contract.py for the red-on-revert
+    proof against the real langchain surface).
+    """
 
     def __init__(self, adapter: FakeAdapter) -> None:
         self._adapter = adapter
 
-    async def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+    def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
         return FakeResponse(content=self._adapter.content, tool_calls=self._adapter.tool_calls)
+
+    async def ainvoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+        return self.invoke(messages)
 
 
 class FakeAdapter:
-    """Stand-in for the LLM adapter: bind_tools + _extract_content."""
+    """Stand-in for the LLM adapter: bind_tools + extract_content."""
 
     def __init__(self, content: str = "", tool_calls: list[dict[str, Any]] | None = None) -> None:
         self.content = content
@@ -68,16 +77,16 @@ class FakeAdapter:
     def bind_tools(self, tools: list[Any]) -> FakeBoundModel:
         return FakeBoundModel(self)
 
-    def _extract_content(self, response: FakeResponse) -> str:
+    def extract_content(self, response: FakeResponse) -> str:
         return response.content
 
 
 class SlowBoundModel(FakeBoundModel):
-    """Async bound model whose invoke is slow (simulates a long LLM call)."""
+    """Bound model whose async call is slow (simulates a long LLM call)."""
 
-    async def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+    async def ainvoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
         await asyncio.sleep(0.2)
-        return FakeResponse(content=self._adapter.content, tool_calls=self._adapter.tool_calls)
+        return self.invoke(messages)
 
 
 class SlowAdapter(FakeAdapter):
@@ -88,9 +97,12 @@ class SlowAdapter(FakeAdapter):
 
 
 class TwoPhaseBoundModel(FakeBoundModel):
-    """Bound model that emits tool_calls on the first invoke, narration-only after."""
+    """Bound model that emits tool_calls on the first call, narration-only after.
 
-    async def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+    Overrides the SYNC invoke; the inherited async ainvoke delegates to it.
+    """
+
+    def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
         if self._adapter._round == 0:
             self._adapter._round = 1
             return FakeResponse(content=self._adapter.content, tool_calls=self._adapter.tool_calls)
@@ -109,12 +121,12 @@ class TwoPhaseAdapter(FakeAdapter):
 
 
 class SlowResumeBoundModel(TwoPhaseBoundModel):
-    """Two-phase model whose post-gate (narration) invoke is slow, widening the
+    """Two-phase model whose post-gate (narration) call is slow, widening the
     RUNNING window of a resumed run so tests can poll it mid-resume."""
 
-    async def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+    async def ainvoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
         first_round = self._adapter._round == 0
-        response = await super().invoke(messages)
+        response = self.invoke(messages)
         if not first_round:
             await asyncio.sleep(0.3)
         return response

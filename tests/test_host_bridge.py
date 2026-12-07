@@ -81,7 +81,8 @@ class _RecordingAdapter:
         outer = self
 
         class _Bound:
-            async def invoke(self, messages: list[dict]) -> object:
+            # Mirrors the REAL langchain Runnable contract: sync invoke, async ainvoke.
+            def invoke(self, messages: list[dict]) -> object:
                 outer.seen_messages.append(messages)
 
                 class _Resp:
@@ -92,9 +93,12 @@ class _RecordingAdapter:
                 resp.tool_calls = []
                 return resp
 
+            async def ainvoke(self, messages: list[dict]) -> object:
+                return self.invoke(messages)
+
         return _Bound()
 
-    def _extract_content(self, response: object) -> str:
+    def extract_content(self, response: object) -> str:
         return response.content
 
 

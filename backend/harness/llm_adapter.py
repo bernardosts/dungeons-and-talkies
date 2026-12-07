@@ -68,9 +68,20 @@ class LLMAdapter:
         """Attach the given tools to the chat model for native tool calling.
 
         U4-4's llm_node attaches engine tool schemas here before invoking the
-        model so it can call them natively. Returns the bound model.
+        model so it can call them natively. Returns the bound model, which keeps
+        the langchain Runnable contract: ``invoke()`` is SYNC, ``ainvoke()`` is
+        the async surface (never await ``invoke()``).
         """
         return self._model.bind_tools(tools)
+
+    def extract_content(self, response: Any) -> str | None:
+        """Extract assistant text from a langchain message (public surface).
+
+        Delegates to the module-level ``_extract_content`` so the extractor
+        stays single-sourced; turn_graph calls this instead of reaching for a
+        private attribute that does not exist on this class.
+        """
+        return _extract_content(response)
 
     async def complete(
         self, messages: Sequence[Mapping[str, object]]
@@ -78,9 +89,11 @@ class LLMAdapter:
         """Run the chat model with the messages and return its text content.
 
         Per-call temperature/max_tokens are construction-time settings now;
-        invoke the model directly and return the assistant text.
+        invoke the model through langchain's async surface (``ainvoke`` -- the
+        sync ``invoke`` blocks the event loop and returns a bare message that
+        cannot be awaited) and return the assistant text.
         """
-        response = await self._model.invoke(list(messages))
+        response = await self._model.ainvoke(list(messages))
         content = _extract_content(response)
         if not content:
             raise LLMError("no content extractable from response")

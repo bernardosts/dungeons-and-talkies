@@ -634,7 +634,8 @@ class _W1RecordingAdapter:
         outer = self
 
         class _Bound:
-            async def invoke(self, messages: list[dict]) -> object:
+            # Mirrors the REAL langchain Runnable contract: sync invoke, async ainvoke.
+            def invoke(self, messages: list[dict]) -> object:
                 outer.seen_messages.append(messages)
 
                 class _Resp:
@@ -645,9 +646,12 @@ class _W1RecordingAdapter:
                 resp.tool_calls = []
                 return resp
 
+            async def ainvoke(self, messages: list[dict]) -> object:
+                return self.invoke(messages)
+
         return _Bound()
 
-    def _extract_content(self, response: object) -> str:
+    def extract_content(self, response: object) -> str:
         return response.content
 
 
@@ -663,10 +667,9 @@ class _W1BlockingAdapter:
         outer = self
 
         class _Bound:
-            async def invoke(self, messages: list[dict]) -> object:
-                outer.seen_messages.append(messages)
-                await outer.release.wait()
-
+            # Mirrors the REAL langchain Runnable contract: sync invoke, async ainvoke.
+            # The blocking park lives on the async surface (that is what the harness awaits).
+            def _resp(self) -> object:
                 class _Resp:
                     pass
 
@@ -675,9 +678,18 @@ class _W1BlockingAdapter:
                 resp.tool_calls = []
                 return resp
 
+            def invoke(self, messages: list[dict]) -> object:
+                outer.seen_messages.append(messages)
+                return self._resp()
+
+            async def ainvoke(self, messages: list[dict]) -> object:
+                outer.seen_messages.append(messages)
+                await outer.release.wait()
+                return self._resp()
+
         return _Bound()
 
-    def _extract_content(self, response: object) -> str:
+    def extract_content(self, response: object) -> str:
         return response.content
 
 

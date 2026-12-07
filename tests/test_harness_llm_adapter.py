@@ -27,7 +27,12 @@ class _FakeAIMessage:
 
 
 class _FakeChatModel:
-    """Minimal stand-in for a langchain ChatOpenAI that accepts injection."""
+    """Minimal stand-in for a langchain ChatOpenAI that accepts injection.
+
+    Mirrors the REAL langchain Runnable contract: ``invoke`` is SYNC (returns
+    the message directly) and ``ainvoke`` is the async surface. complete() must
+    drive ainvoke; awaiting the sync invoke would raise TypeError.
+    """
 
     def __init__(self, *, content="", tool_calls=None, reasoning_content=None):
         self.content = content
@@ -40,13 +45,16 @@ class _FakeChatModel:
         self.binded_tools = tools
         return self
 
-    async def invoke(self, messages):
+    def invoke(self, messages):
         self.invoked_messages = list(messages)
         return _FakeAIMessage(
             content=self.content,
             tool_calls=self.tool_calls,
             reasoning_content=self.reasoning_content,
         )
+
+    async def ainvoke(self, messages):
+        return self.invoke(messages)
 
 
 def _make_adapter(chat_model, **kwargs):

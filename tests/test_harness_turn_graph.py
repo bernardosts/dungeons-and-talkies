@@ -43,7 +43,12 @@ class FakeResponse:
 
 
 class FakeBoundModel:
-    """Async bound model returned by FakeAdapter.bind_tools.
+    """Bound model returned by FakeAdapter.bind_tools.
+
+    Mirrors the REAL langchain Runnable contract: ``invoke`` is SYNC (returns
+    the message directly) and ``ainvoke`` is the async surface the harness must
+    await. A double with only an ``async def invoke`` would mask the await-the-
+    sync-call defect (see tests/test_turn_graph_built_contract.py).
 
     ``raise_on_invoke`` lets a test simulate an adapter/model failure.
     """
@@ -51,14 +56,17 @@ class FakeBoundModel:
     def __init__(self, adapter: FakeAdapter) -> None:
         self._adapter = adapter
 
-    async def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+    def invoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
         if self._adapter.raise_on_invoke:
             raise RuntimeError("model boom")
         return FakeResponse(content=self._adapter.content, tool_calls=self._adapter.tool_calls)
 
+    async def ainvoke(self, messages: list[dict[str, Any]]) -> FakeResponse:
+        return self.invoke(messages)
+
 
 class FakeAdapter:
-    """Stand-in for the LLM adapter: bind_tools, _extract_content, optional failure."""
+    """Stand-in for the LLM adapter: bind_tools, extract_content, optional failure."""
 
     def __init__(
         self,
@@ -73,7 +81,7 @@ class FakeAdapter:
     def bind_tools(self, tools: list[Any]) -> FakeBoundModel:
         return FakeBoundModel(self)
 
-    def _extract_content(self, response: FakeResponse) -> str:
+    def extract_content(self, response: FakeResponse) -> str:
         return response.content
 
 

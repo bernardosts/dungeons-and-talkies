@@ -171,8 +171,11 @@ async def llm_node(state: State) -> State:
 
     try:
         bound = adapter.bind_tools(_DEPS["tools"])
-        response = await bound.invoke(messages)
-        narration = adapter._extract_content(response) or ""
+        # Real langchain Runnable contract: .invoke() is SYNC (returns an AIMessage that
+        # cannot be awaited) and .ainvoke() is the async surface. Awaiting .invoke() would
+        # block the event loop AND raise TypeError, swallowed by the error path below.
+        response = await bound.ainvoke(messages)
+        narration = adapter.extract_content(response) or ""
         response_tools = list(getattr(response, "tool_calls", []) or [])
     except Exception as exc:  # never crash; record stage/message and return an empty response  # noqa: BLE001
         return {
@@ -192,8 +195,9 @@ async def llm_node(state: State) -> State:
         narration_list = list(state.get("narration") or [])
 
     # Push the produced narration line to the transport (wire-free emitter via _DEPS). This is the live, per-line
-    # emission publish() promised: narration reaches the wire incrementally here, not batched at the terminal node.
-    if _DEPS is not None and _DEPS.get("emitter"):
+    # emission publish() promised: narration reaches the wire incrementally here, not batched at the terminal
+    # node. Emit only when there IS text: an empty narration frame would persist {"text": ""} store entries.
+    if narration and _DEPS is not None and _DEPS.get("emitter"):
         _DEPS["emitter"](state["room_id"], "narration", {"text": narration})
 
     return {
