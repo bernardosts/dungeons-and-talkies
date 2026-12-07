@@ -141,7 +141,7 @@ class SlowResumeTwoPhaseAdapter(TwoPhaseAdapter):
 
 
 class FakeEngine:
-    """Stand-in for the engine: async call_tool plus roster/encounter lookups."""
+    """Stand-in for the engine: async call_tool plus a roster lookup (real EngineClient surface)."""
 
     def __init__(self) -> None:
         self.call_log: list[tuple[str, dict[str, Any]]] = []
@@ -152,9 +152,6 @@ class FakeEngine:
 
     def character_list(self, session_id: str) -> list[dict[str, Any]]:
         return [{"name": "Hero", "hp_current": 10}]
-
-    def encounter_get(self, session_id: str) -> dict[str, Any]:
-        return {"status": "active", "participants": []}
 
 
 def FakeTiers() -> Any:

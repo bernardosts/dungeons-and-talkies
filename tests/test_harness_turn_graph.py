@@ -104,7 +104,12 @@ class FakeAdapter:
 
 
 class FakeEngine:
-    """Stand-in for the engine: async call_tool plus roster/encounter lookups."""
+    """Stand-in for the engine: async call_tool plus a roster lookup.
+
+    Matches the REAL EngineClient surface for the methods assemble_context uses:
+    call_tool + character_list only (no encounter_get -- that seam never existed
+    in production; the dead call was removed in the wire-freeze scoping fix).
+    """
 
     def __init__(self, raise_on_call: bool = False) -> None:
         self.call_log: list[tuple[str, dict[str, Any]]] = []
@@ -118,9 +123,6 @@ class FakeEngine:
 
     def character_list(self, session_id: str) -> list[dict[str, Any]]:
         return [{"name": "Hero", "hp_current": 10}]
-
-    def encounter_get(self, session_id: str) -> dict[str, Any]:
-        return {"status": "active", "participants": []}
 
 
 class FakeTiers:
@@ -243,13 +245,38 @@ def test_build_graph_compiles() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_assemble_context_refreshes_from_engine() -> None:
-    """With a session_id, roster/encounter are refreshed from the engine."""
+def test_assemble_context_refreshes_roster_encounter_stays_seeded() -> None:
+    """With a session_id, roster refreshes from the engine; encounter STAYS seeded.
+
+    V1 limitation (no encounter seam): the graph lacks an encounter_id, so the engine's
+    encounter.get is not usable -- context["encounter"] keeps its seeded value through
+    assemble_context and no encounter call is made. A healthy engine must leave
+    context["error"] empty: the pre-fix dead encounter_get call used to swallow an
+    AttributeError into context["error"] on every turn.
+    """
     engine = FakeEngine()
     tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
     result = tg.assemble_context(_base_state(session_id="session-1", context={}, roster=[], encounter=None))
     assert result["context"]["roster"] == [{"name": "Hero", "hp_current": 10}]
-    assert result["context"]["encounter"] == {"status": "active", "participants": []}
+    assert result["context"]["encounter"] is None  # seeded value kept (V1: no seam)
+    assert "error" not in result["context"]  # healthy engine -> no swallowed error envelope
+
+
+def test_assemble_context_engine_error_keeps_seeded() -> None:
+    """A raising character_list is recorded as context["error"]; the seeded roster is kept."""
+
+    class RaisingEngine(FakeEngine):
+        def character_list(self, session_id: str) -> list[dict[str, Any]]:
+            raise RuntimeError("engine boom")
+
+    engine = RaisingEngine()
+    tg.set_dependencies(_deps(engine, FakeAdapter(content="n")))
+    seeded = [{"name": "Custom", "hp_current": 5}]
+    result = tg.assemble_context(_base_state(session_id="session-1", context={}, roster=seeded, encounter=None))
+    assert result["context"]["error"] == {"stage": "assemble_context", "message": "engine boom"}
+    assert result["context"]["roster"] == seeded
+    assert result["roster"] == seeded
+    assert result["context"]["encounter"] is None
 
 
 def test_assemble_context_keeps_seeded_when_no_session() -> None:

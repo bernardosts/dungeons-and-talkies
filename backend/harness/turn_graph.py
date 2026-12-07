@@ -86,11 +86,14 @@ def should_continue(state: State) -> str:
 
 
 def assemble_context(state: State) -> State:
-    """Assemble the LLM context payload and refresh roster/encounter from the engine.
+    """Assemble the LLM context payload and refresh the roster from the engine.
 
-    Idempotent; safe to run before every LLM call. If session_id is set, roster and encounter
-    are refreshed from the engine. If any engine call raises, the error is recorded in the
-    result's "error" key and the seeded roster/encounter are kept (never crash).
+    Idempotent; safe to run before every LLM call. If session_id is set, the roster is
+    refreshed from the engine. Encounter is NOT in context in V1: the graph has no encounter
+    seam (the engine's encounter.get requires an encounter_id the graph does not have), so
+    context["encounter"] stays at its seeded value -- documented V1 limitation. If the engine
+    call raises, the error is recorded in the result's "error" key and the seeded roster is
+    kept (never crash).
 
     Tool-results feedback (E2E-U4): context carries the per-turn tool_results TAIL (last 10)
     so the next LLM pass sees the structured consequences of its own tool calls (the loop's
@@ -115,8 +118,7 @@ def assemble_context(state: State) -> State:
         try:
             engine = _DEPS["engine"]
             context["roster"] = engine.character_list(session_id)
-            context["encounter"] = engine.encounter_get(session_id)
-        except Exception as exc:  # never crash; record stage/message, keep seeded roster/encounter  # noqa: BLE001
+        except Exception as exc:  # never crash; record stage/message, keep seeded roster  # noqa: BLE001
             context["error"] = {"stage": "assemble_context", "message": str(exc)}
 
     result = {
