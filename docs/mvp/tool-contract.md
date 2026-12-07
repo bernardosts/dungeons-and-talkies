@@ -32,6 +32,8 @@ Because every CREATE/UPDATE baseline is `gated`, no entity-creation or consequen
 
 > **Argument convention.** The engine tools take **flat, positional parameters** (FastMCP derives the schema from the Python type hints). The harness calls them with those flat parameters - not a nested `{ entity: {...} }` wrapper. Each entry lists the actual parameters, the return envelope, the error codes the tool can emit, and the approval tier. Every tool returns either a success dict or an `error_envelope` (`{error: {code, message, details}}`); no tool ever raises.
 
+> **Wire-safe aliases (E2E-U5).** OpenAI-compatible APIs reject function names containing dots, so the LLM-facing bind presents wire-safe sanitized aliases (`.` -> `_`, e.g. `dice_roll`). This is a bind-time adapter detail only: the harness resolves the aliases back to engine names before tiering and execution, so all dotted names in this doc remain authoritative for the engine, the tiers registry, and `dm_tool_call`.
+
 ### world.create
 
 - **When to use:** Kickoff. Called once per world (one room = one world). The engine assigns the id.

@@ -39,6 +39,8 @@ Every approach prompt follows this skeleton:
 
 The envelope below is the **normalized internal shape** produced from the model's output (text blocks -> `narration`; `tool_use` blocks -> `tools`). It is what `llm_node` stores in `last_response` and what downstream nodes consume. It is an internal representation, not a format the LLM is asked to emit.
 
+> **Wire names (E2E-U5).** The bound functions carry wire-safe sanitized aliases (`dice_roll`, not `dice.roll`), so few-shot examples (section 4, item 6) and any injected tool list with when-to-use hints (section 4, item 2) must use the WIRE names. Execution-side artifacts (`tool_results`, the envelope above, logs) keep the dotted engine names - the harness resolves aliases back before tiering and execution.
+
 ```json
 {
   "narration": "The cellar reeks of rot. A giant rat lunges at Grog.",

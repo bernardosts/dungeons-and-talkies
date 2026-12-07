@@ -14,6 +14,8 @@ from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Interrupt
 
+from backend.harness.tool_names import build_wire_map, resolve_name, sanitize_schemas
+
 
 def replace(_prev, new):
     return new
@@ -202,7 +204,11 @@ async def llm_node(state: State) -> State:
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, *_build_context_messages(state.get("context") or {})]
 
     try:
-        bound = adapter.bind_tools(_DEPS["tools"])
+        # E2E-U5 (DEF-5): bind SANITIZED COPIES of the engine schemas -- the model sees
+        # wire-safe names (dice_roll), because OpenAI-compatible APIs reject dotted
+        # function names with a 400. deps["tools"] itself stays the verbatim engine list
+        # (single source of truth for both bind-sanitize and execute-resolve).
+        bound = adapter.bind_tools(sanitize_schemas(_DEPS["tools"] or []))
         # Real langchain Runnable contract: .invoke() is SYNC (returns an AIMessage that
         # cannot be awaited) and .ainvoke() is the async surface. Awaiting .invoke() would
         # block the event loop AND raise TypeError, swallowed by the error path below.
@@ -219,8 +225,17 @@ async def llm_node(state: State) -> State:
                 _DEPS["emitter"](state["room_id"], "narration", {"text": BRIDGE_TEXT})
         except Exception:  # noqa: BLE001, S110  # a closed/unknown room must NOT crash the turn
             pass
+        # E2E-U5 (DEF-6): capture the provider body when the adapter knows how to extract
+        # it (openai APIStatusError carries the actionable body in exc.response.text,
+        # which str(exc) drops). getattr probe: injected test adapters without the method
+        # fall back to str(exc); any failure of the describer itself also falls back.
+        describe = getattr(_DEPS.get("adapter"), "describe_error", None) if _DEPS is not None else None
+        try:
+            message = describe(exc) if callable(describe) else str(exc)
+        except Exception:  # noqa: BLE001  # describe_error must never raise; belt-and-braces
+            message = str(exc)
         return {
-            "error": {"stage": "llm_node", "message": str(exc)},
+            "error": {"stage": "llm_node", "message": message},
             "last_response": {"narration": "", "tools": []},
             "response_tools": [],
             "narration": list(state.get("narration") or []),
@@ -265,8 +280,17 @@ async def execute_tools(state: State) -> State:
     pending_approvals = list(state.get("pending_approvals") or [])
     tool_results: list[dict[str, Any]] = []
 
+    # E2E-U5 (DEF-5): map model-emitted WIRE names back to REAL engine names BEFORE the
+    # tier lookup. The tier registry is keyed by dotted names and defaults UNKNOWN tools
+    # to AUTO, so a sanitized name reaching get_tier would silently disable the DM
+    # approval gate. Built once per invocation from the SAME _DEPS["tools"] the bind
+    # step sanitized (no cross-call cache: register_tools may late-populate deps).
+    wire_map = build_wire_map(_DEPS.get("tools") or [])
+
     for call in response_tools:
-        name = call.get("name")
+        # Identity pass-through: real (dotted) names and unknown names are unchanged,
+        # so pre-sanitization fakes and hallucinated names behave as before.
+        name = resolve_name(call.get("name"), wire_map)
         args = call.get("args")
         try:
             tier = _DEPS["tiers"].get_tier(name, args)

@@ -140,6 +140,16 @@ class _SchemaFakeEngine(FakeEngine):
         return [dict(schema) for schema in SCHEMAS]
 
 
+def _sanitized(schemas: list[dict]) -> list[dict]:
+    """E2E-U5 (DEF-5): the expected bind argument -- shallow copies of the
+    schemas with wire-safe sanitized names (dots -> underscores); every other
+    key passes through untouched. llm_node binds sanitized copies, NOT the
+    verbatim dotted engine schemas."""
+    from backend.harness.tool_names import sanitize_name
+
+    return [{**schema, "name": sanitize_name(schema["name"])} for schema in schemas]
+
+
 def _active_room_unique(room_id: str) -> str:
     """Create an ACTIVE room with a UNIQUE invite code (kickoff gate requires
     phase == ACTIVE).
@@ -224,8 +234,8 @@ def test_bound_schemas_reach_model_via_compiled_graph() -> None:
 
     result = asyncio.run(graph.ainvoke(_graph_state("room-u3-bound")))
 
-    assert model.bound_tools == SCHEMAS, (
-        f"bind_tools must receive the schema list, got {model.bound_tools!r}"
+    assert model.bound_tools == _sanitized(SCHEMAS), (
+        f"bind_tools must receive the sanitized schema copies, got {model.bound_tools!r}"
     )
     assert result.get("error") == {}, f"llm_node fell into the error path: {result.get('error')}"
     assert result.get("done") is True
@@ -254,8 +264,8 @@ def test_dispatcher_register_tools_end_to_end() -> None:
             disp.register_tools([dict(schema) for schema in SCHEMAS])
 
             await disp.run_turn(room_id)
-            assert adapter.bound_tools == SCHEMAS, (
-                "post-registration turn must bind the registered schemas"
+            assert adapter.bound_tools == _sanitized(SCHEMAS), (
+                "post-registration turn must bind the sanitized registered schemas"
             )
 
         asyncio.run(_run_graph_test(_SchemaFakeEngine(), adapter, _body))
@@ -360,7 +370,7 @@ def test_gated_tool_leg_end_to_end() -> None:
             disp.set_room_decision(room_id, {"action": "approve", "approval_id": "approval-1"})
             await task
 
-            assert adapter.bound_tools == SCHEMAS, "the gated turn must bind the registered schemas"
+            assert adapter.bound_tools == _sanitized(SCHEMAS), "the gated turn must bind the sanitized registered schemas"
             assert ("character.create", {"session_id": "session-1", "name": "Gnome"}) in engine.call_log, (
                 f"approve must execute the gated tool, got {engine.call_log!r}"
             )

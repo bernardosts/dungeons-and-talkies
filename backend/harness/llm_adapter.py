@@ -2,6 +2,7 @@
 # Thin wrapper around a langchain ChatOpenAI-compatible chat model (langchain owns the HTTP client). Stdlib only.
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -82,6 +83,45 @@ class LLMAdapter:
         private attribute that does not exist on this class.
         """
         return _extract_content(response)
+
+    def describe_error(self, exc: BaseException) -> str:
+        """One-line error description for the State error record (E2E-U5 / DEF-6).
+
+        For openai APIStatusError-shaped exceptions (any exception exposing a
+        ``.response`` with ``.text``, else a parsed ``.body``), appends a
+        truncated (<=500 char), ASCII-escaped provider body -- ``str(exc)``
+        alone is just "Error code: 400 - Provider returned error" and drops
+        the actionable body. For ANY other exception (or missing/unreadable
+        body) returns ``str(exc)`` unchanged. All extraction is getattr-based
+        and defensive: this method NEVER raises. Response bodies never carry
+        the API key (it rides request headers); truncation bounds any echo of
+        request content per the no-secret-logging convention.
+        """
+        base = str(exc)
+        try:
+            resp = getattr(exc, "response", None)
+            text = ""
+            try:
+                raw = getattr(resp, "text", "")
+                if isinstance(raw, str):
+                    text = raw
+            except Exception:  # noqa: BLE001  # unreadable body -> fall through
+                text = ""
+            if not text:
+                body = getattr(exc, "body", None)
+                if body is not None:
+                    try:
+                        text = json.dumps(body, ensure_ascii=True)
+                    except Exception:  # noqa: BLE001  # unserializable body -> no snippet
+                        text = ""
+            if not text:
+                return base
+            snippet = text[:500]  # hard cap BEFORE escaping (escaping only widens)
+            snippet = snippet.encode("ascii", "backslashreplace").decode("ascii")
+            snippet = "".join(ch for ch in snippet if ch.isprintable())  # strip control chars
+            return f"{base} | provider body: {snippet}"
+        except Exception:  # noqa: BLE001  # describe_error must never raise; degrade to str(exc)
+            return base
 
     async def complete(
         self, messages: Sequence[Mapping[str, object]]
