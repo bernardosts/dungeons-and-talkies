@@ -156,9 +156,10 @@ pop_queued_run_turn. For v1 this serializes turns on the single-room lock.
 
 Seeds a complete LangGraph State from the room machine + the flushed buffer:
 - room_id, phase, world_id, session_id: from the RoomSession (ROOM_MANAGER.get_room).
-- recent_chat: the flushed buffer (every buffered line of the round) + a short prior window.
-  The buffer was flushed at intake (run_turn), so it is read via ROOM_MANAGER.flush_buffer
-  BEFORE begin_turn seeds it; subsequent passes trim to the window.
+- recent_chat: the flushed buffer (every buffered line of the round) ONLY; v1 seeds NO
+  prior window (v1 limitation). The buffer was flushed at intake (run_turn), so it is read via
+  ROOM_MANAGER.flush_buffer BEFORE begin_turn seeds it; subsequent passes trim recent_chat to
+  the last 10 entries.
 - turn_actor: the round's composite actor (each buffered line carries its own; the round is
   adjudicated in context - there is no single turn_actor).
 - dm_instruction: steer text, if this turn is a context steer.

@@ -136,7 +136,8 @@ Every turn the DM's LLM is fed:
 - Current session summary (the incremental summary flushed into the chronicle per the feed loop - data-model.md), giving a compact continuity anchor.
 
 At `run_turn`, the recent-chat window is the FLUSHED turn buffer (every buffered line of the
-round) plus a short prior window for continuity; subsequent passes trim to the window.
+round) ONLY; v1 seeds NO prior window (v1 limitation). Subsequent passes trim `recent_chat` to
+the last 10 entries (`recent_events` to the last 20).
 
 Cancel rollback (scoped to gated state): a CANCEL during a turn rolls back every GATED state change
 the LLM attempted (held in interrupt, so never committed); notify-tier changes already committed by
@@ -288,7 +289,7 @@ The harness must fail forward, never crash the run. The LangGraph State carries 
 
 - LLM exception/timeout -> retry with bounded backoff; on exhaustion, record the error, narrate a short bridge, and continue.
 - MCP tool raises an unexpected exception -> record it in `tool_results` as a structured error (not a crash). The harness feeds it back into context so the LLM narrates the failure and recovers (per prompt-strategy.md malformed-response handling).
-- MCP subprocess dies mid-run -> redrive: restart the subprocess. The engine has NO event dedup, so a replayed mutating call DUPLICATES state and events (replaying character.create makes a second PC; replaying encounter.update(status=completed) re-emits encounter_ended and re-sets outcome). Redrive therefore replays ONLY non-mutating calls (reads, dice.roll) or calls already known to have failed before any state change; mutating calls that may have partially applied are NOT replayed. On resume the harness reconciles against engine state (session.get / encounter.get) rather than trusting the replay.
+- MCP subprocess dies mid-run -> redrive: restart the subprocess. The engine has NO event dedup, so a replayed mutating call DUPLICATES state and events (replaying character.create makes a second PC; replaying encounter.update(status=completed) re-emits encounter_ended and re-sets outcome). Redrive therefore replays ONLY non-mutating calls (reads, dice.roll) or calls already known to have failed before any state change; mutating calls that may have partially applied are NOT replayed. Redrive reconciliation is NOT implemented: resume/redrive is event replay only -- the harness never reads engine state back (no session.get / encounter.get reconciliation pass; ruling: resume stays EVENTS-ONLY). A crashed-subprocess redrive with mutating calls is an untested edge case in the controlled single-room v1 test setting (v1 limitation).
 - Interrupt hangs (DM does not decide) -> reaper: after a timeout, the harness escalates by auto-declining the gated tool with a narrated "the DM is slow to respond; nothing happens" and continues, so 3-4 async players are not blocked by one absent DM.
 - max_iterations reached -> hard stop: record the error, publish a controlled closing narration, and end the turn cleanly.
 

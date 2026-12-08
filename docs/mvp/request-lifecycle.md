@@ -289,8 +289,9 @@ flushed lines are the round's input.
     world_id       = from room machine
     turn_actor     = the round's composite actor (see dispatcher, section 5)
     dm_instruction = steer text, if this turn is a context steer (section 3.2)
-    recent_chat    = the FLUSHED BUFFER (every buffered line of the round) + a short prior
-                     window for continuity; subsequent passes trim to the window (section 10)
+    recent_chat    = the FLUSHED BUFFER (every buffered line of the round) ONLY; v1 seeds NO
+                     prior window (v1 limitation); assemble_context trims to the last 10 entries
+                     (section 10)
     recent_events  = recent event-log tail (trimmed to window bounds, section 10)
     error          = {} (cleared at run start)
 
@@ -496,8 +497,10 @@ and recoverable (harness.md section 14, langgraph-design.md section 10):
   a second PC; replaying encounter.update(status=completed) re-emits encounter_ended and re-sets
   outcome). Redrive therefore replays ONLY non-mutating calls (reads, dice.roll) or calls already
   known to have failed before any state change; mutating calls that may have partially applied are
-  NOT replayed. On resume the harness reconciles against engine state (session.get / encounter.get)
-  rather than trusting the replay.
+  NOT replayed. Redrive reconciliation is NOT implemented: resume/redrive is event replay only --
+  the harness never reads engine state back (no session.get / encounter.get reconciliation pass;
+  ruling: resume stays EVENTS-ONLY). A crashed-subprocess redrive with mutating calls is an
+  untested edge case in the controlled single-room v1 test setting (v1 limitation).
 - Interrupt hangs (DM does not decide) -> reaper: after a timeout, auto-decline the gated
   tool with a narrated "the DM is slow to respond; nothing happens" and continue, so 3-4
   async players are not blocked by one absent DM.
