@@ -559,8 +559,13 @@ shape -- verify PC coverage when the frontend needs it); mid-fanout sink failure
 **Next immediate step:** the wire-freeze sweep is **DONE and merged** (`410c78e`,
 693-test baseline) -- see the "Wire-freeze sweep -- DONE" section below. Then: (1) the FIRST
 FRONTEND SLICE is the next work surface -- the wire contract is now a
-frozen candidate (harness_state + Error frame + SSE 409 all landed); (2) work the OPEN carry items
-in the carry-list section. Environment: `.venv/bin/python` (693-test baseline),
+frozen candidate (harness_state + Error frame + SSE 409 all landed). FRONTEND SESSIONS START
+FROM `docs/mvp/frontend-api.md` (`79f1921`): a standalone, code-free API reference -- connection
+lifecycle, all 12 client messages + 7 server events with round-trip-verified JSON shapes, seq/
+anchoring rules, the lifecycle semantics, a happy-path frame sequence, and known limitations.
+MAINTENANCE RULE (stakeholder): any wire/backend change must update frontend-api.md in the same
+unit. (2) work the OPEN carry items in the carry-list section. Environment: `.venv/bin/python`
+(693-test baseline),
 `.venv/bin/ruff`, ASCII-only hard, co-author convention per
 AGENTS.md (final `-m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)"`, no `--trailer`, `</dev/null>`).
 Workflow per unit: brief -> implement -> independent adversarial review -> commit on PASS.
