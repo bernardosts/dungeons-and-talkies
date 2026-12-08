@@ -1,42 +1,74 @@
 # Dungeons & Talkies
 
-A three-piece AI Dungeon Master platform. The **engine** is an MCP game
-server exposing 16 v1 tools (world, session, character, NPC, encounter, dice)
-over a filesystem-backed store. The **backend** is a harness that runs the
-LLM turn loop (LangGraph), owns room/session state, and serves a wire protocol
-to clients; it drives the engine strictly as an MCP client over stdio. The
-**frontend** is a dumb-pipe chat UI planned on top of that wire protocol.
+A chat app where a **human DM** runs a 3-4 player D&D 5e session. Players type
+what their characters do in the chat; an **LLM rules-engine** adjudicates those
+actions per the rules (rolls, damage, success/fail) and narrates the
+consequences; a persistent **MCP game engine** tracks every state change and
+persists it. The rules-engine LLM is NOT the DM in V1: the human DM narrates the
+scene, keeps the pace, and referees gated state changes (docs/mvp/harness.md
+section 6). Reconnecting clients replay the persisted events they missed, and
+the engine's event log is immutable.
 
-## Architecture and status
+## What it looks like in use
+
+- The DM creates a room and gets an invite code; players join with just a name
+  plus that code (identity lives in browser local storage -- no auth).
+- Players create characters and type lines like "I attack the goblin" or "I
+  search the room". Players never call tools directly -- only the rules-engine
+  LLM drives engine state.
+- Player chat accumulates in a per-room turn buffer. The DM says "run turn" --
+  the only trigger -- which flushes the whole buffer into ONE adjudicated round.
+- Gated state changes wait for DM approval (approve / reject / edit) during the
+  turn. The DM can steer, or CANCEL, which aborts the running turn and rolls
+  back every gated state change.
+- Between turns, the DM can also issue direct engine edits (`dm_tool_call`).
+- Narration streams back live over the wire (SSE) as the round resolves;
+  consequences reach players through that narration; direct `dm_tool_call`
+  results come back to the DM as events between turns.
+
+## Architecture at a glance
 
 | Piece       | Role                                                                  | Status                    |
 |-------------|-----------------------------------------------------------------------|---------------------------|
 | `engine/`   | MCP game server: 16 v1 tools, stdio transport, filesystem store        | Complete                  |
-| `backend/`  | Harness: LangGraph turn loop, room/session state, wire layer (HTTP/SSE + WS) | Complete, integration-tested |
-| `frontend/` | Dumb-pipe chat UI: renders wire messages, sends them back, no game logic | NOT built yet (folder holds only a README); this is the next work surface |
-
-Locked flow:
+| `backend/`  | Harness: LangGraph turn loop, room/session state, wire layer (HTTP/SSE) | Complete, integration-tested |
+| `frontend/` | Dumb-pipe chat UI: renders wire messages, sends them back, no game logic | NOT built yet; this is the next work surface |
 
 ```
 frontend -> backend harness -> MCP engine (stdio) -> filesystem store
 ```
 
-The backend never imports the engine package; it spawns
-`python -m engine.main` as a subprocess and talks MCP JSON over stdio
-(`backend/engine_client.py`). The backend owns chronicle state (room phases,
-turn buffer, LangGraph checkpoints); the engine owns world/entity state.
+The backend never imports the engine package; it spawns `python -m engine.main`
+as a subprocess and talks MCP JSON over stdio (`backend/engine_client.py`). The
+backend owns chronicle state (room phases, turn buffer, LangGraph checkpoints);
+the engine owns world/entity state. The backend IS the product carrier; any
+frontend is just one interchangeable dumb pipe against the wire contract.
 
-## Repository layout
+## Project status
 
-- `engine/` - MCP game server (core store/persistence + MCP tool layer).
-- `backend/` - harness backend (engine client, room state, wire layer, LangGraph harness, host server).
-- `frontend/` - reserved for the chat UI; not yet implemented.
-- `tests/` - pytest suite (engine unit/integration + backend harness/wire tests).
-- `docs/` - design docs; `docs/INDEX.md` is the map, `docs/mvp/` the scoped specs.
-- `pyproject.toml` - single installable package (packages: `engine`, `backend`).
-- `secrets/` - gitignored local material (LLM key etc.); never read by code directly.
+- **Engine: complete.** 16 locked v1 MCP tools across six modules (world,
+  session, character, npc, encounter, dice); every mutating tool auto-appends
+  an immutable event to the session log.
+- **Backend: complete and integration-tested (693 tests).** The
+  differentiators, one line each:
+  - Turn buffer -- chat accumulates per room; "run turn" flushes one
+    adjudicated round; a per-room lock serializes turns without dropping input.
+  - Approval tiers -- gated state changes hold for DM approve/reject/edit;
+    notify-tier changes commit immediately.
+  - Cancel/rollback -- CANCEL aborts the running graph mid-turn and rolls back
+    every gated change (held at the interrupt, never committed).
+  - Reaper -- a stuck approval gate is auto-declined after a timeout, so one
+    absent DM does not block 3-4 async players.
+  - Resume/replay -- reconnect with your last-seen `seq` and get everything you
+    missed replayed (works on CLOSED rooms too, read-only).
+  - `dm_tool_call` -- direct DM engine edits, only between turns; the result
+    comes back to the DM as one sender-only event.
+- **Frontend: NOT built.** It is the next work surface against the wire
+  contract (12 client message types, 7 server event types, round-trip
+  verified). Entry point: `docs/mvp/frontend-api.md`, generated from the
+  shipped code and kept in sync in the same unit as any wire change.
 
-## Install
+## Quickstart
 
 Requires Python >= 3.11.
 
@@ -48,47 +80,37 @@ pip install -e ".[dev]" # + pytest, pytest-asyncio, ruff, mypy
 The project virtualenv (`.venv/`) is NOT auto-activated: every command below
 assumes you either activate it or call `.venv/bin/...` explicitly.
 
-## Run the engine
-
-The engine is a stdio MCP server; it is normally launched as a subprocess by
-the backend. To run it standalone:
+Run the engine standalone (normally the backend spawns it as a subprocess):
 
 ```bash
 .venv/bin/python -m engine.main
 ```
 
-It reads/writes entity files under the data directory (see "Data directory"
-below, default `./dnt-data/`, overridable via `DNT_DATA_DIR`). Being a stdio
-server, it exits when its stdin closes.
-
-## Run the backend
-
-There is a single-process entry point:
+Run the backend (single-process entry point; it spawns the engine itself):
 
 ```bash
 .venv/bin/python -m backend.main
 ```
 
-This starts the uvicorn-served app with routes `/sse` (server events),
-`/inbound` (client messages, HTTP POST) and `/health`, on `DNT_HOST`
-(default `0.0.0.0`) and `DNT_PORT` (default `8000`). It spawns the engine
-subprocess itself over stdio.
+This serves `/sse` (server events), `/inbound` (client messages, HTTP POST) and
+`/health` on `DNT_HOST` (default `0.0.0.0`) and `DNT_PORT` (default `8000`).
 
-The LLM is an OpenRouter-compatible endpoint configured through environment
+The LLM is an OpenRouter-compatible endpoint configured via environment
 variables (`backend/harness/llm_adapter.py`): `OPENROUTER_BASE_URL`,
 `OPENROUTER_API_KEY`, `LLM_MODEL`. If any is missing, the backend still boots
 with a no-env fallback adapter; a turn then fails gracefully at LLM-call time
 instead of crashing boot.
 
-## Wire contract / docs
+## Repository layout
 
-- `docs/mvp/frontend-api.md` - the frontend entry point: standalone,
-  code-free reference for the wire protocol (connection lifecycle, all client
-  messages and server events, exact wire shapes). Generated from shipped code
-  and round-trip verified; keep it updated in the same unit as any wire change.
-- `docs/INDEX.md` - documentation map and reading order.
-- `docs/mvp/` - the scoped design specs (scope, harness, host bootstrap,
-  wire endpoints, tool contract, and others).
+- `engine/` - MCP game server (core store/persistence + MCP tool layer).
+- `backend/` - harness backend (engine client, room state, wire layer, LangGraph harness, host server).
+- `frontend/` - reserved for the chat UI; not yet implemented.
+- `tests/` - pytest suite (engine unit/integration + backend harness/wire tests).
+- `docs/` - design docs; `docs/INDEX.md` is the map, `docs/mvp/` the scoped specs.
+  Start frontend work at `docs/mvp/frontend-api.md` (the wire contract).
+- `pyproject.toml` - single installable package (packages: `engine`, `backend`).
+- `secrets/` - gitignored local material (LLM key etc.); never read by code directly.
 
 ## Engine tools (v1)
 
@@ -97,6 +119,20 @@ character, npc, encounter, dice). Each takes a flat JSON object and returns a
 plain-dict envelope (`{status, ...}` or `{error: {code, message}}`). The full
 argument/response spec is in `docs/mcp-interface.md`; the tool modules live in
 `engine/mcp/tools/`.
+
+## What V1 is NOT
+
+- **No multiple rooms.** One room only; multi-room/multi-world is a
+  post-validation problem (docs/mvp/harness.md section 2).
+- **No auth.** Identity is one name per browser, stored in browser local
+  storage (docs/mvp/harness.md section 2).
+- **No LLM-DM.** The DM is human in V1; an LLM scene-narrator DM is a post-MVP
+  extension (docs/mvp/harness.md section 6).
+- **No session-scoped NPC listing.** NPCs are world entities, reachable via the
+  world path or `npc.get` (docs/mvp/tool-contract.md).
+- **No character-sheet editing in the UI.** The sheet-fetch wire message is
+  deferred to the frontend slice; no wire frame carries sheet data
+  (docs/mvp/harness.md section 11; docs/mvp/frontend-api.md "Known limitations").
 
 ## Tests and lint
 
