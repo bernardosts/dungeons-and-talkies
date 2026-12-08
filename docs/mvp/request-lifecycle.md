@@ -121,8 +121,7 @@ Cancel (mid-turn): the DM's only mid-turn lever besides resolving a pre-commit g
 CANCEL. CANCEL is NOT a resume and NOT a new buffered turn: it ABORTS the graph and
 releases the per-room lock, rolling back every GATED state change the LLM attempted (held in
 interrupt, so never committed) while notify-tier changes stay committed per harness.md section
-8 (retraction of notify-tier changes is deferred to v2); a re-trigger reprocesses the whole
-round from the last stable state. Cancel during a gate-pause (section 8) aborts everything,
+8 (retraction of notify-tier changes is deferred to v2); a re-trigger reprocesses from the last stable state (the buffered round is NOT restored - see below). Cancel during a gate-pause (section 8) aborts everything,
 including the pending gate resolution (no resume). The buffer is NOT restored on cancel (v1 limitation): the buffer was already flushed into the
 canceled run's `recent_chat` context at run start and cancel has no restore path, so a re-run
 sees only chat lines typed after the canceled run started. A canceled turn is NOT replayable/redriven: the ENGINE event log carries

@@ -59,7 +59,7 @@ Harness-side set of aborted turn seqs. This is DISTINCT from the wire replay pat
 - Eviction policy: `clear_completed(seq)` when the turn completes successfully (done via publish); oldest-first removal at a bounded size (e.g. 1024) so the set does not grow unbounded across hundreds of canceled turns (adversarial G6, closed).
 - `mark_aborted(seq)` / `is_aborted(seq)` / `clear_completed(seq)`.
 
-Why a seq key: one `run_turn` = one round = one turn seq. Each turn seeds a fresh LangGraph State (fresh_state, request-lifecycle.md section 7). The canceled turn's seq is marked aborted; the re-run gets a new seq and reprocesses the preserved buffer from the last stable state.
+Why a seq key: one `run_turn` = one round = one turn seq. Each turn seeds a fresh LangGraph State (fresh_state, request-lifecycle.md section 7). The canceled turn's seq is marked aborted; the re-run gets a new seq. The buffer is NOT restored on cancel (v1 limitation): it was already flushed into the canceled run's `recent_chat` at run start and cancel has no restore path, so the re-run sees only chat lines typed after the canceled run started.
 
 ## 6. Lock release on cancel - no deadlock
 
@@ -88,7 +88,7 @@ The decision tree. Given a room_id and a RunHandle (stubbed in tests), it:
         # Common post-cancel actions (after any case):
         turn_bookkeeping.mark_aborted(turn_seq)  # non-replayable - BEFORE release/resume so reaper can't resurrect
         room_session.end_turn(room_id)           # release lock + clear thinking (no deadlock)
-        # Buffer is NOT cleared - the round is preserved for a re-run (preserve-on-cancel).
+        # Buffer is NOT restored - it was flushed into this run's context at run start; cancel has no restore path (v1 limitation).
         return CancelOutcome(case=state, lock_released=True, aborted=True)
 
 CancelOutcome carries: case (idle|PAUSED_AT_GATE|RUNNING), lock_released: bool, aborted: bool. The handler does NOT touch the engine (engine cannot undo committed events; notify-tier changes stay committed per harness.md section 8, retraction deferred to v2).
@@ -97,9 +97,9 @@ Escalation note (adversarial G10): the design reserves hard_cancel as an emergen
 
 Sync-worker guard (adversarial G11): if llm_node/execute_tools run synchronously and long-running, hard_cancel's Task.cancel() does not stop the worker thread promptly - it keeps running until completion and its return value is discarded. Guard those nodes' post-cancel side effects: do NOT double-append narration/tool_results and do NOT re-emit tool results for an abandoned sync worker (LangGraph persists checkpoints only at super-step boundaries, so a discarded node output is not checkpointed anyway).
 
-## 8. Preserve-on-cancel + re-run
+## 8. Cancel + re-run (v1 limitation: buffer NOT restored)
 
-On cancel the per-room turn BUFFER is NOT cleared (request-lifecycle.md section 3.3). A re-trigger reprocesses the whole round from the last stable state against the preserved buffered player lines. The canceled turn's gated results were held in interrupt (never committed) and are discarded automatically; fresh_state on the re-run does not inherit them. The canceled turn is excluded from harness resume/replay by its aborted seq.
+On cancel the per-room turn BUFFER is NOT restored (request-lifecycle.md section 3.3; v1 limitation). The buffer was already flushed into the canceled run's `recent_chat` at run start (`dispatcher._fresh_state` seeds from `manager.flush_buffer(room_id)`, and the buffer flush clears it), and cancel has no restore path - a re-triggered run sees only chat lines typed after the canceled run started, NOT the canceled round. The canceled turn's gated results were held in interrupt (never committed) and are discarded automatically; fresh_state on the re-run does not inherit them. The canceled turn is excluded from harness resume/replay by its aborted seq.
 
 ## 9. Reaper vs cancel precedence (adversarial G7/G8 closed)
 
@@ -135,7 +135,7 @@ Host wiring (Unit 6 / H2, `cf8a7ca`, no longer a block):
 - Unit tests per module (stdlib + langgraph only; standalone units import no engine/game logic).
 - abort.py: drive a 3-node StateGraph with AsyncSqliteSaver, request drain mid-run, assert clean stop + checkpoint remains resumable (integrity ok) - reproduces the research experiment in the test suite. mark_canceled: assert the abandoned checkpoint carries __canceled__.
 - turn_graph.py (U5-4): assert should_continue routes a state with __canceled__=True to "publish" (-> END); add unit tests for the new State field and routing short-circuit.
-- cancel.py: stubbed RunHandle for each of the three states (IDLE/PAUSED_AT_GATE/RUNNING); assert lock released, aborted marked, buffer preserved, engine untouched, correct CancelOutcome per state.
+- cancel.py: stubbed RunHandle for each of the three states (IDLE/PAUSED_AT_GATE/RUNNING); assert lock released, aborted marked, engine untouched, correct CancelOutcome per state. (The cancel handler does not touch the turn buffer - it is flushed at run start and NOT restored on cancel; section 8.)
 - turn_bookkeeping.py: mark/is_aborted/clear_completed semantics + bounded eviction + replay-distinction assertion (does not touch the wire replay path).
 - Full suite green; ruff clean; ASCII sweep (grep -qP '[^\x00-\xFF]').
 
