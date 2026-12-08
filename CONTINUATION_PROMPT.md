@@ -34,9 +34,9 @@ Frontend (chat app) -> Backend (room/session state machine + harness) -> MCP Ser
   a web chat app, a Telegram group room with a bot, a Discord bot, a CLI. None of them is special;
   they all translate between their platform and the same `messages.py` contract. The backend does not
   change per frontend.
-- **Frontend is DEFERRED.** Do NOT start frontend work until the backend is 100% ready (DoD achieved).
-  The frontend-readiness assessment below shows the frontend *could* be coded now against the live wire
-  contract, but the decision is to finish the backend first.
+- **Frontend was DEFERRED until the backend DoD was achieved -- NOW UNLOCKED.** The backend DoD is
+  achieved (B1-B7 + integration pass + wire-freeze sweep merged). FRONTEND SLICE-1 (the CLI dumb pipe)
+  is the active work surface; see "Next Session Focus" above.
 - **Consequence:** the wire contract must be FROZEN before more than one frontend is built, or every
   frontend breaks on every wire change. Per-frontend UX (approval as inline buttons in Telegram,
   DM-steer as a DM-only channel) is frontend adaptation, NOT backend work.
@@ -72,10 +72,10 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Status: the engine, wire layer, harness loop, CANCEL flow, host/dispatcher, HB2 bootstrap, HB3 room handlers (HB3-1..HB3-6 + HB3-8 + HB3-9 + HB3-10 + S1), B1 session kickoff (U1-U8), B2 (`dm_tool_call`), and B3 (resume/replay, U1-U3) are DONE and merged. All three landed via fast-forward merges (branches deleted after merge); master tip is `d661877`. See the "B1 session kickoff -- DONE", "B2 dm_tool_call -- DONE", and "B3 resume/replay -- DONE" sections below for details.
+## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), and FRONTEND SLICE-1 U1 (CLI wire client, bf67376) are DONE and merged. All landed via fast-forward merges (branches deleted after merge); master tip is `bf67376`, test baseline **697 passed**. See the per-milestone sections below for details.
 
 The engine (MCP server) is complete (see above). The backend has been built from
-scratch in ordered Units, all merged to `master` (current HEAD `d661877`):
+scratch in ordered Units, all merged to `master`:
 
 - **Unit 1 (shared helpers)** and **Unit 2 (state machine: room/session/turn-buffer)** - DONE, committed, reviewed.
 - **Unit 3 (wire layer - WebSocket/SSE)** - DONE, committed (U3-1..U3-6), reviewed PASS-WITH-FIXES. Wire layer complete.
@@ -213,111 +213,115 @@ scratch in ordered Units, all merged to `master` (current HEAD `d661877`):
   became `self._manager`; `host_server.py` builds the manager before the dispatcher and passes it in.
   The defect was worse than registered: every prod RUN_TURN hard-crashed with `RoomNotFoundError`.
 
-## What Was Done Just Now
+## What Was Done Just Now (current session)
 
-This session completed the two ratifed preflight-defect units plus a follow-up defect, each via the
-full loop (brief -> implement -> independent adversarial review -> coordinator re-verify -> commit ->
-merge), and refreshed this document:
+This session completed the docs truth-up arc and started FRONTEND SLICE-1, each via the full loop
+(brief -> implement -> independent adversarial review -> coordinator re-verify -> commit -> merge):
 
-- **HB3-5** `room.leave` + `unbind_connection` (merge `9cf19f0`), **HB3-6** minimal-v1 `steer`
-  (merge `4ee5d0c`) -- finishing HB3-1..HB3-6.
-- **HB3-9** creator = DM, fixing preflight **P2** (merge `9a3c5d3`).
-- **HB3-10** approval gate wired, fixing preflight **P1** (merge `2d9cc05`). Event-driven gate, proven
-  leak-free on the real assembled stack.
-- **S1** stale `run_state` on resume (merge `1f492fd`). One-line reset at the resume choke point; fixes
-  steer-refusal and cancel-branch corruption during resumed runs.
+- **Docs truth-up `a9d893c`** -- 20 exact edits across `cancel-flow.md`, `harness.md`,
+  `request-lifecycle.md`, `system-overview.md`, `wire-endpoints.md` fixing claims that contradicted
+  shipped code (cancel-buffer preserve-on-cancel, DM identity, join frames, encounter claims).
+- **Cancel-flow purge `bf46530`** -- the same preserve-on-cancel falsehood removed from
+  `cancel-flow.md` section 7 (4 edits + 1 coordinator-added in `request-lifecycle.md`).
+- **Redrive truth `676028b`** (ruling B1) -- resume-reconciliation + "short prior window" vaporware
+  struck as v1 limitations: redrive is EVENTS-ONLY, no reconciliation code exists.
+- **FRONTEND SLICE-1 U1 `bf67376`** -- the CLI dumb-pipe wire client. `frontend/cli/client.py`:
+  stdlib-only `WireClient` (SSE reader thread + queue, `start()`/`send()`/`next_frame(timeout)`/
+  `close()`), plus `tests/test_cli_client.py` (4 tests, hermetic host app over a self-bound ephemeral
+  socket). Test baseline 693 -> **697**. Independently adversarially reviewed (qwen 35B, xhigh):
+  17 break-tests, verdict BLOCK on `exc.text` -> fixed -> re-review PASS 17/17.
 
-The approval/gated-tool flow is now functional end-to-end (gate opens on `pending_approval`, `approval`
-routes, gate closes on resolve/cancel/reaper, `run_state` correct during resume), and the DM role works
-(HB3-9). Test count progression this arc: 383 -> 395 (HB3-5) -> 403 (HB3-6) -> 414 (HB3-9) -> 424
-(HB3-10) -> **425** (S1). `DispatchAction` count is **9**.
+### FRONTEND SLICE-1 U1 -- DONE (merged `bf67376`)
 
-Coordinator discipline that kept catching real problems (keep doing this): independently re-verify every
-subagent claim (branch, `git status --short`, full pytest, ruff, ASCII, forbidden-path diff, and READ the
-actual source diff -- not just the test pass); never trust a silent test run (a `/tmp` break-test with only
-`test_*` functions and no `__main__` runner exits 0 under bare `python` without executing anything --
-always run via `.venv/bin/python -m pytest <file> -q`); counter-prove new regression tests by disabling the
-fix and confirming the test FAILS (done for HB3-9 and S1).
+The first frontend slice: a minimal stdlib-only CLI "dumb pipe" over the frozen wire contract.
+Scope/layout approved by stakeholder (R1(a)): `frontend/cli/`, stdlib only, zero new deps.
 
-### Design decisions (locked for HB2)
-- **Transport = SSE** (was WebSocket-first in early drafts; corrected after an adversarial drift sweep
-  found the only working outbound path was `backend/wire/sse_transport.py`).
-- **Composition-in-lifespan:** the stack is assembled inside the Starlette ASGI `lifespan()` using an
-  `AsyncExitStack`; the routes just read components off `app.state`.
-- **`create_app(engine=, adapter=, saver=, db=)` injection:** injectable components are used as-is;
-  only the not-injected ones are built+entered. Tests inject so no real engine subprocess / checkpoint
-  DB is touched.
-- **Lazy engine lifecycle:** `EngineClient()` only constructed/entered in the built path (real uvicorn),
-  never in injected-path tests.
-- **Checkpoint DB default:** env `DNT_CHECKPOINT_DB`, else `./dnt-checkpoints.db`.
-- **Room binding deferred:** HB2 does NOT implement room.create/join/steer/resume/room.leave/dm_tool_call
-  handlers; those stay skipped (deferred to HB3).
+**U1 API surface** (`frontend/cli/client.py`): `class WireClient` with
+`__init__(base_url, conn_id, *, timeout=10.0)`, `start()` (opens `GET /sse/{conn_id}`, spawns the
+SSE reader daemon thread), `send(frame: dict) -> None` (POSTs to `/inbound` with `X-Conn-Id`),
+`next_frame(timeout)` (pull from the queue; raises sticky `StreamEndedError` at stream end),
+`close()` (idempotent, never raises). Exceptions: `WireClientError` base, `TransportError`,
+`StreamEndedError` (NOT a TransportError subclass). Non-goals: no reconnect, no resume/seq
+anchoring, no TLS, no auth, no async.
 
-### Verified real interface contracts (empirically, before/at implementation)
-- `HarnessDispatcher.__init__(self, engine, adapter, tiers, saver)` builds the graph **EAGERLY at
-  construction** (`build_graph(deps)` with `deps["checkpoint"]=saver`). The **saver must be entered
-  before** constructing the dispatcher.
-- `EngineClient.__init__(self, data_dir=None, *, command=None, args=None)` - an **async context manager**
-  (`__aenter__`/`__aexit__`).
-- `LLMAdapter.__init__(self, *, base_url=DEFAULT_BASE_URL, api_key=None, model=None, chat_model=None)`;
-  `default_adapter()` raises `LLMError` if OPENROUTER_BASE_URL/API_KEY/LLM_MODEL missing. **ChatOpenAI
-  requires BOTH a non-None `model` AND a non-empty `api_key` to construct** (verified empirically).
-- `AsyncSqliteSaver.from_conn_string(...)` (module path `langgraph.checkpoint.sqlite.aio`) is an **async
-  context manager** - must be entered via `stack.enter_async_context()`, NOT sync `enter_context()`
-  (which raises `TypeError` on async CMs).
-- `InMemorySaver()` is a ready-to-use `BaseCheckpointSaver` (no entering needed).
-- SSE: `WirePushSink.push`; `SSEStream.frames` drains the sink every 50ms and `format_event` yields
-  `data: <json>\n\n` (so the generator yields frames directly, no double-wrapping). `SSESession(sink,
-  conn_id, poll_interval=0.05)` is an async CM + async iterator; consume via a generator wrapper so
-  Starlette `aclose()` propagates to `SSESession.__aexit__`.
-- `dispatch.route(RouteInput(message, conn, registry)) -> RouteResult(.action, .room_id)` RAISES
-  `DispatchError`; `from_json(raw)` raises `WireValidationError` / `UnknownMessageType`;
-  `registry.register(conn_id, identity=None, role=Role.PLAYER) -> Connection`.
-- `HostBridge.register(session)` wires **11 actions** via `session.register_handler(action, fn)`:
-  RUN_TURN, APPROVAL, CANCEL, CHAT_APPEND, UNKNOWN, ROOM_CREATE, ROOM_JOIN, ROOM_LEAVE, STEER,
-  SESSION_START, DM_TOOL_CALL; each
-  handler returns `list[WireMessage]`. Handler contract since HB3-4: `(msg, registry, conn) ->
-  list[WireMessage]`. (`RESUME` remains unregistered and is silently skipped.)
+**Golden rules (LOCKED for all CLI units):**
+- `frontend/cli/client.py` is a DUMB PIPE -- stdlib ONLY (`urllib.request`, `threading`, `queue`,
+  `json`, `http.client`, `socket`). CLI **source** must NEVER import `backend/` or `engine/`;
+  only its **tests** may import backend. Done-gate grep:
+  `grep -nE 'import (backend|engine)|from (backend|engine)' frontend/cli/client.py frontend/cli/__init__.py`
+  must print nothing.
+- Done-gate (all must pass before commit): `.venv/bin/ruff check frontend/cli tests/test_cli_client.py`;
+  `timeout 120 .venv/bin/python -m pytest tests/test_cli_client.py --no-header -q` (4 passed);
+  full suite `timeout 300 .venv/bin/python -m pytest -q --no-header` (697 passed);
+  ASCII `LC_ALL=C grep -RP '[^\x00-\x7F]' --exclude-dir=__pycache__ frontend/cli tests/test_cli_client.py`
+  prints nothing; import-hygiene grep prints nothing.
 
-### Two defects found by independent adversarial review -- BOTH fixed + regression-tested
-Both were hidden because every test injected the engine/saver/adapter, so the **built path was never
-exercised**. Lesson: always add a regression test that runs the built (no-injection) path.
+**Verified transport facts (baked into the U1 brief; ground truth for U2-U4):**
+- Routes in `backend/host_server.py`: `GET /health`, `GET /sse/{conn_id}`, `POST /inbound`. Nothing else.
+- `POST /inbound`: header `x-conn-id`; missing -> 400 JSON `{"error": "missing or unknown connection id (X-Conn-Id)"}`.
+  Success AND malformed-JSON both return 200 with EMPTY body -- ALL real responses arrive on the SSE stream.
+  Unknown `conn_id` registers as PLAYER; a conn that ran `room.create` is DM.
+- `GET /sse/{conn_id}`: one stream per conn_id; second concurrent -> 409 JSON
+  `{"error": "sse stream already active for this connection"}`. Registers as `Role.PLAYER` on open.
+- Frames pushed with no subscribed stream are silently DROPPED => SUBSCRIBE-BEFORE-SEND:
+  `start()` before any `send()`.
+- `backend/wire/sse_transport.py` `format_event`: frame is exactly `data: <json>\n\n`.
+- Verified round-trip sample (real hermetic app): frame 0 =
+  `{'kind': 'room_created', 'payload': {'invite_code': '...', 'room_id': 'room-...'}, 'room_id': None, 'seq': 1, 'type': 'event'}`.
 
-1. **spec section 3 adapter fallback** (`host_server.py` `_build_adapter`): on `LLMError` it did
-   `return LLMAdapter()` with no args -> `ChatOpenAI(model=None)` -> uncaught pydantic `ValidationError`
-   at boot. This is the **production path** (`main.py` calls `create_app()` with no injection). The
-   reviewer's suggested single-arg fix `LLMAdapter(model="env-less-fallback")` was **INSUFFICIENT** --
-   ChatOpenAI also rejects a missing `api_key`. **Correct fix:** `LLMAdapter(model="env-less-fallback",
-   api_key="env-less-fallback")` (verified to construct with no LLM env vars). Turns then fail
-   gracefully at call time (`complete()` -> `LLMError` -> error event in graph state) instead of
-   crashing boot. Regression test: build with engine+saver injected, adapter NOT injected.
-2. **async CM entering** (`host_server.py` lifespan): the built path used `stack.enter_context()` (sync,
-   calls `__enter__`) on the async `EngineClient` and on `AsyncSqliteSaver.from_conn_string(...)` ->
-   `TypeError`. **Fix:** both changed to `stack.enter_async_context(...)`. Regression test: build with
-   engine+adapter injected, saver NOT injected, pointing `db` at a temp file (uses `TemporaryDirectory`).
+**Bugs found and fixed during U1 (all root-caused with traces, not guesses):**
+1. Double SSE connection -- the reader opened its own second stream, got 409, treated it as stream-end.
+   Fixed: the reader reads the response `start()` opened (never opens its own).
+2. `close()` teardown race -- dropped the thread reference before `.join()`. Fixed.
+3. SSE line terminator never stripped -- `readline()` INCLUDES `\n`, so `b'\n'` decoded to `'\n'`
+   which never equals `''`: the blank-line frame boundary never fired and NO frame was ever emitted.
+   Fixed with `removesuffix("\n")` then `removesuffix("\r")`.
+4. `close()` deadlock -- `HTTPResponse.close()` blocks forever while the reader thread is blocked in
+   `readline()` (buffered close waits on the in-progress read; verified with a minimal raw-socket repro
+   + faulthandler dumps). Fixed by shutting the socket down first
+   (`response.fp.raw._sock.shutdown(socket.SHUT_RDWR)` inside try/except (AttributeError, OSError)),
+   then join (timeout=2), then `response.close()` best-effort.
+5. Test fixture race -- `uvicorn.Server.servers` is assigned only inside `serve()`/`run()`, so the
+   fixture's `while not server.servers:` polling raised `AttributeError` nondeterministically. Fixed:
+   bind our own ephemeral socket, hand it via `server.run(sockets=[sock])`, port from `getsockname()`.
+6. Reviewer BLOCK: `exc.text` does not exist on `urllib.error.HTTPError` (every non-200 raised
+   `AttributeError` instead of `TransportError`). Fixed with `_http_error_detail(exc)` reading
+   `exc.fp.read()` (the server's JSON error body), fallback `exc.reason`, never raising.
 
-### Final verified state
-- Full suite: **425 passed** baseline (was 383 at the start of the HB3-5/6/9/10/S1 arc). `ruff` clean.
-  ASCII pure `0x00-0x7F` on every touched file. Branch `feature/b1-session-kickoff` at `ab7c4c8`; docs
-  (`harness.md`, `request-lifecycle.md`, new `session-kickoff.md`) are STAGED, not committed; the docs
-  commit lands immediately after this file update. Working tree: only this CONTINUATION_PROMPT.md change
-  pending (uncommitted at write time).
+**urllib/http.client/SSE facts verified this session (keep):**
+- `urllib.request.urlopen` returns `http.client.HTTPResponse`; `resp.fp` is `_io.BufferedReader`,
+  `resp.fp.raw` is `socket.SocketIO`, `resp.fp.raw._sock` is the live socket.
+- `readline()` includes the line terminator -- must strip for SSE frame boundary detection.
+- On server socket reset, `readline()` raises `ConnectionResetError: [Errno 104]` (not `b''`).
+- `urllib.error.HTTPError` has NO `.text`; use `code`/`reason`/`fp`.
+- urllib `Request.add_header` capitalizes keys -> header appears as `"X-conn-id"` (Starlette side is
+  case-insensitive).
+- `--faulthandler-timeout` is NOT a valid pytest arg in this repo; use
+  `faulthandler.dump_traceback_later(N, exit=True)` in a script instead.
+- Beware shell pipes masking pytest output: `pytest ... | tail` swallows the summary line and `$?`
+  is `tail`'s exit code. Redirect to a file instead.
 
-### Delegation lesson (IMPORTANT for continuity)
-Delegating HB2's *implementation* to the small model (`Spark-X2.6-4B-GGUF-cuda-local`) worked. But the
-**adversarial-review subagent hung FOREVER** (past turn 48) -- this was NOT a turn cap; the small model
-genuinely stalled on the verification step when handed a large combined "implement + verify" brief.
-Do NOT delegate a big combined task to it. Keep review tasks **small and focused**, or run the review
-manually (read files, write throwaway break-tests under `/tmp/`, run them). The coordinator
-independently reproduced BOTH defects above rather than trusting the reviewer (verification policy).
+### Delegation lessons (updated, IMPORTANT for continuity)
+- The 4B model (`Spark-X2.6-4B-GGUF-cuda-local`) on this local backend is SLOW and thrash-prone
+  (each model turn takes tens of seconds; a U1 implementer run spent ~47 min flailing on 3 bugs;
+  context compaction at ~65k tokens). The "hang" report on that run was a FALSE ALARM -- nothing
+  hung; it was slow inference. Keep 4B scope mechanical and small.
+- **Surgical-fix brief pattern (adopted):** the coordinator (35B) diagnoses and writes an exact-edit
+  brief with verbatim OLD/NEW text and an explicit STOP-and-report rule (if a check still fails after
+  all edits, STOP and report verbatim output -- never improvise). The 4B model only applies edits.
+  When the brief's own NEW text fails lint (ruff FURB188 twice), the coordinator fixes it directly
+  rather than re-dispatching.
+- Coordinator always re-verifies independently (re-runs tests, inspects code, reproduces reviewer
+  claims) before committing -- never trusts subagent reports. Reviewer claims are validated before
+  acting (the `exc.text` BLOCK was reproduced with a live `HTTPError` probe before editing).
+- `pkill -9 -f vim` SELF-KILLS the shell when run from a bash command whose own command line
+  contains "vim" (pkill -f matches the shell itself). Use `pkill -9 -x vim` or `pgrep -x vim` first.
 
-## Backend DoD: what remains before the backend is 100% ready
+## Backend DoD: ACHIEVED (historical record)
 
-A read-only frontend-readiness assessment (this session, full text in `/tmp/frontend-readiness.md`,
-load-bearing claims re-verified against source) mapped the frontend's needs (per `docs/mvp/harness.md`)
-against the actual backend. Headline: the backend core is solid and the frontend *could* be coded now
-against the live wire contract -- but per the backend-first decision above, the frontend is DEFERRED.
-The remaining backend work to carry the DoD:
+The backend DoD is DONE: B1-B7, the integration pass, and the wire-freeze sweep are all merged
+(see the per-milestone sections below and "Next Session Focus" above). The readiness assessment
+that opened this phase is preserved below as a historical record:
 
 | Unit | Scope | Status / evidence |
 |---|---|---|
@@ -330,14 +334,9 @@ The remaining backend work to carry the DoD:
 | **B7 roster/character data path** | **DONE** -- U1/U2/U4 merged to `master` (tip `f964f90`, branch `feature/b7-roster` deleted after fast-forward merge). U3 (server-side public-field filter) DEFERRED together with the sheet path by stakeholder ruling -- frozen contract recorded in harness.md. See the "B7 roster/character -- DONE" section below. | Full suite **604 tests** (was 597 after U1, 588 pre-B7). Independently adversarially reviewed per unit (deadlock-proven threading bridge; 9 break-tests; docs audit). |
 
 Plus an **end-to-end integration pass** (real engine subprocess + real LLM env -- the built path was
-historically under-tested; see the "Two defects" lesson). B3+B4+B5 were the largest and are DONE; B1
-carried the most design risk and is DONE. **The integration pass (W1 + E2E-U1..U5) is DONE.**
-Recommended order now: wire-freeze sweep -> first frontend slice.
-
-**Do not start the frontend until B1-B7 + the integration pass are done** (backend-first). When the
-backend is 100% ready, freeze the wire contract, then any frontend (web chat, Telegram bot, etc.) can
-be built against it. Before frontend coding, run the AGENTS.md-mandated adversarial review of
-`docs/mvp/harness.md` against the engine's actual 16-tool surface.
+historically under-tested). B3+B4+B5 were the largest and are DONE; B1 carried the most design risk
+and is DONE. **The integration pass (W1 + E2E-U1..U5) is DONE.** The wire-freeze sweep is DONE and
+merged; the wire contract is a frozen candidate. FRONTEND SLICE-1 is now underway (see above).
 
 ### B1 session kickoff -- DONE (merged)
 
@@ -438,15 +437,33 @@ B3 coordinator decisions (recorded for future units):
 
 ## Next Session Focus (NEXT SESSION)
 
-**Strategy: BACKEND-FIRST (locked -- see the Strategy decision under Architecture above).** The
-backend DoD is achieved: B1-B7 + the integration pass are merged, and the wire-freeze sweep is
-DONE and merged (fast-forward `7a65bfb..410c78e` -- see below). The next work surface is the FIRST
-FRONTEND SLICE against the frozen-candidate wire contract.
+**Strategy: BACKEND-FIRST (locked).** The backend DoD is achieved (B1-B7 + integration pass +
+wire-freeze sweep all merged). The work surface is now **FRONTEND SLICE-1**: the CLI dumb pipe
+over the frozen wire contract, per `docs/mvp/frontend-api.md`. U1 (wire client) is DONE and
+merged (`bf67376`). Remaining units in dependency order, each a full localdev pipeline
+(brief -> implement -> independent adversarial review -> commit on PASS -> merge):
 
-**HB3-1..HB3-6 + HB3-8 + HB3-9 + HB3-10 + S1, B1 (U1-U8), B2, B3 (U1-U3), and B4 (U1-U3) are DONE and merged.**
-Preflight **P1-P5 are ALL FIXED**. The wire-freeze sweep (S1-S4 scoping, A1-A6, harness_state
-H1-H4 + docs, SSE 409, Error frame, seq.py deletion) is DONE and merged (fast-forward
-`7a65bfb..410c78e`, branch deleted).
+- **U2** `frontend/cli/session.py` -- lifecycle: `room.create` -> learn `room_id` from the
+  sender-only `room_created` event -> `session_start` -> `chat` -> `run_turn` -> terminal
+  `harness_state`. Stdlib only; no backend/engine imports in source.
+- **U3** `frontend/cli/approval.py` -- gate flow (`pending_approval` -> `approval`), exercised
+  via the fake-adapter seam (`create_app(adapter=...)`, matching `tests/test_host_server.py`);
+  live-LLM gate proof deferred to ops mode (R1 resolved).
+- **U4** `frontend/cli/__main__.py` -- REPL; MUST distinguish stream-end from transport error
+  and print a loud warning (R2: the DM role dies with the SSE stream; a drop forces a new room).
+
+Out of slice 1: steer channel, `dm_tool_call`, resume/reconnect, join/multi-client, `edit`
+approval decisions, history rendering.
+
+**U1 facts to carry into U2-U4** are in the "FRONTEND SLICE-1 U1 -- DONE" section above
+(API surface, golden rules, done gate, verified transport facts, urllib/SSE facts).
+Test baseline: **697 passed**. `master` tip `bf67376`, ahead of `origin/master` by 6 commits
+(not pushed -- push is a stakeholder decision).
+
+Housekeeping candidates: ~120 leftover `/tmp/dnt-events-*` temp dirs from hermetic
+`JsonlEventStore` runs are not cleaned up. Later doc debt: `cancel-flow.md` section 7
+pseudocode diverges from shipped `handle_cancel`; `recent_events` seeded empty and never
+populated.
 
 ### B4 history snapshot -- DONE (2026-07-29)
 
@@ -730,20 +747,18 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `2bfffcf` (docs: rewrite the README around the product,
-  not the machinery) on `master`. Post-sweep unit chain, all fast-forward merged and branches
-  deleted: `f3410b3` (frontend-api.md), `79f1921` (wire-endpoints truth-up), `3b48b45`
-  (continuation artifact), `4aa1bd0` (README rewrite + missing runtime deps declared),
-  `b8da1b4` (dependency ranges tightened to major-bounded floors), `2bfffcf` (README product
-  rewrite).
-  Test baseline: **693 passed**. `master` is in sync with `origin/master` (pushed;
-  repo is PUBLIC at github.com/bernardosts/dungeons-and-talkies -- leak sweep of full
-  history ran clean before flipping visibility).
+- Latest commit at time of handoff: `bf67376` (Add stdlib-only CLI wire client (U1, frontend
+  slice 1)) on `master`. Recent chain, all fast-forward merged and branches deleted:
+  `a9d893c` (docs truth-up, 20 edits), `bf46530` (cancel-flow purge), `676028b` (redrive
+  truth / ruling B1), `0505b7d` (continuation artifact), `2bfffcf` (README product rewrite),
+  `bf67376` (CLI U1 wire client).
+  Test baseline: **697 passed**. `master` is AHEAD of `origin/master` by 6 commits (not pushed;
+  push is a stakeholder decision; repo is PUBLIC at github.com/bernardosts/dungeons-and-talkies).
   Working tree clean except this CONTINUATION_PROMPT.md update.
-- Doc/code contradictions surfaced by the README review (NOT yet fixed -- candidate
-  doc truth-up unit): (a) `docs/mvp/harness.md` sections 6/7 (lines ~115, 142, 188, 244,
-  301) and `request-lifecycle.md:126` claim the buffered round is PRESERVED on cancel, but
-  the code flushes/clears the buffer at run start (`dispatcher.py:434`, `turn_buffer.py:25`)
-  with no restore path -- a re-trigger after CANCEL reprocesses only lines typed after run
-  start; (b) `harness.md` section 1 says "with an LLM as Dungeon Master" while section 6
-  says the rules-engine LLM is NOT the DM (the README sides with section 6).
+- Doc/code contradictions from the README review: FIXED by the docs truth-up arc
+  (`a9d893c` + `bf46530` + `676028b`) -- the preserve-on-cancel falsehood is purged from
+  `harness.md`, `request-lifecycle.md`, and `cancel-flow.md`; redrive/reconciliation claims
+  struck as v1 limitations. Remaining doc debt (later units): `cancel-flow.md` section 7
+  pseudocode diverges from shipped `handle_cancel`; `recent_events` seeded empty and never
+  populated; harness.md "Cold start" first bullet frame list incomplete (omits sender-only
+  RoomStatus on join + join/resume snapshot).
