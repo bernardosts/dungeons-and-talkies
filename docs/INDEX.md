@@ -21,6 +21,7 @@ Folder `mvp/` holds the scoped deliverables for the first version. Each is a sel
 | [scope.md](mvp/scope.md) | LOCKED | Engine MVP: the 16-tool vertical slice (world/session/character/NPC + minimal encounter + dice), in/out of scope, and the model-discipline risk it mitigates. This is the deliverable the harness drives against. |
 | [harness.md](mvp/harness.md) | LOCKED | Interface/harness MVP: the chat app contract (registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility) plus the frontend <-> backend wire contract. This is what drives the engine. |
 | [system-overview.md](mvp/system-overview.md) | LOCKED | High-level architecture of the whole MVP: the three pieces (engine, backend+harness, frontend), the harness/engine boundary, the bounded LLM loop, transport/process model, and safety constraints. Read this to see how all pieces fit together. |
+| [frontend-api.md](mvp/frontend-api.md) | IMPLEMENTED | Standalone, code-free API reference for the FRONTEND chat app: HTTP/SSE connection lifecycle, all 12 client messages and 7 server events with exact wire shapes, seq/anchoring rules, a verified happy-path frame sequence, and known limitations. Generated from the shipped code at `48b2aa7`; any wire/backend change must update this doc in the same unit. |
 
 ### Harness Implementation Specs
 

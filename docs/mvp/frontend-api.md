@@ -1,0 +1,658 @@
+# Frontend API Reference (Wire Protocol, as Shipped)
+
+> **What this doc is.** A standalone, code-free API reference for the FRONTEND team building the
+> chat app. Everything a frontend needs to open a connection, send messages, and consume events is
+> here. You do NOT need to read backend code or other architecture docs to build against it.
+>
+> **Maintenance rule (stakeholder constraint).** This doc is generated from the shipped code at
+> commit `48b2aa7`. If the wire or backend changes, this doc MUST be updated in the same unit.
+> The code is the only source of truth; where this doc and any other document disagree, the code
+> wins.
+>
+> **Relationship to `docs/mvp/wire-endpoints.md`.** `wire-endpoints.md` is the backend-facing
+> status document (unit history, open items, emission provenance). This doc is the
+> frontend-consumption view of the same protocol. Both were verified against the code at `48b2aa7`.
+
+Schemas live in `backend/wire/messages.py`: 12 client message types
+(`WIRE_CLIENT_TYPES`) and 7 server event types (`WIRE_SERVER_TYPES`). Every field below was
+verified field-by-field against those dataclasses and their `to_json()` output.
+
+---
+
+## 1. Framing basics
+
+- Every frame is exactly one JSON object.
+- The envelope carries `type` (always present) and `room_id` (always present; `null` for
+  `room.create`, for `room.join` on an invite-code join, and for ALL server events).
+- Optional payload fields (`Narration.speaker`, `Approval.edits`, `SessionStart.title`) are
+  omitted from the JSON when unset.
+- Serialization is deterministic (`json.dumps(..., sort_keys=True, separators=(",", ":"))`), so
+  frames are byte-stable. Field order in the examples below is cosmetic only; parse by key.
+- Inbound parsing (`from_json`) rejects: non-object JSON, missing/non-string `type`, unknown
+  `type`, bad `room_id` per type, missing required payload fields, an `approval.decision` outside
+  `approve | reject | edit`, and a non-integer `resume.seq`. Rejections are delivered to you as
+  `error` events (see section 2), not as HTTP errors.
+
+### HTTP surface (host_server.py)
+
+The deployed app mounts exactly three routes:
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/health` | GET | Liveness. Returns `{"status": "ok"}`. |
+| `/sse/{conn_id}` | GET | Open the outbound server-event stream (SSE, `text/event-stream`). |
+| `/inbound` | POST | Send one client frame (raw JSON body). |
+
+A WebSocket transport exists in the codebase (`backend/wire/ws_transport.py`) but is NOT mounted
+by the server; SSE + `POST /inbound` is the deployment surface. Logical frames are identical
+either way.
+
+---
+
+## 2. Connection lifecycle
+
+### 2.1 The connection id (`X-Conn-Id`)
+
+You pick a connection id (a random string). It identifies your client session and travels as the
+`X-Conn-Id` header on every `POST /inbound`.
+
+- Missing `X-Conn-Id` header: HTTP 400 with `{"error": "missing or unknown connection id (X-Conn-Id)"}`.
+- Unknown `X-Conn-Id`: the server registers it on the fly as a `PLAYER` (register-if-absent). It
+  is never rejected. If no SSE stream is open for that id yet, frames you would receive are
+  silently dropped (the sink push is a no-op).
+- A KNOWN `X-Conn-Id` is never re-registered or demoted by sending frames: a connection that is
+  the DM of a room stays the DM.
+
+### 2.2 Opening the stream (`GET /sse/{conn_id}`)
+
+- Opens a `text/event-stream`; each frame is delivered as `data: <json>\n\n`.
+- If `conn_id` is not yet in the registry, it is registered as `PLAYER`. An existing record (e.g.
+  one created by `room.create`) is never overwritten.
+- **409 rule**: a second concurrent stream on the same `conn_id` is rejected with HTTP 409
+  (`{"error": "sse stream already active for this connection"}`). One stream per conn_id, always.
+- **Teardown**: when the stream ends (disconnect, error, or normal end), the server removes the
+  connection record from the registry entirely. Consequences:
+  - A later `GET /sse/{conn_id}` succeeds (the 409 mark is released).
+  - The connection is re-registered fresh as `PLAYER` -- any DM role held by that conn_id did NOT
+    survive the disconnect (see section 7, limitation L1).
+
+### 2.3 Reconnect = resume, never a parallel stream
+
+Do not open a second stream for the same conn_id (you would get 409). On reconnect:
+
+1. `GET /sse/{conn_id}` again (fresh stream, fresh registry record).
+2. Send `resume` with `room_id` and your last-seen `seq` (section 6) to replay everything you
+   missed, plus a live run-state snapshot if a run is active.
+
+`resume` also works on CLOSED rooms (read-only replay). `room.join` refuses CLOSED rooms.
+
+---
+
+## 3. Client -> server messages (12)
+
+Send each as the raw JSON body of one `POST /inbound` (with `X-Conn-Id`). The HTTP response is
+always `200` with an empty body -- everything you receive comes back as server events on the SSE
+stream. Role gates and guard violations arrive as `error` events, never as HTTP error codes.
+
+"Sender-only" = only your connection receives the frame. "Room-wide" = every connection bound to
+the room receives it.
+
+### 3.1 `room.create` -- bootstrap a new room (creator becomes DM)
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | null | must be absent/null (bootstrap; no room exists yet) |
+| `name` | string | yes |
+
+```json
+{"name":"Waterdeep","room_id":null,"type":"room.create"}
+```
+
+Send once to create a room. The server generates the `room_id` and the invite code, creates the
+room in `OPEN`, and binds your connection as `DM` and into the room.
+
+Returns (sender-only): one `event` carrying the room binding:
+
+```json
+{"kind":"room_created","payload":{"invite_code":"ab12cd34ef567890","room_id":"room-aabbccddeeff"},"room_id":null,"seq":1,"type":"event"}
+```
+
+The `invite_code` in that payload is the only copy you get from the server -- persist it.
+
+Errors: `error` "world.create failed: ..." (engine failure; nothing is created), or
+"world.create returned no usable world_id".
+
+### 3.2 `room.join` -- join a room by invite code
+
+| Field | Type | Required |
+|---|---|---|
+| `name` | string | yes (your display name / identity) |
+| `invite_code` | string | yes |
+| `room_id` | string or null | optional (omit on an invite-code join; may be present on a reconnect/share-link join) |
+
+```json
+{"invite_code":"ab12cd34ef567890","name":"Alice","room_id":null,"type":"room.join"}
+```
+
+The backend resolves `invite_code` -> room. An existing DM is never demoted by joining.
+
+Returns, in this exact order (sender-only):
+
+1. `history` -- room snapshot (see 4.7).
+2. `event` `kind: "room_joined"`, `payload: {"room_id": ...}` (carries the durable seq; this is
+   your join-time anchor).
+3. `room_status` -- the room's current phase (`OPEN` or `ACTIVE`; CLOSED rooms are refused).
+4. If a run is live right now, a run-state snapshot is appended sender-only: one
+   `harness_state` `started` frame, plus one `pending_approval` frame per held approval if the run
+   is parked at a gate. An idle room contributes nothing.
+
+Additionally, room-wide (to everyone already bound, including you if the join created a new
+member): one `event` `kind: "membership_changed"` with the roster snapshot (see 4.2). Because it
+is pushed while the join handler runs, you observe it BEFORE your own `history` frame; both carry
+the same roster data.
+
+Errors: `error` "unknown invite code or room: ..." or "room is closed: {room_id}" (CLOSED rooms
+are join-refused -- use `resume` for those).
+
+### 3.3 `resume` -- replay missed events after reconnect
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | string | yes |
+| `seq` | integer | yes (last-seen seq; a non-positive value replays the room's full log) |
+
+```json
+{"room_id":"room-aabbccddeeff","seq":42,"type":"resume"}
+```
+
+Returns (sender-only, in store order): every durable `event` whose `seq` is strictly greater than
+the sent `seq`, followed by the same live run-state snapshot as `room.join` (started frame, plus
+held `pending_approval` frames when parked).
+
+Resume exclusions (never replayed to you):
+
+- `steer` kind events, and `chat_appended` events whose payload carries role `dm_steer`
+  (DM steer lines are invisible to players).
+- Connection-lifecycle kinds `room_joined` and `room_left` (membership noise).
+- `dm_tool_result` events, unless the resuming connection is the DM.
+
+CLOSED rooms may resume; the replay includes the `room_closed` event.
+
+Errors: `error` "unknown room: ..." or "resume unavailable: room ... has no event store".
+
+### 3.4 `session_start` -- start the session (DM-only)
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | string | yes |
+| `title` | string | optional |
+
+```json
+{"room_id":"room-aabbccddeeff","title":"The Lost Mine","type":"session_start"}
+```
+
+Flips the room `OPEN` -> `ACTIVE` via an engine `session.create`. Idempotent: an already-ACTIVE
+room echoes the original `session_started` event (reusing its original seq) with no second engine
+call -- and on this idempotent path ONLY the sender-only event is returned: NO `room_status`
+frame is emitted (the room is already ACTIVE for everyone).
+
+Returns:
+
+- Room-wide: `room_status` `{"status":"ACTIVE"}` (live-only, no seq). The creator sees this
+  frame BEFORE the sender-only frame below (the fan-out is pushed while the handler runs).
+- Sender-only: one `event` `kind: "session_started"`,
+  `payload: {"room_id", "session_id", "world_id", "phase"}`.
+
+Errors (sender-only `error`): "unknown room: ...", "room is closed: ...", "room busy: ...",
+"engine not configured", "room has no bound world: ...", "session.create failed: ...",
+"session.create returned no usable session_id", "room {id} is ACTIVE without a session binding".
+
+### 3.5 `chat` -- a player chat line
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | string | yes |
+| `text` | string | yes |
+
+```json
+{"room_id":"room-aabbccddeeff","text":"hello world","type":"chat"}
+```
+
+Buffered into the room's turn context; it is NOT a turn. Zero frames on success -- you receive no
+ack. The line is persisted as a `chat_appended` event (so it appears in OTHER clients' `resume`
+replays, and in your own if you reconnect, but never in `history` -- see section 7, L2).
+
+Errors: `error` "unknown room_id: ...".
+
+### 3.6 `steer` -- a DM steer line (DM-only)
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | string | yes |
+| `text` | string | yes |
+
+```json
+{"room_id":"room-aabbccddeeff","text":"make it darker","type":"steer"}
+```
+
+Two behaviors depending on the room's gate:
+
+- **Open gate** (a turn is parked waiting for a DM approval): the steer is consumed as a
+  veto/decline of ALL pending approvals. There is no intent classification -- steer-at-gate ALWAYS
+  means decline. Editing intent is not supported.
+- **Closed gate**: the steer is buffered as a `dm_steer` chat line and folded into the next
+  turn's context.
+
+Zero wire frames on success in both cases -- you receive no ack. Player chat/steer lines are
+invisible to players and excluded from resume replay (3.3).
+
+Errors: routing rejects non-DM senders (`error` "only the DM may steer"); unknown room ->
+"unknown room_id: ..."; closed room -> "room is closed: ...".
+
+### 3.7 `run_turn` -- trigger one turn
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | string | yes |
+
+```json
+{"room_id":"room-aabbccddeeff","type":"run_turn"}
+```
+
+The handler itself returns zero frames. What arrives (room-wide, in order) comes from the run
+itself: `harness_state` `started` (or `queued` if the room is busy), then narration/events, and
+finally `complete` / `failed` / `canceled` (section 4.4).
+
+Errors: routing rejects while a gate is open ("run_turn requires no open gate"); non-ACTIVE room
+-> `error` "session not started"; unknown room -> "unknown room_id: ...".
+
+### 3.8 `cancel` -- abort the running turn (DM-only)
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | string | yes |
+
+```json
+{"room_id":"room-aabbccddeeff","type":"cancel"}
+```
+
+Aborts a live run (RUNNING or parked at a gate) and releases the room lock.
+
+- Live run: room-wide `harness_state` `canceled` arrives when the cancel completes. Note: a
+  canceled run that was PAUSED at a gate still resumes to its terminal site, so a `complete`
+  frame may FOLLOW that run's `canceled` frame (this is by ruling -- do not treat `complete` as
+  proof of success).
+- IDLE room (or unknown room): one sender-only `error` "no active turn: {room_id}" and NOTHING
+  else -- this is an ack, not a room-wide event.
+
+### 3.9 `dm_tool_call` -- direct engine tool call (DM-only)
+
+| Field | Type | Required |
+|---|---|---|
+| `tool` | string | yes (tool name) |
+| `args` | object | yes |
+| `room_id` | string | yes |
+
+```json
+{"args":{"name":"Gorm"},"room_id":"room-aabbccddeeff","tool":"npc.create","type":"dm_tool_call"}
+```
+
+Commits directly (no approval gate). Lock-serialized: while a turn runs, the call waits (bounded
+by a 30 s deadline); on timeout you get one `error` and the engine is not called. Allowed in
+`OPEN` and `ACTIVE` rooms alike.
+
+Returns (sender-only): one `event` `kind: "dm_tool_result"`,
+`payload: {"tool": <tool name>, "result": <verbatim engine result>}`. DM-only machinery: players
+never see it live and never receive it in resume replay.
+
+Errors: "unknown room: ...", "room is closed: ...", "room busy: ...", "engine not configured",
+"{tool} failed: ...".
+
+### 3.10 `approval` -- decide a pending approval
+
+| Field | Type | Required |
+|---|---|---|
+| `approval_id` | string | yes |
+| `decision` | string | yes; one of `approve`, `reject`, `edit` |
+| `room_id` | string | yes |
+| `edits` | object | only with `decision: "edit"` |
+
+```json
+{"approval_id":"ap-1","decision":"approve","room_id":"room-aabbccddeeff","type":"approval"}
+```
+
+`reject` is mapped internally to the engine's `decline`. Resumes the parked run.
+
+Returns: zero frames from the handler. The lifecycle follows: room-wide
+`harness_state` `gate_resolved`, then the run continues (`started` narration ... `complete`) or
+fails. A declined gate leaves no durable trace (section 7, L6).
+
+Errors: routing requires an open gate ("approval requires an open gate").
+
+### 3.11 `room.leave` -- leave the room
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | string | yes |
+
+```json
+{"room_id":"room-aabbccddeeff","type":"room.leave"}
+```
+
+Unbinds THIS connection only. Membership is preserved (v1 never removes members, so the roster
+does not shrink and no `membership_changed` is emitted). Idempotent: leaving twice is not an
+error. CLOSED rooms may leave.
+
+Returns (sender-only): one `event` `kind: "room_left"`, `payload: {"room_id": ...}`. (On a
+CLOSED room the ack reuses the room's final event seq -- nothing is appended after close.)
+
+Errors: "unknown room_id: ...".
+
+### 3.12 `room.close` -- close the room (DM-only)
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | string | yes |
+
+```json
+{"room_id":"room-aabbccddeeff","type":"room.close"}
+```
+
+Ordered close: decline any parked approval, cancel a live run (completed before the close), then
+force-close from any phase (clears lock/steer buffer, appends the durable `room_closed` event),
+then fan out the ack.
+
+Returns: NO direct frame from the handler. The ack IS the room-wide live-only
+`room_status` `{"status":"CLOSED"}` fan-out. Connections are NOT unbound; membership survives;
+the room becomes resume-only.
+
+Idempotent: closing an already-CLOSED room is a silent no-op (no second fan-out, no second
+`room_closed`).
+
+Errors: "unknown room_id: ...".
+
+---
+
+## 4. Server -> client events (7)
+
+All arrive as SSE `data:` frames. Persistence column: `seq` means the event is a durable store
+event (it has a `seq`, is replayed on `resume`); "live-only" means never persisted, no `seq`,
+gone on disconnect.
+
+### 4.1 `narration`
+
+| Field | Type | Notes |
+|---|---|---|
+| `text` | string | the spoken line |
+| `speaker` | string | optional; omitted when unset |
+| `room_id` | null | always null on the wire |
+
+```json
+{"room_id":null,"text":"You enter the tavern.","type":"narration"}
+```
+
+Room-wide. **Live frame has NO seq.** But narration is ALSO persisted as a store event
+(kind `narration`, payload `{text, speaker}`), so a resuming client receives it as
+`event kind="narration"` WITH a seq -- the dual shape (section 7, L3). Narration from a
+canceled turn is persisted too ("the words were said").
+
+### 4.2 `event`
+
+| Field | Type | Notes |
+|---|---|---|
+| `seq` | integer | backend-assigned, monotonic per room |
+| `kind` | string | free-form store kind |
+| `payload` | object | kind-specific (may be `{}`) |
+| `room_id` | null | always null on the wire |
+
+```json
+{"kind":"turn_complete","payload":{},"room_id":null,"seq":7,"type":"event"}
+```
+
+The resume replay carrier. Kinds the frontend will actually see:
+
+| kind | payload | scope |
+|---|---|---|
+| `room_created` | `{room_id, invite_code}` | sender-only (on room.create) |
+| `world_bound` | `{world_id}` | durable (engine-configured rooms; room.create binds the world) |
+| `room_joined` | `{room_id}` | appended by join; excluded from resume replay |
+| `room_left` | `{room_id}` | appended by leave; excluded from resume replay |
+| `membership_changed` | live: `{roster: {identity -> character_id-or-null}}`; replay: `{identity, character_id}` -- handle BOTH shapes | room-wide on a new member joining |
+| `session_started` | `{room_id, session_id, world_id, phase}` | sender-only (echoed idempotently to every session_start caller) |
+| `narration` | `{text, speaker}` | room-wide on replay (live form is the `narration` frame, 4.1) |
+| `dm_tool_result` | `{tool, result}` | sender-only (DM); replay to DMs only |
+| `chat_appended` | buffered line; player lines replay, `dm_steer`-role payloads never replay | durable |
+| `turn_complete` | `{}` | room-wide; MEANS "reached publish", NOT "succeeded" (4.4) |
+| `room_closed` | -- | room-wide; present in CLOSED-room resume replay |
+
+`membership_changed` note: the LIVE frame reuses the store seq of the membership mutation and
+carries the roster snapshot; the RESUME replay of the same seq carries the fold shape
+`{identity, character_id}`. Both are the same seq -- do not double-count.
+
+### 4.3 `room_status`
+
+| Field | Type |
+|---|---|
+| `status` | string: `OPEN`, `ACTIVE`, or `CLOSED` |
+| `room_id` | null |
+
+```json
+{"room_id":null,"status":"ACTIVE","type":"room_status"}
+```
+
+Live-only, no seq. Emitted: room-wide `ACTIVE` on successful `session_start`; sender-only on
+`room.join` (current phase); room-wide `CLOSED` on `room.close` (this IS the close ack).
+
+### 4.4 `harness_state` -- run lifecycle (the authoritative lifecycle signal)
+
+| Field | Type |
+|---|---|
+| `state` | `started`, `queued`, `gate_resolved`, `complete`, `failed`, `canceled`, `reaped` |
+| `turn_seq` | integer (per-room monotonic; the `started`/`complete` frames of one run share it) |
+| `room_id` | null |
+
+```json
+{"room_id":null,"state":"started","turn_seq":3,"type":"harness_state"}
+```
+
+Live-only, room-wide, no seq. Rules the frontend MUST know:
+
+- **`turn_complete` is not lifecycle truth.** The persisted `turn_complete` EVENT means "the turn
+  reached publish", not "the turn succeeded" -- a canceled or failed turn can still route through
+  publish. Drive your run UI from `harness_state`, not from `turn_complete`.
+- **A `complete` frame may follow a `canceled` frame for the same run** (cancel of a
+  gate-paused run resumes to the terminal site). `canceled` is the lifecycle truth; do not flip
+  the UI back to "done" on the later `complete`.
+- **`queued.turn_seq` is a best-effort PREDICTION**, not a pairing key: several triggers queued
+  behind one running turn all predict the same seq while the drained runs actually take
+  consecutive seqs. Never match `queued` to a later `started` by seq.
+- **`gate_resolved` may fire MORE THAN ONCE for the same `turn_seq`** (once per gate resolution
+  plus a run-exit close). Treat repeats as idempotent.
+- **`failed` is always accompanied by exactly one `error` frame**, emitted immediately AFTER the
+  `failed` frame, for the same run (section 4.6; note the `error` frame itself carries only
+  `message`, no `turn_seq`). It fires for every
+  failure path: recorded LLM/provider error, recursion-cap hard stop, dispatcher exception. The
+  two common paths also narrate one fixed closing line (recorded LLM/provider error -> BRIDGE_TEXT;
+  recursion cap -> HARD_STOP_TEXT); the dispatcher-exception path emits NO narration. The narration
+  is additive, not a replacement for the Error.
+- **`reaped`**: the watchdog auto-declined held approvals because the DM did not decide within
+  the timeout. Emitted first, then one fixed narration line ("the DM is slow to respond; nothing
+  happens"). The run then continues (auto-decided).
+- **`canceled`** arrives when a DM cancel of a live run completes.
+- **join/resume snapshot**: joining or resuming while a run is live appends (sender-only, after
+  the standard join/replay frames) one `started` frame for the live run (RUNNING or parked),
+  plus one `pending_approval` frame per held approval when parked. An idle room adds nothing.
+
+### 4.5 `pending_approval`
+
+| Field | Type |
+|---|---|
+| `approval_id` | string |
+| `tool` | string |
+| `summary` | string |
+| `room_id` | null |
+
+```json
+{"approval_id":"ap-1","room_id":null,"summary":"Start a goblin encounter?","tool":"encounter.start","type":"pending_approval"}
+```
+
+Room-wide (re-emitted sender-only in the join/resume snapshot). Raised when a turn parks at a
+DM approval gate. The DM resolves it with `approval` (3.10) or a `steer` (3.6, always a veto);
+a reaper auto-declines after a 30 s timeout (then `reaped`, 4.4). While parked, `run_turn` is
+rejected and only `approval` (and a DM `steer` veto) routes. A declined/reaped gate leaves no durable trace.
+
+### 4.6 `error`
+
+| Field | Type |
+|---|---|
+| `message` | string |
+| `room_id` | null |
+
+```json
+{"message":"session not started","room_id":null,"type":"error"}
+```
+
+Live-only, no seq. Scope varies by path:
+
+- Sender-only: framing/parse failures, role and gate violations ("only the DM may steer",
+  "run_turn requires no open gate", "approval requires an open gate"), handler errors (unknown
+  room, room closed/busy, engine failures), the idle-cancel ack ("no active turn: ..."),
+  unknown-type rejections ("unknown message type: ...").
+- Room-wide: the turn-failure companion -- exactly ONE per failed run, immediately after that
+  run's `harness_state` `failed` frame (4.4).
+
+Treat every `error` as displayable; there is no retry/backoff contract.
+
+### 4.7 `history`
+
+| Field | Type |
+|---|---|
+| `narration` | array of strings (the tail: at most the last 100 narration lines, in seq order) |
+| `roster` | object: identity -> character_id-or-null |
+| `encounter` | object (`{}` placeholder in the shipped code) |
+| `room_id` | null |
+
+```json
+{"encounter":{},"narration":["You enter the tavern."],"room_id":null,"roster":{"Alice":null},"type":"history"}
+```
+
+Emitted on `room.join` ONLY (sender-only, first frame of the join response). Carries NO `seq` --
+never anchor your resume position on it. No chat field: player chat lines are not in history.
+Roster updates after join ride `membership_changed` events (4.2), not `history`.
+
+---
+
+## 5. Seq and anchoring rules
+
+- Every `event` carries a monotonic, per-room `seq`. Nothing else has a `seq`: `history`,
+  `narration`, `room_status`, `harness_state`, `pending_approval`, `error` are all live-only or
+  snapshots.
+- **Last-seen = the highest `seq` you have received on any `event`** (live or replayed). Not from
+  `history`, not from anything else.
+- **Resume is exclusive**: sending `resume {seq: N}` replays events with `seq > N`, in store
+  order, sender-only. A non-positive `seq` replays the whole log.
+- **Resume exclusions** (never delivered, even if their seq is above your anchor): `steer` lines
+  (kind `steer`, and `chat_appended` payloads with role `dm_steer`), `room_joined`, `room_left`,
+  and `dm_tool_result` for non-DM connections.
+- After the replay frames, a live run-state snapshot may be appended (section 4.4) -- it has no
+  seq and does not move your anchor.
+- The join-time `room_joined` event DOES carry a seq: anchor on it right after joining (your
+  first reconnect can then use it).
+
+---
+
+## 6. Minimal happy path (exact frames, verified against the code)
+
+Scenario: DM creates a room, starts a session, runs a turn that succeeds without gating,
+against an engine-configured deployment. `seq` values are the real per-room sequence (starting
+at 1): room.create appends `room_created` (seq 1) then `world_bound` (seq 2); session_start
+appends `session_started` (seq 3); the run's narration line persists (seq 4) but its LIVE frame
+carries no seq; publish appends `turn_complete` (seq 5). Other activity (chat, more narration)
+consumes seqs too -- treat the numbers below as this scenario's, not a contract.
+
+Client sends (`POST /inbound`, header `X-Conn-Id: dm-1`):
+
+```json
+{"name":"Waterdeep","room_id":null,"type":"room.create"}
+```
+
+Stream arrives (`GET /sse/dm-1`):
+
+```json
+{"kind":"room_created","payload":{"invite_code":"ab12cd34ef567890","room_id":"room-aabbccddeeff"},"room_id":null,"seq":1,"type":"event"}
+```
+
+DM sends:
+
+```json
+{"room_id":"room-aabbccddeeff","title":"The Lost Mine","type":"session_start"}
+```
+
+Stream arrives (room-wide fan-out first, then the sender-only event):
+
+```json
+{"room_id":null,"status":"ACTIVE","type":"room_status"}
+{"kind":"session_started","payload":{"phase":"ACTIVE","room_id":"room-aabbccddeeff","session_id":"sess-123","world_id":"world-456"},"room_id":null,"seq":3,"type":"event"}
+```
+
+DM sends:
+
+```json
+{"room_id":"room-aabbccddeeff","type":"run_turn"}
+```
+
+The `run_turn` response itself is empty; the run pushes, room-wide and in order:
+
+```json
+{"room_id":null,"state":"started","turn_seq":1,"type":"harness_state"}
+{"room_id":null,"text":"You enter the tavern. A goblin eyes you from the shadows.","type":"narration"}
+{"kind":"turn_complete","payload":{},"room_id":null,"seq":5,"type":"event"}
+{"room_id":null,"state":"complete","turn_seq":1,"type":"harness_state"}
+```
+
+If instead the DM does not decide on a gate within the timeout, the tail would be
+`harness_state {"state":"reaped", ...}` followed by one narration line, then the run continues.
+If the turn fails, the tail is `harness_state {"state":"failed", ...}` followed immediately by
+exactly one `error` frame.
+
+Players join separately (their own conn id) with `room.join` + the invite code, and receive the
+join frame order from section 3.2.
+
+---
+
+## 7. Known limitations the frontend must handle
+
+1. **DM role does not survive an SSE disconnect.** Teardown removes the connection record from
+   the registry (host_server.py `_sse_gen` finally-block `registry.remove`); a reconnecting
+   conn_id is re-registered as `PLAYER`, and no wire message restores DM (`room.join` only
+   preserves an ALREADY-DM role). Consequence: after a disconnect, the DM-only actions --
+   `steer`, `cancel`, `dm_tool_call`, `session_start`, `room.close` -- are rejected with "only
+   the DM may ..." on that conn_id. (`approval` is NOT role-gated -- it only requires an open
+   gate -- so deciding pending approvals still works after a reconnect.) Design the session so
+   the DM's conn_id is stable across disconnects, or expect a backend change here.
+2. **Player chat is not in `history` and has no live ack.** `history` has no chat field; `chat`
+   returns zero frames. A player's own line is invisible to everyone live (no echo frame) and
+   only surfaces on `resume` replay as a `chat_appended` event. Do not build optimistic-echo UX
+   on server frames; echo locally.
+3. **Narration has two shapes.** Live: `narration` frame, no seq. Replayed (resume):
+   `event` with `kind: "narration"` and payload `{text, speaker}`, WITH a seq. Render both; they
+   are the same words. Likewise `membership_changed` has a live snapshot shape and a replay fold
+   shape (4.2).
+4. **CLOSED rooms are resume-only.** `room.join` refuses them; `resume` works and replays
+   through the `room_closed` event. Render closed rooms as read-only.
+5. **Approval UX is DM-decided, two ways.** A parked turn emits `pending_approval` (room-wide);
+   the DM resolves with `approval` or `steer`. There is no intent classification on steer: steer
+   at a gate ALWAYS declines. The reaper auto-declines after a 30 s timeout (`reaped`). While
+   parked, `run_turn` is rejected.
+6. **Decline-blindness.** A gate that is declined (by steer, by cancel, or by the reaper) leaves
+   no durable event -- `pending_approval` and `gate_resolved` are live-only. If the frontend
+   needs a record of "tool X was declined", it must keep it client-side from the live frames.
+7. **Character sheets are deferred.** No wire frame carries character-sheet data. A DM inspecting
+   a character sees the raw engine tool result on their own connection only (`dm_tool_result`,
+   sender-only, DM-only). Do not design any sheet UI around server frames.
+8. **`turn_complete` (event) != success.** It means "reached publish". Use `harness_state` for
+   run status; a `complete` frame can follow a `canceled` frame for the same run.
+9. **`queued.turn_seq` is a prediction**, not a pairing key (4.4).
+10. **Errors are events, not HTTP codes.** Every server-side failure arrives as an `error` frame
+    on the stream; `POST /inbound` always answers `200` (only a missing `X-Conn-Id` header is a
+    400, and a second concurrent stream a 409).
