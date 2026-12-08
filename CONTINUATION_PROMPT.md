@@ -730,10 +730,20 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `410c78e` (docs: record the wire-freeze sweep in the
-  continuation artifact) on `master` -- `feature/wf-scoping` (18 commits from `a5c9b35`: `a5c9b35`,
-  `b065355`, `30451a0`, `04128e8`, `7ff026b`, `950ec4f`, `ad93a99`, `64c0e19`, `bc87d63`,
-  `73f9189`, `2703c2d`, `e290c23`, `74e20b5`, `e41a85a`, `f774e22`, `e8d80ff`, `9f334ad`,
-  `2fabda2`, `410c78e`) was fast-forward merged and deleted.
-  Test baseline: **693 passed**. `master` is ahead of `origin/master` (NOT pushed, by design).
+- Latest commit at time of handoff: `2bfffcf` (docs: rewrite the README around the product,
+  not the machinery) on `master`. Post-sweep unit chain, all fast-forward merged and branches
+  deleted: `f3410b3` (frontend-api.md), `79f1921` (wire-endpoints truth-up), `3b48b45`
+  (continuation artifact), `4aa1bd0` (README rewrite + missing runtime deps declared),
+  `b8da1b4` (dependency ranges tightened to major-bounded floors), `2bfffcf` (README product
+  rewrite).
+  Test baseline: **693 passed**. `master` is in sync with `origin/master` (pushed;
+  repo is PUBLIC at github.com/bernardosts/dungeons-and-talkies -- leak sweep of full
+  history ran clean before flipping visibility).
   Working tree clean except this CONTINUATION_PROMPT.md update.
+- Doc/code contradictions surfaced by the README review (NOT yet fixed -- candidate
+  doc truth-up unit): (a) `docs/mvp/harness.md` sections 6/7 (lines ~115, 142, 188, 244,
+  301) and `request-lifecycle.md:126` claim the buffered round is PRESERVED on cancel, but
+  the code flushes/clears the buffer at run start (`dispatcher.py:434`, `turn_buffer.py:25`)
+  with no restore path -- a re-trigger after CANCEL reprocesses only lines typed after run
+  start; (b) `harness.md` section 1 says "with an LLM as Dungeon Master" while section 6
+  says the rules-engine LLM is NOT the DM (the README sides with section 6).
