@@ -123,9 +123,9 @@ releases the per-room lock, rolling back every GATED state change the LLM attemp
 interrupt, so never committed) while notify-tier changes stay committed per harness.md section
 8 (retraction of notify-tier changes is deferred to v2); a re-trigger reprocesses the whole
 round from the last stable state. Cancel during a gate-pause (section 8) aborts everything,
-including the pending gate resolution (no resume). The buffered round is PRESERVED on cancel (the
-buffer is not cleared), so a re-run reprocesses the same buffered player lines against the
-DM's adjustments. A canceled turn is NOT replayable/redriven: the ENGINE event log carries
+including the pending gate resolution (no resume). The buffer is NOT restored on cancel (v1 limitation): the buffer was already flushed into the
+canceled run's `recent_chat` context at run start and cancel has no restore path, so a re-run
+sees only chat lines typed after the canceled run started. A canceled turn is NOT replayable/redriven: the ENGINE event log carries
 only per-mutation state events; the "aborted" marker of a canceled turn is HARNESS-SIDE
 bookkeeping (tracked in harness memory keyed to the turn's seq). Deterministic replay
 excludes canceled turns by that harness-side seq.
@@ -257,7 +257,7 @@ the LLM's composition over all flushed lines.
 Cancel is a MID-TURN lever, not a trigger: a CANCEL is issued while a run is in progress
 (while the lock is held, during a gate-pause, or streaming). It is not a `run_turn`, not a
 resume, and not a buffered turn; it ABORTS the graph and releases the per-room lock
-(section 3.3), fully rolling back the turn and preserving the buffered round (section 3.3).
+(section 3.3), fully rolling back the turn (the buffered round is NOT preserved -- section 3.3).
 
 ## 6. "DM is thinking" state
 
@@ -295,8 +295,8 @@ flushed lines are the round's input.
     recent_events  = recent event-log tail (trimmed to window bounds, section 10)
     error          = {} (cleared at run start)
 
-All other State fields start empty. roster/encounter/objective/context/etc. are filled by
-assemble_context. State is a transient per-run cache (section 2). The flushed buffer is the
+All other State fields start empty. roster/objective/context/etc. are filled by
+assemble_context; encounter is NOT filled in V1 (no encounter seam; it stays at its seeded None). State is a transient per-run cache (section 2). The flushed buffer is the
 whole round; the LLM adjudicates every buffered line together.
 
 Cancel rollback (gated-only): a CANCEL aborts the turn and rolls back every GATED state change
@@ -315,9 +315,9 @@ notify-tier changes are intentionally left in place. Re-run proceeds as follows:
 
 This keeps one mechanical driver honest and makes CANCEL a precise "undo the gated work of the
 turn" without reverting notify-tier changes the engine already applied.
-A re-run seeds fresh state from the last stable state: the flushed buffer is re-seeded on the
-re-trigger, and the buffered round is preserved on cancel (section 3.3), so the re-run
-reprocesses the same buffered player lines.
+A re-run seeds fresh state from the last stable state: the buffer is NOT preserved on cancel
+(section 3.3) -- it was flushed into the canceled run's context at run start -- so the re-run
+reprocesses only chat lines typed after the canceled run started.
 
 ## 8. Graph execution (the bounded loop)
 
@@ -380,8 +380,9 @@ The DM sees the round resolve progressively across passes, which matters for a 3
 round with many actions. See section 11.
 
 Per-node responsibilities are as in langgraph-design.md section 4:
-- assemble_context: refresh roster + encounter from the ENGINE (session.get /
-  encounter.get), trim windows, build context. Idempotent; runs before every LLM call.
+- assemble_context: refresh the roster from the ENGINE (character.list); encounter is NOT
+  refreshed in V1 (no encounter seam -- documented limitation), trim windows, build context.
+  Idempotent; runs before every LLM call.
 - llm_node: call the LLM adapter with system prompt + context + tool schema; normalize
   into last_response ({narration, tools}); set response_tools; append narration; set
   objective.
@@ -416,12 +417,11 @@ Critical contract details the harness MUST honor (engine contract synthesis):
 Engine limitations the harness must handle (engine contract synthesis section 7):
 
 - current_encounter_id is never cleared by the engine (set on encounter.create/encounter.update,
-  never on completion/abortion; no tool resets it). The harness does NOT treat the engine's
-  current_encounter_id as authoritative for "the active encounter". Instead the harness tracks the
-  active encounter itself (via State: the most recent encounter.create, cleared when it observes an
-  encounter_ended event or an encounter.get with status completed/aborted). session.get still
-  returns the stale current_encounter_id; the harness surfaces its own tracked active encounter to
-  the UI, not the engine's field.
+  never on completion/abortion; no tool resets it). session.get still returns this stale field.
+  V1: the harness does NOT track the active encounter at all -- the graph has no encounter seam
+  (encounter.get needs an encounter_id the graph does not have), encounter is NOT in the LLM
+  context, and the State `encounter` field stays at its seeded None (documented V1 limitation, see
+  turn_graph.assemble_context).
 - dice.roll is stateless (no session arg, no event). Rolls cannot be reconstructed from
   the event log; the harness keeps its own roll ledger if it needs continuity.
 - No item model. Item findings flow through character.update(equipment=[...]). The harness
@@ -441,7 +441,7 @@ assemble_context builds the context fed to the LLM (harness.md section 7):
 
 - Current objective (from prior narration / DM steer).
 - Roster Hp/status summary (all PCs), refreshed from the engine this turn.
-- Active encounter + participant Hp, refreshed from the engine this turn.
+- Encounter: NOT in the context in V1 (no encounter seam; the seeded value stays). Documented v1 limitation.
 - Recent events (event-log tail) and a recent-chat window - BOTH trimmed to fixed window
   bounds (recent_chat, recent_events). Never raw full history.
 - Current session summary (the incremental summary flushed into the chronicle), for a
@@ -518,7 +518,7 @@ run_turn: DM triggers.
 2. intake_run_turn: buffer has 2 lines. Backend flushes both into recent_chat and clears
    the buffer. dispatcher acquires the lock; "DM is thinking" set.
 3. fresh_state: recent_chat = the 2 flushed lines. phase = ACTIVE.
-4. assemble_context: roster + encounter refreshed from engine; context built (both actions).
+4. assemble_context: roster refreshed from engine (character.list); encounter not in context (V1 limitation); context built (both actions).
 5. llm_node: LLM returns narration ("Kaelen hurls a ball of flame") + tools
    [{dice.roll {2d6, label:"fireball damage"}, character.update {Kaelen: hp_current down}}].
 6. should_continue: response_tools non-empty -> execute_tools.
@@ -578,7 +578,8 @@ A gated tool is pending. DM types an approval: approve.
   resolving a pre-commit gate is CANCEL; CANCEL ABORTS the graph and releases the per-room lock,
   rolling back every GATED state change the turn attempted (held in interrupt, so never committed)
   while notify-tier changes stay committed (retraction deferred to v2); a re-trigger reprocesses
-  from the last stable state. The buffered round is PRESERVED on cancel, and a canceled turn
+  from the last stable state. The buffer is NOT restored on cancel (v1 limitation: the buffer is
+  flushed into the run's context at run start with no restore path), and a canceled turn
   is excluded from replay (harness-side bookkeeping marks it aborted, keyed to turn seq).
   IMPLEMENTATION DONE (Unit 5, merged at `cf8a7ca`): `backend/harness/cancel.py` + `dispatcher.py` implement it - dispatch routes `cancel` to DispatchAction.CANCEL, the dispatcher's `handle_cancel` drains/aborts the graph and releases the per-room lock in `finally`, and gated rollback is wired into the harness loop.
 - DM direct tool calls: RESOLVED (v1 MVP). The DM may issue tool calls DIRECTLY (between-turns

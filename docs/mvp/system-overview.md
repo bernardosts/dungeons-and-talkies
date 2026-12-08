@@ -56,7 +56,7 @@ should_continue --pending_approvals--> await_dm_decision -> apply_dm_decision ->
 should_continue --end--> publish
 ```
 
-- **assemble_context**: builds the turn payload from room state + recent-chat window + roster HP/status + active encounter + recent events. Never full raw history. Refreshes roster/encounter from the engine. Idempotent.
+- **assemble_context**: builds the turn payload from room state + recent-chat window + roster HP/status + recent events. Never full raw history. Refreshes the roster from the engine (character.list); encounter is NOT in the context in V1 (no encounter seam; documented limitation). Idempotent.
 - **llm_node**: calls the LLM adapter with system prompt + tool schema. The prompt enforces what counts as a tool action vs free narration. Emits narration text and/or tool calls.
 - **execute_tools**: runs tool calls via the MCP client against the engine. Auto/notify tools execute immediately; gated tools move to `pending_approvals`. Results flow back into state.
 - **should_continue**: conditional edge (not a node). Routes on phase (kickoff gate: no game-state tool execution while phase != ACTIVE, harness.md section 5), then on pending_approvals/response_tools/done.

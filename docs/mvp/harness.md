@@ -6,7 +6,7 @@
 
 ## 1. Goal
 
-Ship a single-room chat app where one human (the DM) can run a full 3-4 player D&D 5e session with an LLM as Dungeon Master. The app turns player chat into engine state changes via the MCP tools defined in scope.md, and turns those state changes back into readable chat.
+Ship a single-room chat app where one human (the DM) can run a full 3-4 player D&D 5e session with an LLM rules-engine adjudicating the game (the rules-engine LLM is NOT the DM - see section 6). The app turns player chat into engine state changes via the MCP tools defined in scope.md, and turns those state changes back into readable chat.
 
 Definition of Done: A DM invites up to 3 players, starts a session, each player creates a character, and a full session (checks, combat, rests, loot, closeout) is driven end-to-end from chat with all state persisted by the engine.
 
@@ -112,7 +112,9 @@ Concurrency model: the graph holds the per-room lock while it runs; the DM's onl
 besides resolving a pre-commit gate is CANCEL (CANCEL ABORTS the running graph and releases the
 per-room lock, rolling back every GATED state change the LLM attempted (held in interrupt, so
 never committed) while notify-tier changes remain committed per the rule in section 8 - a re-trigger
-reprocesses the whole round from the last stable state, the buffered round is PRESERVED on cancel,
+reprocesses from the last stable state; the buffer is NOT restored on cancel (v1 limitation: the
+buffer was already flushed into the canceled run's `recent_chat` context at run start and cancel
+has no restore path, so a re-trigger sees only chat lines typed after the canceled run started),
 and a canceled turn is NOT replayable/redriven). The DM's direct tool calls (`dm_tool_call`)
 happen ONLY between turns (the graph is idle), serialized against the per-room lock (wait for the
 lock to free; never concurrent with the LLM's graph), role is a DATA KEY in the event payload -
@@ -128,8 +130,8 @@ between turns.
 
 Every turn the DM's LLM is fed:
 - Current objective.
-- Roster HP/status summary (all PCs).
-- Active encounter + participant HP.
+- Roster HP/status summary (all PCs), refreshed from the engine this turn via character.list.
+- Encounter: NOT in context in V1 -- the graph has no encounter seam (the engine's encounter.get needs an encounter_id the graph does not have), so the context carries the seeded (empty) encounter value. Documented v1 limitation.
 - Recent events and a recent-chat window (never raw full history - avoid context overflow and cost).
 - Current session summary (the incremental summary flushed into the chronicle per the feed loop - data-model.md), giving a compact continuity anchor.
 
@@ -139,9 +141,10 @@ round) plus a short prior window for continuity; subsequent passes trim to the w
 Cancel rollback (scoped to gated state): a CANCEL during a turn rolls back every GATED state change
 the LLM attempted (held in interrupt, so never committed); notify-tier changes already committed by
 the engine stay committed (retraction of notify-tier changes is deferred to v2). A re-trigger
-reprocesses the whole round from the last stable state. The buffered round is PRESERVED on cancel
-(the buffer is not cleared), so a re-trigger reprocesses the same buffered player lines; a canceled
-turn is NOT replayable/redriven (excluded from deterministic replay).
+reprocesses from the last stable state. The buffer is NOT restored on cancel (v1 limitation): the
+buffer was already flushed into the canceled run's `recent_chat` context at run start and cancel
+has no restore path, so a re-trigger sees only chat lines typed after the canceled run started;
+a canceled turn is NOT replayable/redriven (excluded from deterministic replay).
 
 This payload is the harness's highest-leverage artifact. A good one makes a 3-4 player session work without the DM losing thread.
 
@@ -185,7 +188,8 @@ The DM can inject a message directed to the LLM. It is one of the DM-only input 
 - Cancel is a DM action, not a steer: a CANCEL issued mid-turn (during streaming, while a gate-
 pause is pending, or otherwise while the graph is in progress) is a mid-turn abort - it aborts the
 graph and releases the per-room lock, and cancels the pending gate resolution (no resume); the
-buffered round is preserved (section 6). Cancel during a pending gate aborts the gate itself.
+the buffer is NOT restored by cancel (v1 limitation: it was flushed into the canceled run's
+context at run start - see section 6). Cancel during a pending gate aborts the gate itself.
 
 ## 10. Narration layer
 
@@ -241,7 +245,7 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 | `chat` | `text` | Player text; backend attributes by identity and APPENDS to the per-room turn BUFFER (NOT a turn). |
 | `steer` | `text` | DM-directed message to the LLM (invisible to players). |
 | `run_turn` | - | DM trigger; flushes the per-room turn BUFFER into ONE turn (round). Only valid when no gate is open for the room. |
-| `cancel` | - | DM action; aborts the running graph mid-turn (or during a pending gate) and releases the per-room lock, rolling back every GATED state change the LLM attempted (held in interrupt, so never committed) while notify-tier changes stay committed per the rule in section 8 (a re-trigger reprocesses the whole round from the last stable state). The buffered round is PRESERVED on cancel (not cleared); a canceled turn is NOT replayable/redriven. DM-only. |
+| `cancel` | - | DM action; aborts the running graph mid-turn (or during a pending gate) and releases the per-room lock, rolling back every GATED state change the LLM attempted (held in interrupt, so never committed) while notify-tier changes stay committed per the rule in section 8 (a re-trigger reprocesses from the last stable state). The buffer is NOT restored on cancel (v1 limitation: it was flushed into the canceled run's context at run start with no restore path, so a re-trigger sees only chat lines typed after run start). A canceled turn is NOT replayable/redriven. DM-only. |
 | `dm_tool_call` | `tool`, `args` | DM-authority tool call issued DIRECTLY between turns only (graph idle; between turns); serialized against the per-room lock (waits for the lock to free; never concurrent with the LLM's graph); attributed `role: dm` in the event log. Players still cannot call tools. |
 | `session_start` | `room_id`, `title?` | DM-only. Starts the session: backend calls engine `session.create`, binds `session_id` into the room record, room OPEN -> ACTIVE. Idempotent re-issue returns the existing binding. See [session-kickoff.md](session-kickoff.md). |
 | `approval` | `approval_id`, `decision` (`approve`|`reject`|`edit`), `edits?` | Respond to a pending approval. |
@@ -262,12 +266,12 @@ The frontend is a dumb pipe; the backend is the only piece that talks to the eng
 
 ### Cold start and reconnection
 
-- On join, the backend sends `[history, event(room_joined)]` in that order: the `history` snapshot (narration tail, roster, encounter placeholder -- see the table above) so the UI renders immediately, followed by the `room_joined` event whose `seq` is the client's anchor. For a NEW joiner, a room-wide `membership_changed` event (roster snapshot, same data as `history.roster`) is ALSO pushed to every bound member -- including the joiner -- before the join-response frames; harmless duplication, the seam is uniform.
+- On join, the backend sends `[history, event(room_joined), room_status]` to the joiner in that order: the `history` snapshot (narration tail, roster, encounter placeholder -- see the table above) so the UI renders immediately, then the `room_joined` event whose `seq` is the client's anchor, then a sender-only `room_status` frame carrying the room's current phase (B6-U1; all three frames ride the join response to the sender only). For a NEW joiner, a room-wide `membership_changed` event (roster snapshot, same data as `history.roster`) is ALSO pushed to every bound member -- including the joiner -- before the join-response frames; harmless duplication, the seam is uniform.
 - Client anchoring rule: last-seen = the highest `seq` received from any `event`. `history` carries no `seq` and must never be used to derive it.
 - On reconnect, the frontend sends a `resume` (room_id + last-seen `seq`); the backend replays EVENTS ONLY -- every stored event whose `seq` is greater than last-seen (exclusive) -- and does NOT re-send `history`, so replay is exact and idempotent. The replay excludes: DM steer lines (kind `steer`, and `chat_appended` events whose payload carries role `dm_steer`), the connection-lifecycle kinds `room_joined` / `room_left`, and `dm_tool_result` for non-DM connections (the resuming connection's role is checked; anything that is not DM is treated as a player).
 - Join/resume run-state snapshot: if a run is live when a client joins or resumes, a snapshot is APPENDED after the standard join/replay frames, sender-only: one `harness_state` frame with `state: "started"` (for a live run, whether RUNNING or parked at a gate), plus one `pending_approval` frame per held approval (existing shape) when the run is parked at a gate. An IDLE room contributes nothing. The snapshot re-emits the live signals a mid-run client would otherwise miss; nothing new is invented and nothing is persisted (see wire-endpoints.md section 5).
 - Narration has a dual wire shape: live narration is a `narration` message (no `seq`), while narration re-delivered by a resume replay arrives as an `event` with `kind: "narration"` and its store `seq`. Clients must handle both shapes.
-- Known v1 limitations: player chat is NOT in `history` (the wire shape has no chat field), so players only see chat from their join onward; a mid-run join can interleave live narration lines before the `[history, room_joined]` response (accepted for v1); narration emitted before a cancelled turn is persisted and appears in `history`/replay by ruling (the words were said); CLOSED rooms are resume-only (`room.join` refuses them, `resume` does not); a storeless manager yields an empty narration tail in `history` and refuses `resume`.
+- Known v1 limitations: player chat is NOT in `history` (the wire shape has no chat field), so players only see chat from their join onward; a mid-run join can interleave live narration lines before the `[history, room_joined, room_status]` response (accepted for v1); narration emitted before a cancelled turn is persisted and appears in `history`/replay by ruling (the words were said); CLOSED rooms are resume-only (`room.join` refuses them, `resume` does not); a storeless manager yields an empty narration tail in `history` and refuses `resume`.
 
 ### Approval round-trip
 
@@ -298,8 +302,10 @@ See langgraph-design.md (execute_tools error handling, checkpoint store) and pro
 - CANCEL (mid-turn abort + gated-state rollback): DONE (Unit 5, merged at `cf8a7ca`). The DM's only mid-turn lever besides
   resolving a pre-commit gate is CANCEL; CANCEL ABORTS the running graph and releases the per-room
   lock, rolls back every GATED state change the turn attempted (held in interrupt, so never committed)
-  while notify-tier changes stay committed per the rule in section 8, the buffered round is PRESERVED
-  on cancel, and a canceled turn is NOT replayable.
+  while notify-tier changes stay committed per the rule in section 8, and a canceled turn is NOT
+  replayable. NOTE: the buffer is NOT preserved on cancel (v1 limitation: it was flushed into the
+  canceled run's `recent_chat` context at run start with no restore path, so a re-trigger sees only
+  chat lines typed after the canceled run started).
   IMPLEMENTATION DONE (Unit 5, merged at `cf8a7ca`): `backend/harness/cancel.py` provides `handle_cancel(room_id, run_handle)`;
   the dispatcher routes `DispatchAction.CANCEL` to it and owns the per-room lock release in `finally`;
   gated rollback is wired into the harness loop (`turn_graph.should_continue` routes canceled turns to
