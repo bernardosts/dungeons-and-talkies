@@ -20,10 +20,11 @@ Every wire message is exactly one JSON object with a fixed envelope plus type-sp
 - Backend -> Frontend events stream over **SSE** as `text/event-stream`, one frame per line: `data: <msg.to_json()>\n\n`. Inbound client messages still arrive over a separate HTTP endpoint that shares the same outbound sink and dispatch core, so SSE deployments are fully functional in both directions.
 - Both transports reuse the identical `WirePushSink` (in-memory per-connection fan-out / FIFO). Logical frames are therefore byte-identical across WS and SSE; only the transport framing differs.
 - Framing/routing failures on inbound frames are reported to the client as an `error` event via the registered error handler (falling back to a default `Error(message=...)` if no handler is registered).
+- SSE teardown (client disconnect, mid-stream exception, or normal end) drops the connection record from the registry (OBS-2, `host_server.py` `_sse_gen` finally). Consequence: **role does not survive a disconnect** -- a reconnecting DM re-registers as `Role.PLAYER` via `GET /sse/{conn_id}` and no wire message restores the DM role. Only `room.join` preserves an already-bound role for a connection that still exists in the registry.
 
 ## 3. Client -> Backend (12 messages)
 
-All travel over WebSocket and route through `dispatch.route()` to a `DispatchAction`.
+All arrive over an inbound surface (HTTP `POST /inbound`, or the WS transport) and route through `dispatch.route()` to a `DispatchAction`.
 
 | wire `type` | on-wire fields | DispatchAction | Handler status |
 |---|---|---|---|
@@ -58,10 +59,13 @@ These guards raise `DispatchError` (delivered to the client as an `error` event)
 |---|---|
 | `run_turn` | requires the room's gate to be **closed** (no open approval). |
 | `approval` | requires an **open** gate. |
+| `steer` | DM-only (`conn.role == Role.DM`). |
 | `cancel` | DM-only (`conn.role == Role.DM`). |
 | `dm_tool_call` | DM-only (`conn.role == Role.DM`). |
+| `session_start` | DM-only (`conn.role == Role.DM`). |
+| `room.close` | DM-only (`conn.role == Role.DM`). |
 
-Unknown wire `type` values are not errors: they route to `UNKNOWN`, letting the caller decide how to handle them.
+Unknown wire `type` values never reach `dispatch.route()` on either deployed transport: inbound parsing (`from_json`, run first on both `POST /inbound` and the WS transport) raises `UnknownMessageType`, reported to the client as an `error` event ("unknown message type: ..."). The `UNKNOWN` route in `dispatch.route()` exists for programmatic callers but is unreachable from the wire.
 
 ## 5. Backend -> Frontend (7 events)
 
