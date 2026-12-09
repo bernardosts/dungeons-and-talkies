@@ -632,17 +632,54 @@ are DONE and merged. The CLI is a playable dumb pipe over the frozen wire contra
 gates interactively. Test baseline: **717 passed**. `master` tip `9ad2db9`, ahead of
 `origin/master` by 8 commits (not pushed -- push is a stakeholder decision).
 
-**Possible next work surfaces** (stakeholder decision -- none is mandated):
-- **FRONTEND SLICE-2** -- the next frontend (web chat app, Telegram/Discord bot, or a richer CLI
-  with steer/resume). The wire contract is frozen; a new frontend translates between its platform
-  and the same `messages.py` contract. Out of slice 1: steer channel, `dm_tool_call`,
-  resume/reconnect, join/multi-client, `edit` approval decisions, history rendering.
-- **Ops mode** -- live-LLM gate proof (R3): the fake-adapter seam proved the gate flow
-  deterministically; a live LLM credentials run would prove the real DM loop end-to-end.
-- **Housekeeping** -- ~120 leftover `/tmp/dnt-events-*` temp dirs from hermetic `JsonlEventStore`
-  runs; `dnt-checkpoints.db` is now gitignored. Later doc debt: `cancel-flow.md` section 7
-  pseudocode diverges from shipped `handle_cancel`; `recent_events` seeded empty and never
-  populated; `harness.md` "Cold start" first bullet frame list incomplete.
+### "Ready for a frontend" -- the honest distinction (settled 2026-07-30)
+
+The stakeholder question "is our backend validated and ready for a frontend?" was answered with a
+sharp distinction, NOT a yes/no. Record it so the next session does not blur the two claims:
+
+- **Ready to BUILD against:** YES. The wire contract is frozen, tested, and matches
+  `docs/mvp/frontend-api.md` exactly (12 client / 7 server types, no drift). A dumb pipe demonstrably
+  works end-to-end over real sockets (`room.create -> session_start -> chat -> run_turn ->
+  [pending_approval -> approval]* -> terminal`). The backend-first DoD is achieved.
+- **Ready to SERVE a real, resilient frontend:** NOT YET. Four fragility gaps separate "contract
+  is frozen enough to start a frontend" from "backend can actually carry a production frontend".
+
+**The four fragility gaps -- the next session's mandated work list** (in priority order):
+
+1. **No live-LLM gate proof (R3, OPEN).** The approval gate flow was proven only against a scripted
+   fake-adapter seam (R1 resolved). Nobody has watched a real DM loop trigger a gate and resolve it.
+   A frontend built against this is building on a contract that has never met a real LLM. CLOSE:
+   an ops-mode run with live LLM credentials proving the real DM loop end-to-end through a gate.
+2. **No DM reconnect / resume / replay (R2 fragility, OPEN).** The DM role dies with the SSE stream;
+   there is NO reconnect, NO resume, NO replay for a dropped DM connection (resume/reconnect is out
+   of slice 1; the redrive reconciliation was struck as a v1 limitation by ruling B1). A real web or
+   Telegram frontend will hit stream drops constantly and the backend does NOT survive a DM
+   reconnect. This is the single biggest frontend-facing fragility. CLOSE: design + implement DM
+   reconnect/resume (or an explicit "new room on drop" policy with frontend guidance).
+3. **Single room, single controlled test setting (v1 constraint).** v1 serves exactly one room, no
+   parallel requests. Fine for a CLI demo, a hard constraint for any multi-user frontend. CLOSE:
+   revisit the concurrency guard / multi-room only when scaling demands it (documented as a v1
+   limitation, not a bug).
+4. **`recent_events` seeded empty and never populated (doc debt, OPEN).** Context assembly trims it
+   but never fills it, so the DM's event memory is effectively hollow today. Not a wire-contract
+   problem, but a "does the DM actually behave well" problem a frontend will expose. CLOSE: populate
+   `recent_events` in the event store path (or strike it from the context assembly if it is dead).
+
+**Ordering rationale:** gap 1 (R3) is the cheapest to close and proves the contract is real; gap 2
+(R2 reconnect) is the largest and the one a real frontend hits first; gap 4 (recent_events) is a
+behavioral correctness issue; gap 3 (single room) is a documented limitation, revisit last.
+
+**FRONTEND SLICE-2** (the next frontend -- web chat app, Telegram/Discord bot, or a richer CLI with
+steer/resume) is NOT mandated yet. The wire contract is frozen so a new frontend CAN translate
+between its platform and the same `messages.py` contract, but the four gaps above should be
+addressed first (or at least gap 1 and gap 2) so the new frontend is not built on unproven ground.
+Out of slice 1: steer channel, `dm_tool_call`, resume/reconnect, join/multi-client, `edit` approval
+decisions, history rendering.
+
+**Housekeeping** -- ~120 leftover `/tmp/dnt-events-*` temp dirs from hermetic `JsonlEventStore` runs
+are not cleaned up; `dnt-checkpoints.db` is now gitignored. Later doc debt: `cancel-flow.md`
+section 7 pseudocode diverges from shipped `handle_cancel`; `harness.md` "Cold start" first bullet
+frame list incomplete.
 
 **U1-U4 facts to carry forward** are in the "FRONTEND SLICE-1 U1/U2/U3/U4 -- DONE" sections above
 (API surfaces, golden rules, done gate, verified transport facts, urllib/SSE facts, lifecycle
