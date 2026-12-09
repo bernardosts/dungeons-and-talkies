@@ -72,7 +72,7 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), and FRONTEND SLICE-1 U2 (CLI session lifecycle driver, caf053f) are DONE and merged. All landed via fast-forward merges (branches deleted after merge); master tip is `caf053f`, test baseline **701 passed**. See the per-milestone sections below for details.
+## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), and U4 (CLI REPL, 9ad2db9) are DONE and merged. All landed via fast-forward merges (branches deleted after merge); master tip is `9ad2db9`, test baseline **717 passed**. See the per-milestone sections below for details.
 
 The engine (MCP server) is complete (see above). The backend has been built from
 scratch in ordered Units, all merged to `master`:
@@ -375,6 +375,119 @@ Stdlib only (`dataclasses` + sibling `WireClient`); NEVER imports backend/engine
 - Coordinator fixes with trace evidence are applied directly (not re-dispatched), but the
   independent reviewer must RE-VERIFY afterwards (the re-review caught the false M1/M3 claim).
 
+### FRONTEND SLICE-1 U3 -- DONE (merged `8996987`)
+
+The CLI approval gate flow. `frontend/cli/approval.py`: `class ApprovalGate` resolves a parked
+`pending_approval` gate by sending one approval frame (`approve`/`reject`, never `edits`, never
+`approval_id=None`) and consuming the resumed tail. Stdlib only (`dataclasses` + sibling
+`StreamEndedError`); NEVER imports backend/engine. Plus `tests/test_cli_approval.py` (4 hermetic
+real-socket tests). Test baseline 701 -> **705**.
+
+**U3 API surface** (`frontend/cli/approval.py`):
+- `class ApprovalError(Exception)` -- U3's own failure class (deadline expiry, stream end). NOT a
+  `SessionError` subclass; the failure domains stay separate.
+- `@dataclass(frozen=True) class ApprovalOutcome` -- fields `state: str | None`, `turn_seq: int | None`,
+  `error: str | None`, `narrations: list[str]`, `decision: str`, `reaped: bool`.
+- `class ApprovalGate(session: CliSession, *, frame_timeout: float = 10.0)` with methods
+  `approve(approval_id: str) -> ApprovalOutcome` and `reject(approval_id: str) -> ApprovalOutcome`,
+  both delegating to a private `_decide(decision, approval_id)`.
+
+**U3 behavior contract (baked into the brief; ground truth for U4):**
+- `_decide` sends exactly one frame `{"type": "approval", "room_id": session.room_id, "approval_id": approval_id, "decision": decision}` -- NO `edits` key, NEVER `approval_id=None` (it means ALL pending approvals, gap G4). Then consumes the resumed tail via `session._client.next_frame(timeout=self._frame_timeout)`.
+- `complete` -> terminal (record state + turn_seq). `failed` -> order-based pairing: the NEXT frame must be `error` (record error message); a non-error partner or timeout/stream-end degrades to `error=None` and stops. `canceled` -> terminal.
+- `reaped` -> `reaped=True` and KEEP WAITING (the run still reaches `complete` after the reaper auto-declines, dispatcher.py:466-480). `reaped` is NOT terminal.
+- `gate_resolved` / `queued` / other unknown harness states -> tolerate, KEEP WAITING. `gate_resolved` is NOT terminal -- the run continues to `complete` after the gate resolves.
+- `narration` -> append `frame["text"]` to the tail. `event` -> tolerate (record `last_seq`). A SECOND `pending_approval` -> tolerate. Unpaired `error` -> tolerate.
+- `TimeoutError` from `next_frame` -> raise `ApprovalError` (deadline expiry). `StreamEndedError` -> wrapped into `ApprovalError` (stream ended before the gate tail resolved).
+- Seam: uses `session._client` (the private WireClient) and `session.room_id` only; U2's `session.py` stays FROZEN (purely additive). Do NOT call `CliSession.run_turn` again after parking (the route rejects while the gate is open, dispatch.py:158-159; after approval it would start a NEW turn).
+
+**U3 adversarial review cycle:**
+- Implementer (4B) produced the first cut; coordinator independent gate run found 3 test failures
+  (3 failed / 1 passed). Root cause: the implementer misread the brief's tolerance table and treated
+  `gate_resolved` as TERMINAL (a brief-reading error, not a design error). Coordinator fixed the
+  predicate directly with trace evidence (return "continue" for gate_resolved/queued/unknown states).
+- Reviewer (35B, xhigh) returned **PASS** with 14/14 independent break-tests (`/tmp/u3-break-test.py`).
+  Review at `/tmp/u3-review.md`. Minor findings (non-blocking): author's test 4 ("deadline expiry")
+  actually exercises the StreamEndedError-wrapping path, not TimeoutError; no local guard against
+  `approval_id=None` (caller-enforced only); dead code (unreachable `canceled` branch, unread
+  `_failed_seen`); author's test 3 bypasses `__init__` via `__new__` (brittle).
+- Coordinator cleaned the dead code (removed the unreachable `canceled` branch and the unread
+  `_failed_seen` attribute) before committing. Final gates: 14/14 break-tests, 4/4 author tests,
+  **705 full suite**, ruff clean, ASCII clean, import hygiene clean. Committed `8996987`,
+  fast-forward merged, branch deleted.
+
+**U3 lessons (IMPORTANT for continuity):**
+- Implementer subagents can misread a brief's tolerance table (U3: treating `gate_resolved` as
+  terminal). Brief wording for "tolerate, keep waiting" states must be explicit and testable.
+  Always run the author's tests yourself and diagnose failures before dispatching a fix.
+- The reaper lifecycle fact (`reaped` is NOT terminal) is timing-sensitive: when the reaper fires
+  BEFORE the client sends the approval, the gate is already closed and no tail frames arrive.
+  A predicate-level unit test (feed a reaped frame, assert "continue") is the honest way to pin
+  this invariant without a timing race.
+
+### FRONTEND SLICE-1 U4 -- DONE (merged `9ad2db9`)
+
+The CLI REPL. `frontend/cli/__main__.py`: the interactive command loop that wires U1 WireClient +
+U2 CliSession + U3 ApprovalGate into a playable session. Stdlib only (`os`, `sys`) plus the three
+siblings; NEVER imports backend/engine. Plus `tests/test_cli_main.py` (11 unit + 1 hermetic
+integration tests). Test baseline 705 -> **717**.
+
+**U4 API surface** (`frontend/cli/__main__.py`):
+- `def main() -> None` -- the sole entry point for `python -m frontend.cli`. Env-var-only config:
+  `DNT_HOST_URL` (default `http://127.0.0.1:8000`), `DNT_CONN_ID` (default `"cli-1"`).
+- `_handle_command(session, line) -> bool` -- testable command dispatch (True = continue, False =
+  clean shutdown). Commands: `/room <name>`, `/session [title]`, `/go <text>`, plain-text shorthand
+  for `/go`, `/quit`/`/exit`, `/help`.
+- `_handle_go(session, text) -> bool` -- `session.chat(text)` + `session.run_turn()`, prints
+  narrations, resolves a parked turn via the approval gate.
+- `_approve_parked_turn(session, result)` -- prints the approval prompt (tool/summary/approval_id),
+  prompts y/n, approves on "y"/"yes", rejects on "n"/"no" or any other input (conservative default).
+
+**U4 stream-end vs transport error (R2 -- THE CRITICAL DISTINCTION):**
+- `StreamEndedError` (from `frontend.cli.client`): the SSE stream ended. Print a LOUD warning
+  (`*** STREAM ENDED -- the DM role is dead. A stream drop forces a new room. ***`) and break the
+  loop. Do NOT reconnect (out of scope). Handled on the `/go`, `/room`, and `/session` paths, and
+  on the approval path (wrapped as ApprovalError by U3 -- see the residual note below).
+- `TransportError` / `SessionError` / `ApprovalError`: print the error message, do NOT break the
+  loop -- the user can retry.
+- Real EOF: `sys.stdin.readline()` returns `""` at end-of-input (it does NOT raise EOFError).
+  `main()` treats `line == ""` as clean shutdown (break), not as an ignorable empty line.
+
+**U4 adversarial review cycle:**
+- Implementer (4B) produced the first cut; coordinator independent gate run found all gates green
+  (12/12 tests, 717 full suite, ruff/ASCII/import-hygiene clean).
+- Reviewer (35B, xhigh) returned **BLOCK** with 3 reproduced defects: D1 (CRITICAL) the approval
+  decision path was outside the try/except discipline, so ApprovalError/TransportError from the gate
+  crashed the REPL; D2 (R2 violation) `/room` and `/session` caught `WireClientError` (which
+  swallows `StreamEndedError` as a generic error -- no loud warning, no loop break); D3 (SERIOUS)
+  `main()` conflated real-EOF `""` with an ignorable empty line, producing a busy infinite loop
+  (53M stdin reads in 3s, reproduced). Review at `/tmp/u4-review.md`, break-tests at
+  `/tmp/u4-break-test.py` (12 tests).
+- Coordinator fixes applied directly with trace evidence: D1 (`_approve_parked_turn` call wrapped in
+  try/except inside `_handle_go`, catching StreamEndedError -> loud warning + return False, and
+  (TransportError, SessionError, ApprovalError) -> print + continue); D2 (`/room` and `/session`
+  now catch StreamEndedError FIRST, before the broad WireClientError catch); D3 (`main()` breaks on
+  `line == ""` before the whitespace check).
+- Re-review (35B, xhigh) returned **PASS**. All 12 break-tests pass; fixes verified at file:line.
+  One non-blocking residual note: a stream end inside the approval gate arrives WRAPPED as
+  ApprovalError (approval.py:105-108), so it bypasses the R2 loud warning and only prints
+  `*** Approval error: ...` -- consequence of the frozen U3 contract, recommended for a follow-up
+  (e.g., check `exc.__cause__`). Final gates: 12/12 break-tests, 12/12 author tests, **717 full
+  suite**, ruff clean, ASCII clean, import hygiene clean. Committed `9ad2db9`, fast-forward merged,
+  branch deleted.
+
+**U4 lessons (IMPORTANT for continuity):**
+- The author's test fake was shaped to hide the D3 bug: `_ScriptedStdin.readline` raised EOFError at
+  exhaustion, but real `sys.stdin.readline()` returns `""`. A reviewer's first question ("what does
+  readline return at EOF, really?") was the right one. Always test against REAL stdin semantics.
+- The approval path was the untested gap: the author's 12 tests never covered ApprovalError handling
+  during approval, session.close() on /quit, or reject/default-reject. The D1 crash was exactly in
+  that gap. Passing green tests that never touch the broken paths is the failure mode the review
+  exists for.
+- R2 (stream-end vs transport error) must be honored on EVERY path that can see the stream end
+  (/go, /room, /session, approval), not just the happy path. The reviewer caught the /room and
+  /session paths swallowing StreamEndedError.
+
 ### Delegation lessons (updated, IMPORTANT for continuity)
 - The 4B model (`Spark-X2.6-4B-GGUF-cuda-local`) on this local backend is SLOW and thrash-prone
   (each model turn takes tens of seconds; a U1 implementer run spent ~47 min flailing on 3 bugs;
@@ -512,34 +625,28 @@ B3 coordinator decisions (recorded for future units):
 ## Next Session Focus (NEXT SESSION)
 
 **Strategy: BACKEND-FIRST (locked).** The backend DoD is achieved (B1-B7 + integration pass +
-wire-freeze sweep all merged). The work surface is **FRONTEND SLICE-1**: the CLI dumb pipe
-over the frozen wire contract, per `docs/mvp/frontend-api.md`. U1 (wire client, `bf67376`) and
-U2 (session lifecycle driver, `caf053f`) are DONE and merged. Remaining units in dependency
-order, each a full localdev pipeline (brief -> implement -> independent adversarial review ->
-commit on PASS -> merge):
+wire-freeze sweep all merged). **FRONTEND SLICE-1 is COMPLETE** -- all four units (U1 wire client
+`bf67376`, U2 session lifecycle driver `caf053f`, U3 approval gate `8996987`, U4 REPL `9ad2db9`)
+are DONE and merged. The CLI is a playable dumb pipe over the frozen wire contract: you can run
+`python -m frontend.cli`, create a room, start a session, chat, run turns, and resolve approval
+gates interactively. Test baseline: **717 passed**. `master` tip `9ad2db9`, ahead of
+`origin/master` by 8 commits (not pushed -- push is a stakeholder decision).
 
-- **U3** `frontend/cli/approval.py` -- gate flow (`pending_approval` -> `approval`), exercised
-  via the fake-adapter seam (`create_app(adapter=...)`, matching `tests/test_host_server.py`);
-  live-LLM gate proof deferred to ops mode (R1 resolved). NOTE: U2's `run_turn` already records
-  `parked=True` + `approval_id`/`tool`/`summary` on a `pending_approval` frame and returns a
-  parked `TurnResult` on deadline -- U3 builds on that seam (the approval decision wire message
-  `{"type": "approval", "approval_id": ..., "action": "approve"|"decline"}`).
-- **U4** `frontend/cli/__main__.py` -- REPL; MUST distinguish stream-end from transport error
-  and print a loud warning (R2: the DM role dies with the SSE stream; a drop forces a new room).
+**Possible next work surfaces** (stakeholder decision -- none is mandated):
+- **FRONTEND SLICE-2** -- the next frontend (web chat app, Telegram/Discord bot, or a richer CLI
+  with steer/resume). The wire contract is frozen; a new frontend translates between its platform
+  and the same `messages.py` contract. Out of slice 1: steer channel, `dm_tool_call`,
+  resume/reconnect, join/multi-client, `edit` approval decisions, history rendering.
+- **Ops mode** -- live-LLM gate proof (R3): the fake-adapter seam proved the gate flow
+  deterministically; a live LLM credentials run would prove the real DM loop end-to-end.
+- **Housekeeping** -- ~120 leftover `/tmp/dnt-events-*` temp dirs from hermetic `JsonlEventStore`
+  runs; `dnt-checkpoints.db` is now gitignored. Later doc debt: `cancel-flow.md` section 7
+  pseudocode diverges from shipped `handle_cancel`; `recent_events` seeded empty and never
+  populated; `harness.md` "Cold start" first bullet frame list incomplete.
 
-Out of slice 1: steer channel, `dm_tool_call`, resume/reconnect, join/multi-client, `edit`
-approval decisions, history rendering.
-
-**U1 + U2 facts to carry into U3-U4** are in the "FRONTEND SLICE-1 U1 -- DONE" and
-"FRONTEND SLICE-1 U2 -- DONE" sections above (API surfaces, golden rules, done gate, verified
-transport facts, urllib/SSE facts, lifecycle semantics). Test baseline: **701 passed**.
-`master` tip `caf053f`, ahead of `origin/master` by 7 commits (not pushed -- push is a
-stakeholder decision).
-
-Housekeeping candidates: ~120 leftover `/tmp/dnt-events-*` temp dirs from hermetic
-`JsonlEventStore` runs are not cleaned up. Later doc debt: `cancel-flow.md` section 7
-pseudocode diverges from shipped `handle_cancel`; `recent_events` seeded empty and never
-populated.
+**U1-U4 facts to carry forward** are in the "FRONTEND SLICE-1 U1/U2/U3/U4 -- DONE" sections above
+(API surfaces, golden rules, done gate, verified transport facts, urllib/SSE facts, lifecycle
+semantics, lessons learned).
 
 ### B4 history snapshot -- DONE (2026-07-29)
 
