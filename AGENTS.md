@@ -16,7 +16,7 @@ The reviewer:
 
 - Reviews **against the requirements for the unit under review** -- never against the author's tests. The source of truth depends on the subsystem:
   - **Engine** (MCP server, `backend/engine_client.py`, tools): `docs/mcp-interface.md` (tool + resource contracts), `docs/data-model.md` (entity schemas), `docs/mcp-handover.md` (module layout + conventions).
-  - **Harness** (`backend/harness/*`, host/dispatcher, cancel flow, turn graph): `docs/mvp/host-design.md`, `docs/mvp/cancel-flow.md`, `docs/mvp/harness.md`, `docs/mvp/langgraph-design.md`, `docs/mvp/request-lifecycle.md`, `docs/mvp/tool-contract.md`, `docs/mvp/prompt-strategy.md`, `docs/mvp/system-overview.md`.
+  - **Harness** (`backend/harness/*`, host/dispatcher, cancel flow, turn graph): `docs/mvp/host-design.md`, `docs/mvp/cancel-flow.md`, `docs/mvp/harness.md`, `docs/mvp/langgraph-design.md`, `docs/mvp/request-lifecycle.md`, `docs/mvp/tool-contract.md`, `docs/mvp/prompt-strategy.md`, `docs/mvp/system-overview.md`. Once the GAP-2 specs are implemented, the relevant specs extend to: `docs/mvp/room-player.md`, `docs/mvp/connection-registry.md`, `docs/mvp/host-bridge.md`, `docs/mvp/dispatch-reaper.md`.
   - The three engine docs above do NOT specify the harness subsystem -- searching them for host/dispatcher/drain/bookkeeping returns nothing. Judge harness units against the `docs/mvp/` specs, not against the engine docs.
 - Writes **its own throwaway break-tests** under `/tmp/` and runs them; it does not trust the author's tests (a small author model can produce tests that pass without proving the contract).
 - Judges code correctness, author-test quality (vacuous or biased tests), and ASCII-only compliance.
@@ -35,6 +35,8 @@ Design phase is complete. Current state on `master`:
 - **Mid-turn CANCEL flow (Unit 5):** done. `turn_bookkeeping.py`, `abort.py`, `cancel.py`, and the `__canceled__` terminal routing in `turn_graph.should_continue`.
 - **Host / dispatcher (Unit 6 / H2):** done. `backend/harness/dispatcher.py` plus `host_run_handle.py`. Owns room turn locks, per-turn bookkeeping + control, interrupt-resume via RunControl drain, reaper auto-decline on stuck gates, and cooperative cancel.
 - **Frontend (chat app):** PENDING. Comes last: registration/identity, room model, session-kickoff, event loop, context payload, approval tiers, DM steer channel, narration, character visibility (per `docs/mvp/harness.md`).
+
+The GAP-2 design session CLOSED four target-state specs, promoted to `docs/mvp/` on branch `docs/gap2-target-state-specs` (NOT merged): `room-player.md` (Player/Room objects, token identity), `connection-registry.md` (reduced Connection record, frozen registry interface, auth handshake), `host-bridge.md` (bridge handler flows + wire-contract deltas), `dispatch-reaper.md` (auth gate ladder, is_dm resolver, 30 s auto-decline reaper -- Option A kept). All four are NOT IMPLEMENTED; implementation is the next work surface (Room + Player unit first, via the localdev pipeline).
 
 The harness is the active work surface until the frontend begins. Per-unit history and the next immediate step live in `CONTINUATION_PROMPT.md`.
 

@@ -72,6 +72,15 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
+### GAP-2 design phase: CLOSED -- promoted target-state specs
+The GAP-2 design session (token identity / Player / Room / connection registry / reaper) is CLOSED; all open questions were ruled by the coordinator under stakeholder delegation and are recorded verbatim in the specs. The four specs were promoted into `docs/mvp/` on branch `docs/gap2-target-state-specs` (NOT merged; leave for fidelity review):
+- **room-player.md** - Player and Room objects: token identity (server-issued tokens, sha256 hashes), ownership/DM invariants, uniqueness and cap rulings, durable event shape (`player_joined` + extended `room_created`), failure flows, invariants I-1..I-15.
+- **connection-registry.md** - Reduced Connection record (`conn_id`, `room_id`, `player_id` only; Role enum deleted), FROZEN registry interface (`register`/`authenticate`/`deauthenticate`/...), the auth handshake, teardown semantics, security failure flows, invariants C-I-1..C-I-11.
+- **host-bridge.md** - Bridge handler flows under token identity (create/join/auth/resume/leave), emission discipline (manager sole store writer, replay strips engine_config + owner.token_hash), and the exhaustive wire-contract deltas (section 8) listed for the `frontend-api.md` truth-up.
+- **dispatch-reaper.md** - Dispatch-layer residual contract (auth gate ladder, REQUIRED `resolve_is_dm` resolver on RouteInput, inbound 400 at POST /inbound) and DM-absent gate semantics: 30 s auto-decline reaper kept (Option A ruled), decline non-terminal, narration is the only durable trace.
+
+Next work surface after this branch merges: the **Room + Player implementation unit** (room-player.md's `Player` class, manager extensions, `player_joined`/extended `room_created` events) via the localdev pipeline (branch -> implement -> independent adversarial review -> merge), then the connection-registry and host-bridge/dispatch units in dependency order.
+
 ## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), and U4 (CLI REPL, 9ad2db9) are DONE and merged. All landed via fast-forward merges (branches deleted after merge); master tip is `9ad2db9`, test baseline **717 passed**. See the per-milestone sections below for details.
 
 The engine (MCP server) is complete (see above). The backend has been built from
