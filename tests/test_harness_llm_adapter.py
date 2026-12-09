@@ -145,6 +145,39 @@ def test_default_adapter_missing_var_raises(monkeypatch):
         pass
 
 
+# --- __init__: base_url normalization (langchain appends /chat/completions) --
+
+
+def test_init_base_url_with_chat_completions_suffix_is_stripped(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_BASE_URL", "https://x.test/api/v1/chat/completions")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-y")
+    monkeypatch.setenv("LLM_MODEL", "m")
+    adapter = default_adapter()
+    model = adapter.chat_model
+    assert model is not None
+    assert model.openai_api_base == "https://x.test/api/v1"
+
+
+def test_init_base_url_with_suffix_and_trailing_slash_is_stripped(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_BASE_URL", "https://x.test/api/v1/chat/completions/")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-y")
+    monkeypatch.setenv("LLM_MODEL", "m")
+    adapter = default_adapter()
+    model = adapter.chat_model
+    assert model is not None
+    assert model.openai_api_base == "https://x.test/api/v1"
+
+
+def test_init_base_url_without_suffix_is_untouched(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_BASE_URL", "https://x.test/api/v1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-y")
+    monkeypatch.setenv("LLM_MODEL", "m")
+    adapter = default_adapter()
+    model = adapter.chat_model
+    assert model is not None
+    assert model.openai_api_base == "https://x.test/api/v1"
+
+
 # --- _extract_content -------------------------------------------------------
 
 

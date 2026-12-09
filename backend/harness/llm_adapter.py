@@ -55,6 +55,16 @@ class LLMAdapter:
         model: str | None = None,
         chat_model: ChatOpenAI | None = None,
     ):
+        # WHY: langchain's ChatOpenAI appends "/chat/completions" to base_url
+        # itself; a base_url that already carries the full endpoint URL causes
+        # a doubled path and provider 404. Normalize suffix-carrying base URLs
+        # back to the API root (this is the single choke point before the
+        # ChatOpenAI construction below).
+        base_url = (
+            base_url.removesuffix("/chat/completions/")
+            .removesuffix("/chat/completions")
+            .removesuffix("/")
+        )
         self._model = chat_model
         if self._model is None:
             self._model = ChatOpenAI(
