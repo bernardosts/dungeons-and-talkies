@@ -35,8 +35,9 @@ Frontend (chat app) -> Backend (room/session state machine + harness) -> MCP Ser
   they all translate between their platform and the same `messages.py` contract. The backend does not
   change per frontend.
 - **Frontend was DEFERRED until the backend DoD was achieved -- NOW UNLOCKED.** The backend DoD is
-  achieved (B1-B7 + integration pass + wire-freeze sweep merged). FRONTEND SLICE-1 (the CLI dumb pipe)
-  is the active work surface; see "Next Session Focus" above.
+  achieved (B1-B7 + integration pass + wire-freeze sweep merged) and FRONTEND SLICE-1 (the CLI dumb
+  pipe) is DONE. The active work surface is the GAP-2 IMPLEMENTATION phase (DM reconnect/resume);
+  see "Next Session Focus" below.
 - **Consequence:** the wire contract must be FROZEN before more than one frontend is built, or every
   frontend breaks on every wire change. Per-frontend UX (approval as inline buttons in Telegram,
   DM-steer as a DM-only channel) is frontend adaptation, NOT backend work.
@@ -72,16 +73,34 @@ Design phase is done. The **engine (MCP server) is implemented and merged to `ma
 - **tool-contract.md** - Per-tool contract for LangGraph: when-to-use guidance, JSON schema, return shape, error codes, and approval tier. Bridges the MCP spec to executable tool calling.
 - **langgraph-design.md** - The graph itself: shared State schema (with reducers), nodes, conditional edges, loop topology, and the DM-approval/interrupt flow. Closes the harness design with all raw material ready.
 
-### GAP-2 design phase: CLOSED -- promoted target-state specs
-The GAP-2 design session (token identity / Player / Room / connection registry / reaper) is CLOSED; OQ-1..OQ-3 (Room + Player) are DIRECT stakeholder rulings (gap-2 design session), while the remaining open questions (OQ-C1(a), OQ-B1/B2/B3, OQ-R1/R2, D1-D4, G-1..G-4, R1-R4) are coordinator rulings under stakeholder delegation; all rulings are recorded verbatim in the specs. The four specs were promoted into `docs/mvp/` on branch `docs/gap2-target-state-specs` (NOT merged; leave for fidelity review):
-- **room-player.md** - Player and Room objects: token identity (server-issued tokens, sha256 hashes), ownership/DM invariants, uniqueness and cap rulings, durable event shape (`player_joined` + extended `room_created`), failure flows, invariants I-1..I-15.
-- **connection-registry.md** - Reduced Connection record (`conn_id`, `room_id`, `player_id` only; Role enum deleted), FROZEN registry interface (`register`/`authenticate`/`deauthenticate`/...), the auth handshake, teardown semantics, security failure flows, invariants C-I-1..C-I-11.
-- **host-bridge.md** - Bridge handler flows under token identity (create/join/auth/resume/leave), emission discipline (manager sole store writer, replay strips engine_config + owner.token_hash), and the exhaustive wire-contract deltas (section 8) listed for the `frontend-api.md` truth-up.
-- **dispatch-reaper.md** - Dispatch-layer residual contract (auth gate ladder, REQUIRED `resolve_is_dm` resolver on RouteInput, inbound 400 at POST /inbound) and DM-absent gate semantics: 30 s auto-decline reaper kept (Option A ruled), decline non-terminal, narration is the only durable trace.
+### GAP-2 design phase: CLOSED -- target-state specs PROMOTED AND MERGED (master `b798579`)
+The GAP-2 design session (DM reconnect/resume under token identity: Player / Room / connection registry / bridge / reaper) is CLOSED. The stakeholder ruled to build a PROPER DM reconnect/resume mechanism -- "design this right, no matter the cost" -- over the cheap "new room on drop" policy. OQ-1..OQ-3 (Room + Player) are DIRECT stakeholder rulings (gap-2 design session), while the remaining open questions (OQ-C1(a), OQ-B1/B2/B3, OQ-R1/R2, D1-D4, G-1..G-4, R1-R4) are coordinator rulings under stakeholder delegation; all rulings are recorded verbatim in the specs.
 
-Next work surface after this branch merges: the **Room + Player implementation unit** (room-player.md's `Player` class, manager extensions, `player_joined`/extended `room_created` events) via the localdev pipeline (branch -> implement -> independent adversarial review -> merge), then the connection-registry and host-bridge/dispatch units in dependency order.
+Review chain (complete): design review BLOCK -> 13 defects absorbed (D-1..D-9, G-1..G-4) -> re-review PASS -> promotion (branch `docs/gap2-target-state-specs`, merge `74be93d`) -> fidelity review PASS (zero contracts dropped) -> governance fixes (`b798579`: unconditional spec registration in AGENTS.md + ruling-attribution fix). The four specs are LIVE in `docs/mvp/` and registered UNCONDITIONALLY in AGENTS.md as harness/wire source-of-truth for the gap-2 implementation units -- where a spec describes target state not yet in code, reviewers judge the unit against the spec:
+- **docs/mvp/room-player.md** (943 lines) - Player and Room objects: token identity (server-issued tokens, sha256 hashes), ownership/DM invariants, uniqueness and cap rulings, durable event shape (`player_joined` + extended `room_created`), failure flows, invariants I-1..I-15.
+- **docs/mvp/connection-registry.md** (745 lines) - Reduced Connection record (`conn_id`, `room_id`, `player_id` only; Role enum deleted), FROZEN registry interface (`register`/`authenticate`/`deauthenticate`/...), the auth handshake, teardown semantics, security failure flows, invariants C-I-1..C-I-11.
+- **docs/mvp/host-bridge.md** (764 lines) - Bridge handler flows under token identity (create/join/auth/resume/leave), emission discipline (manager sole store writer, replay strips engine_config + owner.token_hash), error vocabulary frozen in section 6.2, and the exhaustive wire-contract deltas (section 8) listed for the `frontend-api.md` truth-up.
+- **docs/mvp/dispatch-reaper.md** (687 lines) - Dispatch-layer residual contract (auth gate precedence ladder A.2.2, REQUIRED `resolve_is_dm` resolver on RouteInput, inbound 400 at POST /inbound) and DM-absent gate semantics: 30 s auto-decline reaper kept (Option A ruled, named constant `REAPER_TIMEOUT_SECONDS`), decline non-terminal, narration is the only durable trace. Gate-outcome persistence DEFERRED (OQ-R2).
 
-## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), and U4 (CLI REPL, 9ad2db9) are DONE and merged. All landed via fast-forward merges (branches deleted after merge); master tip is `9ad2db9`, test baseline **717 passed**. See the per-milestone sections below for details.
+The design-phase working artifacts live under `/tmp/gap2/` (design-*.md, review-gap2-design.md, review-gap2-rereview.md, review-promotion.md) plus `/tmp/gap2-discovery-1.md` (failure modes F0-F5) -- EPHEMERAL, may be gone in a fresh session. The PROMOTED SPECS in `docs/mvp/` are the DURABLE record; point there, never to /tmp.
+
+**GAP-2 fixed inputs (all ruled, recorded in the specs -- do NOT re-litigate):**
+- **Identity primitive:** `find_player_by_token` (constant-time full scan, no name-based path); `Player = {player_id, display_name, token_hash, is_dm}` + derived `character_id` (membership dict stays the single source of truth); display names unique per room (exact, case-sensitive); tokens `secrets.token_hex(16)`, write-once, no rotation/revocation in v1.
+- **Connection record shrinks to `{conn_id, room_id, player_id}`**; role DELETED from the conn (derives from `Player.is_dm` -- the structural F0 fix); auth is a NEW wire message (`"auth"`, first frame after stream open); fresh `conn_id` per stream attempt (OQ-C1(a)); zombie streams allowed on both.
+- **Replay strip set:** `engine_config`, `player_joined` kind, `owner.token_hash` (OQ-2, IA-2, OQ-B3(b)). Responses never echo store payloads (B-I-3); plaintext tokens appear in exactly one sender-only frame, ever.
+- **Error vocabulary is FROZEN** in docs/mvp/host-bridge.md section 6.2 (incl. the ratified "connection bound to a different room").
+- **Reaper:** keeps the 30 s auto-decline (Option A) via named constant `REAPER_TIMEOUT_SECONDS`; auth-gate precedence ladder in dispatch-reaper.md A.2.2; gate-outcome persistence DEFERRED (OQ-R2).
+- **engine_config:** env-seed-only at create (RULE D1); harness wiring is a later unit (IA-4); `api_token` is unhashable -> never on the wire after create (OQ-B2/D3).
+
+Next work surface: the gap-2 **implementation units** via the localdev pipeline (`.pi/skills/localdev/SKILL.md`: branch -> implement -> independent adversarial review -> merge), in this order:
+1. **Room + Player** -- specified by docs/mvp/room-player.md (`Player` class, manager extensions, `player_joined`/extended `room_created` events).
+2. **Connection / Registry** -- docs/mvp/connection-registry.md.
+3. **Bridge handlers** -- docs/mvp/host-bridge.md.
+4. **Dispatch / reaper** -- docs/mvp/dispatch-reaper.md.
+5. **Wire contract truth-up** -- `docs/mvp/frontend-api.md` rides this unit per the frozen-contract rule (host-bridge.md section 8 lists the deltas).
+6. **Frontend** -- the frontend slice against the updated contract.
+
+## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. Master tip is `b798579`, test baseline **720 passed**. Master is THREE commits ahead of `origin/master` (`7e01614`) -- `47994d6` (LLM base_url fix), `74be93d` (promotion), `b798579` (governance fixes) -- NOT pushed (push is a stakeholder decision). HEAD history: `47994d6` -> `74be93d` -> `b798579`. See the per-milestone sections below for details.
 
 The engine (MCP server) is complete (see above). The backend has been built from
 scratch in ordered Units, all merged to `master`:
@@ -222,9 +241,9 @@ scratch in ordered Units, all merged to `master`:
   became `self._manager`; `host_server.py` builds the manager before the dispatcher and passes it in.
   The defect was worse than registered: every prod RUN_TURN hard-crashed with `RoomNotFoundError`.
 
-## What Was Done Just Now (current session)
+## What Was Done in Recent Sessions (historical record)
 
-This session completed the docs truth-up arc and started FRONTEND SLICE-1, each via the full loop
+The docs truth-up arc and FRONTEND SLICE-1 were completed via the full loop
 (brief -> implement -> independent adversarial review -> coordinator re-verify -> commit -> merge):
 
 - **Docs truth-up `a9d893c`** -- 20 exact edits across `cancel-flow.md`, `harness.md`,
@@ -634,12 +653,17 @@ B3 coordinator decisions (recorded for future units):
 ## Next Session Focus (NEXT SESSION)
 
 **Strategy: BACKEND-FIRST (locked).** The backend DoD is achieved (B1-B7 + integration pass +
-wire-freeze sweep all merged). **FRONTEND SLICE-1 is COMPLETE** -- all four units (U1 wire client
-`bf67376`, U2 session lifecycle driver `caf053f`, U3 approval gate `8996987`, U4 REPL `9ad2db9`)
-are DONE and merged. The CLI is a playable dumb pipe over the frozen wire contract: you can run
-`python -m frontend.cli`, create a room, start a session, chat, run turns, and resolve approval
-gates interactively. Test baseline: **717 passed**. `master` tip `9ad2db9`, ahead of
-`origin/master` by 8 commits (not pushed -- push is a stakeholder decision).
+wire-freeze sweep all merged). FRONTEND SLICE-1 is COMPLETE (U1 `bf67376`, U2 `caf053f`, U3
+`8996987`, U4 `9ad2db9` -- a playable CLI dumb pipe over the frozen wire contract). The GAP-2
+DESIGN PHASE IS CLOSED: the four target-state specs live in `docs/mvp/` (see the GAP-2 section
+above) and the project is now in the **gap-2 IMPLEMENTATION phase**.
+
+**THE SINGLE IMMEDIATE NEXT ACTION for a fresh session:** implementation unit 1 via the localdev
+pipeline (`.pi/skills/localdev/SKILL.md`) -- **Room + Player**, specified by
+`docs/mvp/room-player.md`. Unit order: 1 Room+Player, 2 Connection/Registry, 3 bridge handlers,
+4 dispatch/reaper, 5 wire contract truth-up (`docs/mvp/frontend-api.md` rides this unit per the
+frozen-contract rule), 6 frontend. Test baseline: **720 passed**. `master` tip `b798579`, ahead of
+`origin/master` (`7e01614`) by 3 commits (not pushed -- push is a stakeholder decision).
 
 ### "Ready for a frontend" -- the honest distinction (settled 2026-07-30)
 
@@ -659,29 +683,32 @@ sharp distinction, NOT a yes/no. Record it so the next session does not blur the
    fake-adapter seam (R1 resolved). Nobody has watched a real DM loop trigger a gate and resolve it.
    A frontend built against this is building on a contract that has never met a real LLM. CLOSE:
    an ops-mode run with live LLM credentials proving the real DM loop end-to-end through a gate.
-2. **No DM reconnect / resume / replay (R2 fragility, OPEN).** The DM role dies with the SSE stream;
-   there is NO reconnect, NO resume, NO replay for a dropped DM connection (resume/reconnect is out
-   of slice 1; the redrive reconciliation was struck as a v1 limitation by ruling B1). A real web or
-   Telegram frontend will hit stream drops constantly and the backend does NOT survive a DM
-   reconnect. This is the single biggest frontend-facing fragility. CLOSE: design + implement DM
-   reconnect/resume (or an explicit "new room on drop" policy with frontend guidance).
-3. **Single room, single controlled test setting (v1 constraint).** v1 serves exactly one room, no
-   parallel requests. Fine for a CLI demo, a hard constraint for any multi-user frontend. CLOSE:
-   revisit the concurrency guard / multi-room only when scaling demands it (documented as a v1
-   limitation, not a bug).
-4. **`recent_events` seeded empty and never populated (doc debt, OPEN).** Context assembly trims it
-   but never fills it, so the DM's event memory is effectively hollow today. Not a wire-contract
-   problem, but a "does the DM actually behave well" problem a frontend will expose. CLOSE: populate
-   `recent_events` in the event store path (or strike it from the context assembly if it is dead).
+2. **No DM reconnect / resume / replay (R2 fragility, DESIGN CLOSED -- implementation is gap-2 units 1-4).**
+   The DM role dies with the SSE stream today; there is NO reconnect, NO resume, NO replay for a
+   dropped DM connection. The stakeholder ruled to build a PROPER DM reconnect/resume mechanism
+   ("design this right, no matter the cost") over the cheap "new room on drop" policy. The DESIGN is
+   CLOSED and promoted to the four specs in `docs/mvp/` (room-player, connection-registry,
+   host-bridge, dispatch-reaper). CLOSE: implement the specs -- gap-2 implementation units 1-4
+   (Room+Player, Connection/Registry, bridge handlers, dispatch/reaper), then the wire truth-up (5)
+   and frontend (6).
+3. **Single room, single controlled test setting (v1 constraint, QUEUED AFTER gap-2 units).** v1
+   serves exactly one room, no parallel requests. Fine for a CLI demo, a hard constraint for any
+   multi-user frontend. CLOSE: document the single-room limitation (and revisit the concurrency
+   guard / multi-room only when scaling demands it).
+4. **`recent_events` seeded empty and never populated (doc debt, OPEN, QUEUED AFTER gap-2 units).**
+   Context assembly trims it but never fills it, so the DM's event memory is effectively hollow
+   today. Not a wire-contract problem, but a "does the DM actually behave well" problem a frontend
+   will expose. CLOSE: populate `recent_events` in the event store path (or strike it from the
+   context assembly if it is dead).
 
-**Ordering rationale:** gap 1 (R3) is the cheapest to close and proves the contract is real; gap 2
-(R2 reconnect) is the largest and the one a real frontend hits first; gap 4 (recent_events) is a
-behavioral correctness issue; gap 3 (single room) is a documented limitation, revisit last.
+**Ordering rationale:** gap 2 (R2 reconnect) is the mandated work list -- its implementation IS
+the gap-2 unit sequence above; the remaining fragility gaps (gap 1 live-LLM gate proof, gap 3
+single-room documentation, gap 4 recent_events) stay queued AFTER the gap-2 units.
 
 **FRONTEND SLICE-2** (the next frontend -- web chat app, Telegram/Discord bot, or a richer CLI with
-steer/resume) is NOT mandated yet. The wire contract is frozen so a new frontend CAN translate
-between its platform and the same `messages.py` contract, but the four gaps above should be
-addressed first (or at least gap 1 and gap 2) so the new frontend is not built on unproven ground.
+steer/resume) is gap-2 unit 6, NOT mandated before the backend units land. The wire contract is
+frozen so a new frontend CAN translate between its platform and the same `messages.py` contract,
+but the gap-2 units must land first (and gap 5 updates the contract doc in the same unit).
 Out of slice 1: steer channel, `dm_tool_call`, resume/reconnect, join/multi-client, `edit` approval
 decisions, history rendering.
 
@@ -976,15 +1003,15 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `caf053f` (feat: add CLI session lifecycle driver (U2 of
-  FRONTEND SLICE-1)) on `master`. Recent chain, all fast-forward merged and branches deleted:
-  `a9d893c` (docs truth-up, 20 edits), `bf46530` (cancel-flow purge), `676028b` (redrive
-  truth / ruling B1), `0505b7d` (continuation artifact), `2bfffcf` (README product rewrite),
-  `bf67376` (CLI U1 wire client), `d6eee06` (continuation artifact refresh), `caf053f` (CLI U2
-  session lifecycle driver).
-  Test baseline: **701 passed**. `master` is AHEAD of `origin/master` by 7 commits (not pushed;
-  push is a stakeholder decision; repo is PUBLIC at github.com/bernardosts/dungeons-and-talkies).
-  Working tree clean except this CONTINUATION_PROMPT.md update.
+- Latest commit at time of handoff: `b798579` (docs: make gap-2 spec registration unconditional;
+  fix ruling attribution) on `master`. Recent chain: `7e01614` (origin tip: frontend-readiness
+  distinction + four fragility gaps), `47994d6` (fix: normalize LLM base_url), `74be93d`
+  (docs: promote the four GAP-2 designs to target-state specs under docs/mvp/), `b798579`
+  (governance fixes).
+  Test baseline: **720 passed**. `master` is AHEAD of `origin/master` (`7e01614`) by 3 commits
+  (not pushed; push is a stakeholder decision; repo is PUBLIC at
+github.com/bernardosts/dungeons-and-talkies). Working tree clean except this
+  CONTINUATION_PROMPT.md update.
 - Doc/code contradictions from the README review: FIXED by the docs truth-up arc
   (`a9d893c` + `bf46530` + `676028b`) -- the preserve-on-cancel falsehood is purged from
   `harness.md`, `request-lifecycle.md`, and `cancel-flow.md`; redrive/reconciliation claims
