@@ -42,12 +42,10 @@ Modern type syntax. No emoji/arrows/box-drawing anywhere."""
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import secrets
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from typing import Protocol
 
 from backend.engine_client import EngineClient, EngineError
@@ -63,6 +61,7 @@ from backend.room_session import (
 from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction
 from backend.wire.messages import (
+    AuthOk,
     DmToolCall,
     Error,
     Event,
@@ -194,34 +193,6 @@ def _seed_engine_config(client_config: object) -> dict | None:
     }
 
 
-# GAP-2 SU-5 / T-2 PLACEHOLDER: the canonical AuthOk wire dataclass lands in
-# backend/wire/messages.py in unit 5 (host-bridge.md 8.1-8.3, NG-B1). Until
-# then this PRIVATE placeholder mirrors the messages.py wire framing
-# convention exactly (_WireMessageBase.to_json: the "type" and "room_id"
-# envelope fields are always present, every other field is emitted only when
-# it is not None, deterministic sort_keys compact JSON). UNIT 5 REPLACES this
-# placeholder with the canonical import and DELETES it here. Used ONLY by
-# _on_auth (RULE D2 auth_ok frame shape).
-@dataclass
-class _AuthOk:
-    """auth_ok ack frame (RULE D2): {"type": "auth_ok", "room_id": ...,
-    "player_id": ..., "is_dm": bool} -- the caller's identity, no secret."""
-
-    _TYPE = "auth_ok"
-    room_id: str
-    player_id: str
-    is_dm: bool
-
-    def to_json(self) -> str:
-        """Serialize this message to deterministic JSON text (messages.py convention)."""
-        fields = {
-            key: value for key, value in self.__dict__.items() if value is not None
-        }
-        fields["type"] = self._TYPE
-        fields["room_id"] = self.__dict__.get("room_id", None)
-        return json.dumps(fields, sort_keys=True, separators=(",", ":"))
-
-
 # HB3-8 (dm_tool_call, spec 3.5): the call waits for the per-room lock to free (a running
 # graph turn holds the SAME RoomLock) but must never block the event loop, so the wait is a
 # non-blocking poll (DM_TOOL_LOCK_POLL_SECONDS) bounded by this module-level deadline
@@ -312,6 +283,7 @@ class HostBridge:
         """
         self._register(session, DispatchAction.ROOM_CREATE, self._on_room_create)
         self._register(session, DispatchAction.ROOM_JOIN, self._on_room_join)
+        self._register(session, DispatchAction.AUTH, self._on_auth)
         self._register(session, DispatchAction.RESUME, self._on_resume)
         self._register(session, DispatchAction.SESSION_START, self._on_session_start)
         self._register(session, DispatchAction.ROOM_LEAVE, self._on_room_leave)
@@ -791,9 +763,8 @@ class HostBridge:
     async def _on_auth(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         """auth handler (spec 3): token -> identity, bind, auth_ok ack (RULE D2).
 
-        Wire dependency (T-2): the canonical Auth message class does not
-        exist until unit 5; the handler reads msg.room_id and msg.token only
-        (the unit-5 wire shape is {"type": "auth", "room_id": str, "token": str}).
+        The handler reads msg.room_id and msg.token only (the canonical
+        Auth wire shape is {"type": "auth", "room_id": str, "token": str}).
         Step 1 (conn resolution) is GUARANTEED by the transport layer -- an
         inbound POST with an unknown X-Conn-Id is HTTP 400 and creates NO
         record (connection-registry.md 3.6) -- so the handler receives a
@@ -828,9 +799,9 @@ class HostBridge:
             return [Error(message="connection already authenticated")]
         # Step 5: success ack (RULE D2): the frame carries the caller's
         # identity -- room_id, player_id, is_dm (public room topology, no
-        # secret). Frame class is the T-2 placeholder until unit 5.
+        # secret). Frame class is the canonical AuthOk (RULE D2 wire class).
         return [
-            _AuthOk(
+            AuthOk(
                 room_id=room.room_id,
                 player_id=player.player_id,
                 is_dm=player.is_dm,

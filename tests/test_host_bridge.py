@@ -15,7 +15,6 @@ import json
 import re
 import secrets
 import uuid
-from dataclasses import dataclass
 
 import pytest
 
@@ -25,7 +24,6 @@ from backend.harness.cancel import ROOM_MANAGER, RunState
 from backend.host_bridge import (
     NARRATION_HISTORY_TAIL,
     HostBridge,
-    _AuthOk,
     _seed_engine_config,
 )
 from backend.room_session import (
@@ -38,6 +36,8 @@ from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction, DispatchError, RouteInput, route
 from backend.wire.messages import (
     Approval,
+    Auth,
+    AuthOk,
     Cancel,
     Chat,
     DmToolCall,
@@ -211,7 +211,10 @@ def test_register_wires_all_control_actions() -> None:
         DispatchAction.STEER,
         DispatchAction.DM_TOOL_CALL,
         DispatchAction.RESUME,
+        DispatchAction.AUTH,
     }
+    # The AUTH registration maps to the auth handler (bound-method compare).
+    assert session.handlers[DispatchAction.AUTH] == bridge._on_auth
 
 
 def test_run_turn_active_room_schedules() -> None:
@@ -1555,8 +1558,8 @@ def test_register_wires_steer() -> None:
     # (U7: SESSION_START joined the table, so the count grew from 9 to 10;
     # HB3-8: DM_TOOL_CALL joined, so the count grew to 11; B3-U3: RESUME
     # joined, so the count grew to 12; B6-U2: ROOM_CLOSE joined, so the
-    # count is now 13.)
-    assert len(session.handlers) == 13
+    # count grew to 13; GAP-2 SU-D: AUTH joined, so the count is now 14.)
+    assert len(session.handlers) == 14
 
 
 # --------------------------------------------------------------------------- #
@@ -4496,19 +4499,10 @@ async def test_snapshot_guard_dispatcher_without_h3_accessors_is_noop() -> None:
 
 
 # ----------------------------------------------------------------------
-# GAP-2 SU-5: auth handler (spec 3; T-2 _AuthOk placeholder). The wire Auth
-# message class does not exist until unit 5, so these tests call
-# bridge._on_auth directly with a LOCAL stub (room_id, token).
+# GAP-2 SU-5: auth handler (spec 3; canonical Auth/AuthOk wire classes).
+# These tests call bridge._on_auth directly with the canonical Auth frame
+# (room_id, token).
 # ----------------------------------------------------------------------
-
-
-@dataclass
-class _AuthStub:
-    """Local stand-in for the future wire auth message (unit 5 owns the
-    canonical class): the handler reads room_id and token ONLY."""
-
-    room_id: str
-    token: str
 
 
 @pytest.mark.asyncio
@@ -4525,7 +4519,7 @@ async def test_auth_unknown_room_emits_error_conn_stays_unauthenticated(
     # The room genuinely does not exist: the Error fires on that fact.
     assert manager.has_room(rid) is False
     events = await bridge._on_auth(
-        _AuthStub(room_id=rid, token=OWNER_TOKEN), registry, conn
+        Auth(room_id=rid, token=OWNER_TOKEN), registry, conn
     )
     assert len(events) == 1
     assert isinstance(events[0], Error)
@@ -4547,7 +4541,7 @@ async def test_auth_bad_token_fails_indistinguishably(tmp_path) -> None:
     for index, bad_token in enumerate(("not-a-token", "", "deadbeef" * 4)):
         conn = registry.register(f"c-bad-{index}")
         events = await bridge._on_auth(
-            _AuthStub(room_id=rid, token=bad_token), registry, conn
+            Auth(room_id=rid, token=bad_token), registry, conn
         )
         assert len(events) == 1
         assert isinstance(events[0], Error)
@@ -4577,7 +4571,7 @@ async def test_auth_wrong_room_token_fails_indistinguishably(tmp_path) -> None:
     )
     conn = registry.register("c-foreign")
     events = await bridge._on_auth(
-        _AuthStub(room_id=rid_a, token=foreign_token), registry, conn
+        Auth(room_id=rid_a, token=foreign_token), registry, conn
     )
     assert len(events) == 1
     assert isinstance(events[0], Error)
@@ -4599,7 +4593,7 @@ async def test_auth_reauth_refuses_already_authenticated_conn(tmp_path) -> None:
     assert registry.authenticate("c-twice", rid, OWNER_PLAYER_ID) is True
     before = len(list(store.replay(rid)))
     events = await bridge._on_auth(
-        _AuthStub(room_id=rid, token=OWNER_TOKEN), registry, conn
+        Auth(room_id=rid, token=OWNER_TOKEN), registry, conn
     )
     assert len(events) == 1
     assert isinstance(events[0], Error)
@@ -4621,11 +4615,11 @@ async def test_auth_success_open_room_acks_auth_ok_frame(tmp_path) -> None:
     manager.create_room(rid, "code", **_birth())
     conn = registry.register("c-dm")
     frames = await bridge._on_auth(
-        _AuthStub(room_id=rid, token=OWNER_TOKEN), registry, conn
+        Auth(room_id=rid, token=OWNER_TOKEN), registry, conn
     )
     assert len(frames) == 1
     frame = frames[0]
-    assert isinstance(frame, _AuthOk)
+    assert isinstance(frame, AuthOk)
     assert frame.room_id == rid
     assert frame.player_id == OWNER_PLAYER_ID
     assert frame.is_dm is True
@@ -4648,10 +4642,10 @@ async def test_auth_success_open_room_acks_auth_ok_frame(tmp_path) -> None:
     )
     conn2 = registry.register("c-player")
     frames2 = await bridge._on_auth(
-        _AuthStub(room_id=rid, token=player_token), registry, conn2
+        Auth(room_id=rid, token=player_token), registry, conn2
     )
     assert len(frames2) == 1
-    assert isinstance(frames2[0], _AuthOk)
+    assert isinstance(frames2[0], AuthOk)
     assert frames2[0].room_id == rid
     assert frames2[0].player_id == "player-0000000000e1"
     assert frames2[0].is_dm is False
@@ -4670,10 +4664,10 @@ async def test_auth_success_closed_room_phase_independent(tmp_path) -> None:
     manager.close_room(rid)
     conn = registry.register("c-closed-auth")
     frames = await bridge._on_auth(
-        _AuthStub(room_id=rid, token=OWNER_TOKEN), registry, conn
+        Auth(room_id=rid, token=OWNER_TOKEN), registry, conn
     )
     assert len(frames) == 1
-    assert isinstance(frames[0], _AuthOk)
+    assert isinstance(frames[0], AuthOk)
     assert frames[0].room_id == rid
     assert frames[0].player_id == OWNER_PLAYER_ID
     assert frames[0].is_dm is True
