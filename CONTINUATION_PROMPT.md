@@ -100,7 +100,7 @@ Next work surface: the gap-2 **implementation units** via the localdev pipeline 
 5. **Wire contract truth-up** -- `docs/mvp/frontend-api.md` rides this unit per the frozen-contract rule (host-bridge.md section 8 lists the deltas).
 6. **Frontend** -- the frontend slice against the updated contract.
 
-## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. Master tip is `b798579`, test baseline **720 passed**. Master is THREE commits ahead of `origin/master` (`7e01614`) -- `47994d6` (LLM base_url fix), `74be93d` (promotion), `b798579` (governance fixes) -- NOT pushed (push is a stakeholder decision). HEAD history: `47994d6` -> `74be93d` -> `b798579`. See the per-milestone sections below for details.
+## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. GAP-2 IMPLEMENTATION units 1-4 are also DONE and merged to `master` (unit 1 Room+Player tip `d60e176`; unit 2 Connection/Registry `fd7ab79`; unit 3 bridge handlers `da9d2e5`; unit 4 dispatch/reaper `dba31dd` -- see the Next Session Focus below). Master tip is `dba31dd`, test baseline **801 passed**. Master is 11 commits ahead of `origin/master` (`c6b43ae`) -- NOT pushed (push is a stakeholder decision). See the per-milestone sections below for details.
 
 The engine (MCP server) is complete (see above). The backend has been built from
 scratch in ordered Units, all merged to `master`:
@@ -658,12 +658,28 @@ wire-freeze sweep all merged). FRONTEND SLICE-1 is COMPLETE (U1 `bf67376`, U2 `c
 DESIGN PHASE IS CLOSED: the four target-state specs live in `docs/mvp/` (see the GAP-2 section
 above) and the project is now in the **gap-2 IMPLEMENTATION phase**.
 
-**THE SINGLE IMMEDIATE NEXT ACTION for a fresh session:** implementation unit 1 via the localdev
-pipeline (`.pi/skills/localdev/SKILL.md`) -- **Room + Player**, specified by
-`docs/mvp/room-player.md`. Unit order: 1 Room+Player, 2 Connection/Registry, 3 bridge handlers,
-4 dispatch/reaper, 5 wire contract truth-up (`docs/mvp/frontend-api.md` rides this unit per the
-frozen-contract rule), 6 frontend. Test baseline: **720 passed**. `master` tip `b798579`, ahead of
-`origin/master` (`7e01614`) by 3 commits (not pushed -- push is a stakeholder decision).
+**THE SINGLE IMMEDIATE NEXT ACTION for a fresh session:** GAP-2 implementation unit 5 -- **wire
+contract truth-up** -- via the localdev pipeline (`.pi/skills/localdev/SKILL.md`). Units 1-4 are
+DONE and merged (1 Room+Player `d60e176`, 2 Connection/Registry `fd7ab79`, 3 bridge handlers
+`da9d2e5`, 4 dispatch/reaper `dba31dd`). Unit order: 1 (DONE), 2 (DONE), 3 (DONE), 4 (DONE),
+**5 wire contract truth-up (`docs/mvp/frontend-api.md` rides this unit per the frozen-contract
+rule; host-bridge.md section 8 lists the deltas)**, 6 frontend. Test baseline: **801 passed**.
+`master` tip `dba31dd`, ahead of `origin/master` (`c6b43ae`) by 11 commits (not pushed -- push is a
+stakeholder decision).
+
+**Unit 5 carry-forward (deferred from units 2-4, recorded so it is not lost):**
+- **POST /inbound with an unknown X-Conn-Id must return HTTP 400** (body: unknown connection id)
+  per `docs/mvp/connection-registry.md` section 3.6. Unit 4 SHIPPED register-if-absent (OBS-1:
+  unknown conn -> `registry.register(conn_id)`, HTTP 200, unauthenticated record) because the
+  ratified 400 breaks `tests/test_cli_approval.py::test_approval_error_on_deadline_expiry` (that CLI
+  test needs the conn registered AND the resumed tail undeliverable; the 400 deletes the record on
+  `session.close()`, so `send()` 400s before the gate timeout is reached). Unit 5 must land the 400
+  + the `frontend-api.md` limitation-10 / D-2 amendment + CLI approval-gate compatibility TOGETHER
+  so the test survives (T-8 revised: the 400 ships in the unit that owns the CLI component).
+- **T-2 follow-up debt**: the leg-2 resume room-match is the room-match half only; the
+  `owner_player_id` sub-clause (docs/mvp/dispatch-reaper.md) is NOT yet enforced.
+- The pre-existing missing-header 400 (`backend/host_server.py`, body: missing or unknown connection
+  id (X-Conn-Id), HB3-1) stays; it is distinct from the ratified unknown-conn 400.
 
 ### "Ready for a frontend" -- the honest distinction (settled 2026-07-30)
 
@@ -1003,12 +1019,10 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `b798579` (docs: make gap-2 spec registration unconditional;
-  fix ruling attribution) on `master`. Recent chain: `7e01614` (origin tip: frontend-readiness
-  distinction + four fragility gaps), `47994d6` (fix: normalize LLM base_url), `74be93d`
-  (docs: promote the four GAP-2 designs to target-state specs under docs/mvp/), `b798579`
-  (governance fixes).
-  Test baseline: **720 passed**. `master` is AHEAD of `origin/master` (`7e01614`) by 3 commits
+- Latest commit at time of handoff: `dba31dd` (refactor: name the reaper auto-decline timeout
+  constant; GAP-2 unit 4 SU-5) on `master`. Recent chain: `fd7ab79` (unit 2), `70116b1`/`da9d2e5`
+  (unit 3), `80717ff`/`e218d41`/`aa1ddd0`/`07ed7fb`/`dba31dd` (unit 4 SU-1..SU-5).
+  Test baseline: **801 passed**. `master` is AHEAD of `origin/master` (`c6b43ae`) by 11 commits
   (not pushed; push is a stakeholder decision; repo is PUBLIC at
 github.com/bernardosts/dungeons-and-talkies). Working tree clean except this
   CONTINUATION_PROMPT.md update.
