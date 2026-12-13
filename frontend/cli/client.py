@@ -16,8 +16,9 @@ Behaviour notes (pinned by the U1 brief):
   sentinel which next_frame() translates into StreamEndedError. The ended flag is sticky: once
   the stream has ended, every subsequent next_frame() raises StreamEndedError.
 - send() is a plain POST with header X-Conn-Id: <conn_id> and a JSON body. It does not inspect the
-  (always-empty) response body. A POST after the stream has ended is allowed: the request still
-  goes through, and the response will simply never arrive (the server drops such frames).
+  (always-empty) response body. A POST after the stream has ended is a 400: teardown deletes the
+  connection record, so the conn_id is unknown and the server rejects it (connection-registry.md
+  3.6) -- send() raises TransportError("HTTP 400: ...").
 
 All failures are subclasses of WireClientError. TransportError (transport failure) and
 StreamEndedError (stream over) are SIBLINGS, never mixed -- catch WireClientError for both.
@@ -108,8 +109,9 @@ class WireClient:
         """POST {base_url}/inbound with header X-Conn-Id: <conn_id>, body = json.dumps(frame) (utf-8).
 
         Does not inspect the (empty) response body. Raises TransportError on URLError or
-        non-200 status (only realistic here: 400 missing header, which this method cannot cause
-        since it always sets the header).
+        non-200 status. The method always sets X-Conn-Id (a missing header cannot occur here),
+        but an UNKNOWN conn_id (e.g. after teardown deleted the record) is a realistic 400 ->
+        TransportError("HTTP 400: ...").
         """
         url = f"{self.base_url}/inbound"
         body = json.dumps(frame).encode("utf-8")
