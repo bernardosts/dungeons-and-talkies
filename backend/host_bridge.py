@@ -532,9 +532,9 @@ class HostBridge:
             return [Error(message="connection already authenticated")]
         # RULE D1 (spec 1.2): seed + validate engine_config at the wire boundary, BEFORE the
         # world.create block below (failure flow 1: a config shape error never orphans an
-        # engine world). T-4: RoomCreate carries only `name` on the current wire -- the
-        # engine_config wire field lands in unit 5, so today this getattr always yields None.
-        client_config = getattr(msg, "engine_config", None)
+        # engine world). T-4: engine_config is a live 8.1 RoomCreate field (optional);
+        # None when the client omits it, and _seed_engine_config handles None (env seed).
+        client_config = msg.engine_config
         try:
             engine_config = _seed_engine_config(client_config)
         except ValueError as exc:
@@ -562,12 +562,22 @@ class HostBridge:
         # issued exactly once -- B-I-2); no token_hash ever reaches the wire (B-I-1).
         owner_player_id = "player-" + uuid.uuid4().hex[:12]
         owner_token = secrets.token_hex(16)
+        # T-4 effective values (R-6): the 8.1 RoomCreate fields title/world_background/
+        # rpg_system are OPTIONAL, so fall back when absent -- title to msg.name,
+        # world_background to "", rpg_system to "dnd". Computed ONCE here and used by
+        # BOTH create_room and the room_created payload below, so the two can never
+        # disagree. owner_display_name stays msg.name (8.1: name is the display name).
+        title = msg.title if msg.title is not None else msg.name
+        world_background = (
+            msg.world_background if msg.world_background is not None else ""
+        )
+        rpg_system = msg.rpg_system if msg.rpg_system is not None else "dnd"
         self._room_manager.create_room(
             room_id,
             invite_code,
-            title=msg.name,
-            world_background="",
-            rpg_system="dnd",
+            title=title,
+            world_background=world_background,
+            rpg_system=rpg_system,
             owner_player_id=owner_player_id,
             owner_display_name=msg.name,
             owner_token=owner_token,
@@ -590,10 +600,10 @@ class HostBridge:
         # RULE D3 (spec 1.3 / 8.3): the response payload is composed from BRIDGE LOCALS --
         # NEVER the store payload (the store carries owner.token_hash and the env-seeded
         # engine_config.llm.api_token secret; neither may reach the wire -- B-I-1: no
-        # token_hash, no engine_config echo). Effective values per T-4: RoomCreate carries
-        # only `name` today, so title = msg.name, world_background = "", rpg_system = "dnd"
-        # -- identical to the values passed to create_room above. Top-level player_id ==
-        # owner.player_id == dm_player_id BY CONSTRUCTION (the same owner_player_id local).
+        # token_hash, no engine_config echo). Effective values per T-4 (R-6 fallbacks):
+        # the SAME title/world_background/rpg_system locals passed to create_room above.
+        # Top-level player_id == owner.player_id == dm_player_id BY CONSTRUCTION (the same
+        # owner_player_id local).
         # The wire Event REUSES the manager-assigned seq via last_seq_for (a second append
         # would duplicate room_created and corrupt rebuild -- B3-U2).
         seq = self._room_manager.last_seq_for(room_id, "room_created")
@@ -604,9 +614,9 @@ class HostBridge:
                 payload={
                     "room_id": room_id,
                     "invite_code": invite_code,
-                    "title": msg.name,
-                    "world_background": "",
-                    "rpg_system": "dnd",
+                    "title": title,
+                    "world_background": world_background,
+                    "rpg_system": rpg_system,
                     "player_id": owner_player_id,
                     "owner": {
                         "player_id": owner_player_id,

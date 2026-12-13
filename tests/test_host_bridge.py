@@ -444,6 +444,84 @@ async def test_room_create_returns_single_event() -> None:
 
 
 @pytest.mark.asyncio
+async def test_room_create_with_81_fields_flows_to_manager_and_payload(tmp_path) -> None:
+    """T-4 (R-6): room.create WITH the optional 8.1 title/world_background/rpg_system
+    fields flows those EXACT values to create_room (store payload + RoomSession) AND
+    the room_created wire payload; payload and create_room agree."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    conn = registry.register("c-creator")
+    events = await bridge._on_room_create(
+        RoomCreate(
+            name="DM",
+            title="Custom Title",
+            world_background="a dark world",
+            rpg_system="dnd",
+        ),
+        registry,
+        conn,
+    )
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, Event)
+    payload = event.payload
+    assert payload["title"] == "Custom Title"
+    assert payload["world_background"] == "a dark world"
+    assert payload["rpg_system"] == "dnd"
+    # owner display_name stays msg.name (8.1: name is KEPT as the display name).
+    assert payload["owner"]["display_name"] == "DM"
+    # create_room received the SAME values: the store payload and the RoomSession
+    # mirror them (the manager validates + persists exactly what it is passed).
+    rid = payload["room_id"]
+    stored = next(iter(store.replay(rid))).payload
+    room = manager.get_room(rid)
+    assert stored["title"] == "Custom Title"
+    assert stored["world_background"] == "a dark world"
+    assert stored["rpg_system"] == "dnd"
+    assert room.title == "Custom Title"
+    assert room.world_background == "a dark world"
+    assert room.rpg_system == "dnd"
+    # Payload and create_room agree (same effective values at both sites).
+    assert payload["title"] == stored["title"]
+    assert payload["world_background"] == stored["world_background"]
+    assert payload["rpg_system"] == stored["rpg_system"]
+
+
+@pytest.mark.asyncio
+async def test_room_create_without_81_fields_falls_back_in_manager_and_payload(
+    tmp_path,
+) -> None:
+    """T-4 (R-6): room.create WITHOUT the optional 8.1 fields (title/world_background/
+    rpg_system absent -> None) falls back to msg.name / "" / "dnd" in BOTH create_room
+    (store payload + RoomSession) and the room_created wire payload; the two agree."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    conn = registry.register("c-creator")
+    events = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, Event)
+    payload = event.payload
+    assert payload["title"] == "DM"
+    assert payload["world_background"] == ""
+    assert payload["rpg_system"] == "dnd"
+    assert payload["owner"]["display_name"] == "DM"
+    rid = payload["room_id"]
+    stored = next(iter(store.replay(rid))).payload
+    room = manager.get_room(rid)
+    assert stored["title"] == "DM"
+    assert stored["world_background"] == ""
+    assert stored["rpg_system"] == "dnd"
+    assert room.title == "DM"
+    assert room.world_background == ""
+    assert room.rpg_system == "dnd"
+    # Payload and create_room agree (same effective values at both sites).
+    assert payload["title"] == stored["title"]
+    assert payload["world_background"] == stored["world_background"]
+    assert payload["rpg_system"] == stored["rpg_system"]
+
+
+@pytest.mark.asyncio
 async def test_room_create_wire_seq_equals_room_created_store_seq(tmp_path) -> None:
     """B3-U2: the handler's Event.seq IS the store seq of the room_created event (looked up via
     last_seq_for, never re-appended), and the emit path appends turn_complete with the next store
@@ -2052,18 +2130,6 @@ async def test_bridge_does_not_write_event_store_directly(tmp_path) -> None:
 # --------------------------------------------------------------------------- #
 
 
-class _CreateStub:
-    """room.create stub carrying the T-4 engine_config wire field.
-
-    The real RoomCreate carries only `name` until unit 5 lands the wire field;
-    the handler reads it via getattr(msg, "engine_config", None), so this stub
-    exercises the D1 path today."""
-
-    def __init__(self, name: str, engine_config: object) -> None:
-        self.name = name
-        self.engine_config = engine_config
-
-
 def _set_env_a(monkeypatch) -> None:
     monkeypatch.setenv("OPENROUTER_BASE_URL", "https://env-a")
     monkeypatch.setenv("LLM_MODEL", "model-a")
@@ -2277,7 +2343,7 @@ async def test_room_create_client_config_wins_over_env(tmp_path, monkeypatch) ->
     engine = FakeEngine(result={"world_id": "world-c1"})
     bridge, registry, manager = _bridge_with_store(store, engine)
     conn = registry.register("c-creator")
-    msg = _CreateStub(
+    msg = RoomCreate(
         name="DM",
         engine_config={
             "llm": {
@@ -2306,7 +2372,7 @@ async def test_room_create_invalid_client_config_creates_nothing(tmp_path, monke
     engine = FakeEngine(result={"world_id": "world-x9"})
     bridge, registry, manager = _bridge_with_store(store, engine)
     conn = registry.register("c-creator")
-    msg = _CreateStub(name="DM", engine_config={"llm": {"base_url": "https://x"}})
+    msg = RoomCreate(name="DM", engine_config={"llm": {"base_url": "https://x"}})
     events = await bridge._on_room_create(msg, registry, conn)
     assert len(events) == 1
     assert isinstance(events[0], Error)
