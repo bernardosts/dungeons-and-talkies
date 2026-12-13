@@ -34,14 +34,16 @@ from backend.wire import (
 
 # SessionStart (U4) is not yet re-exported from the backend.wire package
 # (the package __init__ is out of U4's touch scope), so it is imported from
-# the defining module directly. RoomClose (B6-U2) and HarnessState (H1) are
-# imported the same way (the package __init__ is out of this unit's scope).
-from backend.wire.messages import HarnessState, RoomClose, SessionStart
+# the defining module directly. RoomClose (B6-U2), HarnessState (H1) and the
+# GAP-2 unit-5 Auth/AuthOk classes are imported the same way (the package
+# __init__ is out of this unit's scope).
+from backend.wire.messages import Auth, AuthOk, HarnessState, RoomClose, SessionStart
 
-# The 19 message types: 12 client + 7 server.
+# The 21 message types: 13 client + 8 server.
 TYPES = [
     ("room.create", RoomCreate),
     ("room.join", RoomJoin),
+    ("auth", Auth),
     ("resume", Resume),
     ("chat", Chat),
     ("steer", Steer),
@@ -55,6 +57,7 @@ TYPES = [
     ("narration", Narration),
     ("event", Event),
     ("room_status", RoomStatus),
+    ("auth_ok", AuthOk),
     ("harness_state", HarnessState),
     ("pending_approval", PendingApproval),
     ("error", Error),
@@ -66,6 +69,7 @@ TYPES = [
 TYPE_FIELDS = {
     "room.create": {"name": "r1"},
     "room.join": {"name": "r1", "invite_code": "inv", "room_id": "r1"},
+    "auth": {"room_id": "r1", "token": "tok"},
     "chat": {"text": "hi", "room_id": "r1"},
     "steer": {"text": "hi", "room_id": "r1"},
     "run_turn": {"room_id": "r1"},
@@ -84,6 +88,7 @@ TYPE_FIELDS = {
     "narration": {"text": "hi"},
     "event": {"seq": 1, "kind": "state", "payload": {"x": 1}},
     "room_status": {"status": "open"},
+    "auth_ok": {"room_id": "r1", "player_id": "p1", "is_dm": True},
     "harness_state": {"state": "started", "turn_seq": 3},
     "pending_approval": {"approval_id": "a1", "tool": "dice.roll", "summary": "roll"},
     "error": {"message": "boom"},
@@ -184,9 +189,9 @@ def test_deterministic_room_create_string():
 
 def test_all_types_cover_and_disjoint():
     assert ALL_TYPES == WIRE_CLIENT_TYPES | WIRE_SERVER_TYPES
-    assert len(WIRE_CLIENT_TYPES) == 12
-    assert len(WIRE_SERVER_TYPES) == 7
-    assert len(ALL_TYPES) == 19
+    assert len(WIRE_CLIENT_TYPES) == 13
+    assert len(WIRE_SERVER_TYPES) == 8
+    assert len(ALL_TYPES) == 21
     assert WIRE_CLIENT_TYPES.isdisjoint(WIRE_SERVER_TYPES)
 
 
@@ -436,3 +441,125 @@ def test_session_start_null_title_parses_to_none():
     msg = from_json('{"type":"session_start","room_id":"r1","title":null}')
     assert isinstance(msg, SessionStart)
     assert msg.title is None
+
+
+# GAP-2 unit 5 (8.1): RoomCreate room-definition fields, ALL optional per R-6
+# (title-required enforcement is deferred follow-up debt -- do NOT assert a
+# required-title rejection here).
+
+
+def test_room_create_with_8_1_fields_round_trips():
+    """All 8.1 fields present: they survive the round-trip and are emitted."""
+    raw = (
+        '{"type":"room.create","name":"Owner","title":"My Room",'
+        '"world_background":"bg","rpg_system":"dnd",'
+        '"engine_config":{"a":1}}'
+    )
+    msg = from_json(raw)
+    assert isinstance(msg, RoomCreate)
+    assert msg.name == "Owner"
+    assert msg.title == "My Room"
+    assert msg.world_background == "bg"
+    assert msg.rpg_system == "dnd"
+    assert msg.engine_config == {"a": 1}
+    assert from_json(msg.to_json()) == msg
+    data = json.loads(msg.to_json())
+    assert data["room_id"] is None
+    assert data["title"] == "My Room"
+    assert data["world_background"] == "bg"
+    assert data["rpg_system"] == "dnd"
+    assert data["engine_config"] == {"a": 1}
+
+
+def test_room_create_without_8_1_fields_omits_them():
+    """Absent (or null) optional fields are omitted from to_json; the minimal
+    name-only frame still parses (title is OPTIONAL, not required -- R-6)."""
+    msg = RoomCreate(name="X")
+    data = json.loads(msg.to_json())
+    assert data == {"name": "X", "room_id": None, "type": "room.create"}
+    for field in ("title", "world_background", "rpg_system", "engine_config"):
+        assert field not in data
+    # Explicit nulls are treated as absent (optional-field convention).
+    msg2 = from_json('{"type":"room.create","name":"X","title":null}')
+    assert isinstance(msg2, RoomCreate)
+    assert msg2.title is None
+    assert msg2 == msg
+
+
+def test_room_create_8_1_field_type_mismatches_raise():
+    """Optional fields are type-checked when present (SessionStart.title
+    convention); presence is NOT enforced (R-6)."""
+    for raw in (
+        '{"type":"room.create","name":"X","title":123}',
+        '{"type":"room.create","name":"X","world_background":[]}',
+        '{"type":"room.create","name":"X","rpg_system":true}',
+        '{"type":"room.create","name":"X","engine_config":[1]}',
+    ):
+        with pytest.raises(WireValidationError):
+            from_json(raw)
+
+
+# GAP-2 unit 5 (8.2): inbound Auth + canonical outbound AuthOk.
+
+
+def test_auth_round_trip_through_dispatch_path():
+    """Serialize an Auth -> _DISPATCH resolves it -> from_json yields the same
+    dataclass (auth is a recognized client type on the parse path)."""
+    from backend.wire.messages import _DISPATCH
+
+    assert _DISPATCH["auth"] is Auth
+    assert "auth" in WIRE_CLIENT_TYPES
+    frame = Auth(room_id="r1", token="tok").to_json()
+    data = json.loads(frame)
+    assert data == {"type": "auth", "room_id": "r1", "token": "tok"}
+    msg = from_json(frame)
+    assert isinstance(msg, Auth)
+    assert msg == Auth(room_id="r1", token="tok")
+
+
+def test_auth_requires_room_id_and_token():
+    """room_id is validated by the envelope rule (non-empty string); token is
+    a required payload field."""
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"auth"}')
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"auth","room_id":""}')
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"auth","room_id":"r1"}')
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"auth","room_id":"r1","token":null}')
+
+
+def test_auth_ok_serializes_exact_rule_d2_shape():
+    """AuthOk emits EXACTLY {type, room_id, player_id, is_dm} -- the shape
+    host_bridge._on_auth emits (RULE D2; SU-D imports this class). is_dm is
+    a bool and is always emitted (False included; only None is omitted)."""
+    assert AuthOk(room_id="r1", player_id="p1", is_dm=True).to_json() == (
+        '{"is_dm":true,"player_id":"p1","room_id":"r1","type":"auth_ok"}'
+    )
+    data = json.loads(AuthOk(room_id="r1", player_id="p1", is_dm=False).to_json())
+    assert data == {
+        "type": "auth_ok",
+        "room_id": "r1",
+        "player_id": "p1",
+        "is_dm": False,
+    }
+
+
+def test_auth_ok_round_trip_and_dispatch():
+    """auth_ok is a recognized server type on the parse path and round-trips."""
+    from backend.wire.messages import _DISPATCH
+
+    assert _DISPATCH["auth_ok"] is AuthOk
+    assert "auth_ok" in WIRE_SERVER_TYPES
+    msg = AuthOk(room_id="r1", player_id="p1", is_dm=False)
+    assert from_json(msg.to_json()) == msg
+
+
+def test_auth_ok_missing_payload_fields_raise():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"auth_ok","room_id":"r1"}')
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"auth_ok","room_id":"r1","player_id":"p1"}')
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"auth_ok","room_id":"r1","player_id":"p1","is_dm":"yes"}')

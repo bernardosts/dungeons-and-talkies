@@ -78,10 +78,42 @@ class _WireMessageBase(WireMessage):
 
 @dataclass
 class RoomCreate(_WireMessageBase):
-    """room.create: bootstrap message, no room exists yet (room_id is null)."""
+    """room.create: bootstrap message, no room exists yet (room_id is null).
+
+    ``name`` is the owner's display_name (kept per 8.1). ``title``,
+    ``world_background``, ``rpg_system`` and ``engine_config`` are the 8.1
+    room-definition fields, ALL optional: omitted from ``to_json`` when
+    ``None`` and included when set (the same optional-field convention as
+    ``Approval.edits`` / ``SessionStart.title``).
+    """
 
     _TYPE = "room.create"
     name: str
+    # R-6: ``title`` is intentionally optional-for-now. The ratified 8.1 marks
+    # it required, but enforcing required ripples into call sites this unit
+    # does not own (the CLI sends room.create with only ``name``); the backend
+    # manager already requires a title and the bridge feeds it a msg.name
+    # fallback, so a wire title is not manager-necessary. Required-enforcement
+    # + CLI title provision are deferred follow-up debt, once CLI
+    # title/name semantics are ratified.
+    title: str | None = None
+    world_background: str | None = None
+    rpg_system: str | None = None
+    engine_config: dict | None = None
+
+
+@dataclass
+class Auth(_WireMessageBase):
+    """auth: prove identity for a room (inbound, pre-auth).
+
+    Carries the target ``room_id`` (non-empty string, validated by the
+    envelope rule below) and the player ``token``. The ack frame is
+    :class:`AuthOk`.
+    """
+
+    _TYPE = "auth"
+    room_id: str
+    token: str
 
 
 @dataclass
@@ -238,6 +270,22 @@ class RoomStatus(_WireMessageBase):
 
 
 @dataclass
+class AuthOk(_WireMessageBase):
+    """auth_ok: the auth ack frame (RULE D2): the caller's identity, no secret.
+
+    Canonical shape: {"type": "auth_ok", "room_id": str, "player_id": str,
+    "is_dm": bool} -- exactly the frame host_bridge._on_auth emits. Outbound
+    only in practice (the backend emits it; parsing support exists because
+    every other wire type is dispatch-resolvable).
+    """
+
+    _TYPE = "auth_ok"
+    room_id: str
+    player_id: str
+    is_dm: bool
+
+
+@dataclass
 class HarnessState(_WireMessageBase):
     """harness_state: a live-only run-lifecycle notification (H1 wire contract).
 
@@ -293,6 +341,7 @@ WIRE_CLIENT_TYPES = frozenset(
     {
         "room.create",
         "room.join",
+        "auth",
         "resume",
         "chat",
         "steer",
@@ -311,6 +360,7 @@ WIRE_SERVER_TYPES = frozenset(
         "narration",
         "event",
         "room_status",
+        "auth_ok",
         "harness_state",
         "pending_approval",
         "error",
@@ -329,6 +379,7 @@ ALL_TYPES = WIRE_CLIENT_TYPES | WIRE_SERVER_TYPES
 _DISPATCH: dict[str, type[WireMessage]] = {
     "room.create": RoomCreate,
     "room.join": RoomJoin,
+    "auth": Auth,
     "resume": Resume,
     "chat": Chat,
     "steer": Steer,
@@ -342,6 +393,7 @@ _DISPATCH: dict[str, type[WireMessage]] = {
     "narration": Narration,
     "event": Event,
     "room_status": RoomStatus,
+    "auth_ok": AuthOk,
     "harness_state": HarnessState,
     "pending_approval": PendingApproval,
     "error": Error,
@@ -437,6 +489,20 @@ def from_json(raw: str) -> WireMessage:
     # fixed by the contract, the type as well.
     if cls is RoomCreate and (parsed.get("name") is None):
         raise WireValidationError("room.create requires a non-null 'name'")
+    # RoomCreate 8.1 optional fields: type-check when present (title is NOT
+    # required here -- R-6 deferral; see the RoomCreate class comment).
+    if cls is RoomCreate:
+        for _field in ("title", "world_background", "rpg_system"):
+            if parsed.get(_field) is not None and not isinstance(parsed.get(_field), str):
+                raise WireValidationError(
+                    f"room.create '{_field}' must be a string when present"
+                )
+        if parsed.get("engine_config") is not None and not isinstance(
+            parsed.get("engine_config"), dict
+        ):
+            raise WireValidationError(
+                "room.create 'engine_config' must be an object when present"
+            )
     if cls is Chat and (parsed.get("text") is None):
         raise WireValidationError("chat requires a non-null 'text'")
     if cls is Steer and (parsed.get("text") is None):
@@ -476,6 +542,16 @@ def from_json(raw: str) -> WireMessage:
         raise WireValidationError(
             "pending_approval requires non-null 'approval_id', 'tool' and 'summary'"
         )
+    if cls is Auth and parsed.get("token") is None:
+        raise WireValidationError("auth requires a non-null 'token'")
+    if cls is AuthOk and (
+        parsed.get("player_id") is None or parsed.get("is_dm") is None
+    ):
+        raise WireValidationError(
+            "auth_ok requires non-null 'player_id' and 'is_dm'"
+        )
+    if cls is AuthOk and not isinstance(parsed.get("is_dm"), bool):
+        raise WireValidationError("auth_ok 'is_dm' must be a boolean")
     if cls is Error and (parsed.get("message") is None):
         raise WireValidationError("error requires a non-null 'message'")
     if cls is History and (
