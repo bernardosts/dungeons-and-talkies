@@ -20,7 +20,6 @@ from backend.wire import (
     DispatchAction,
     Error,
     Narration,
-    Role,
     RoomLeave,
     RunTurn,
     WebSocketAdapter,
@@ -34,9 +33,16 @@ from backend.wire import (
 
 def _dm() -> tuple[ConnectionRegistry, Connection]:
     registry = ConnectionRegistry()
-    conn = registry.register("conn-dm", "dm", Role.DM)
-    registry.bind_connection(conn.conn_id, "room-1")
+    conn = registry.register("conn-dm")
     return registry, conn
+
+
+def _auth(registry: ConnectionRegistry, conn: Connection) -> Connection:
+    """Bind the conn to room-1 so routed NON-EXEMPT actions pass the leg-1
+    auth gate ("authentication required" otherwise). Exempt types
+    (room.create, room.join, auth) and pre-route failures need no binding."""
+    registry.authenticate(conn.conn_id, "room-1", "p-dm")
+    return registry.get(conn.conn_id)
 
 
 class FakeAdapter:
@@ -135,6 +141,7 @@ def test_all_frames_is_connection_ordered() -> None:
 
 def test_chat_reaches_handler_and_narration_pushed() -> None:
     registry, conn = _dm()
+    _auth(registry, conn)  # chat is non-exempt: leg 1 needs player_id
     sink = WirePushSink()
     adapter = FakeAdapter([Chat(text="hello", room_id="room-1").to_json()])
 
@@ -158,6 +165,8 @@ def test_chat_reaches_handler_and_narration_pushed() -> None:
 
 def test_open_gate_then_run_turn_emits_error_event() -> None:
     registry, conn = _dm()
+    _auth(registry, conn)  # run_turn is non-exempt: leg 1 must pass so the
+    # leg-4 gate-rule error (not "authentication required") is what fires
     registry.open_gate("room-1")
     sink = WirePushSink()
     adapter = FakeAdapter([RunTurn(room_id="room-1").to_json()])
@@ -204,6 +213,7 @@ def test_action_without_registered_handler_emits_not_implemented_error() -> None
             Chat(text="still works", room_id="room-1").to_json(),
         ]
     )
+    _auth(registry, conn)  # room.leave and chat are non-exempt: leg 1
 
     async def handler(
         message: WireMessage, _reg: ConnectionRegistry, _conn: Connection
@@ -227,6 +237,7 @@ def test_action_without_registered_handler_emits_not_implemented_error() -> None
 
 def test_handler_exception_is_reported_as_error_event() -> None:
     registry, conn = _dm()
+    _auth(registry, conn)  # chat is non-exempt: leg 1 needs player_id
     sink = WirePushSink()
     adapter = FakeAdapter([Chat(text="boom", room_id="room-1").to_json()])
 
@@ -249,6 +260,7 @@ def test_handler_returning_non_iterable_emits_error_not_crash() -> None:
     # list[WireMessage] contract) must be caught by the guard and reported as
     # an error event, not crash the connection loop.
     registry, conn = _dm()
+    _auth(registry, conn)  # chat is non-exempt: leg 1 needs player_id
     sink = WirePushSink()
     adapter = FakeAdapter([Chat(text="hi", room_id="room-1").to_json()])
 

@@ -47,6 +47,14 @@ Handler = Callable[[WireMessage, ConnectionRegistry, Connection], Awaitable[list
 ErrorHandler = Callable[[str], list[WireMessage]]
 
 
+# Fail-closed DM-gate resolver (T-6): the WS transport is unused in the v1
+# SSE deployment, so the spec sanctions a deny-everything default. Never
+# raises; DM-only actions are refused with the "only the DM may ..."
+# vocabulary unless a real resolver is injected at construction.
+def _DENY_ALL(conn: Connection | None) -> bool:
+    return False
+
+
 class WirePushSink:
     """In-memory fan-out hub: the transport's outbound queue.
 
@@ -141,11 +149,13 @@ class WebSocketSession:
         adapter: WebSocketAdapter,
         registry: ConnectionRegistry,
         sink: WirePushSink | None = None,
+        resolve_is_dm: Callable[[Connection | None], bool] | None = None,
     ) -> None:
         self._conn = conn
         self._adapter = adapter
         self._registry = registry
         self._sink = sink if sink is not None else WirePushSink()
+        self._resolve_is_dm = resolve_is_dm
         self._handlers: dict[DispatchAction, Handler] = {}
         self._error_handler: ErrorHandler | None = None
 
@@ -171,7 +181,14 @@ class WebSocketSession:
         async for frame in self._adapter.iter_frames():
             try:
                 msg = from_json(frame)
-                result = route(RouteInput(msg, self._conn, self._registry))
+                result = route(
+                    RouteInput(
+                        msg,
+                        self._conn,
+                        self._registry,
+                        resolve_is_dm=self._resolve_is_dm or _DENY_ALL,
+                    )
+                )
             except (DispatchError, WireValidationError) as exc:
                 self._emit_error(str(exc))
                 continue
