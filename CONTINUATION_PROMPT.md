@@ -35,9 +35,10 @@ Frontend (chat app) -> Backend (room/session state machine + harness) -> MCP Ser
   they all translate between their platform and the same `messages.py` contract. The backend does not
   change per frontend.
 - **Frontend was DEFERRED until the backend DoD was achieved -- NOW UNLOCKED.** The backend DoD is
-  achieved (B1-B7 + integration pass + wire-freeze sweep merged) and FRONTEND SLICE-1 (the CLI dumb
-  pipe) is DONE. The active work surface is the GAP-2 IMPLEMENTATION phase (DM reconnect/resume);
-  see "Next Session Focus" below.
+  achieved (B1-B7 + integration pass + wire-freeze sweep merged), FRONTEND SLICE-1 (the CLI dumb
+  pipe) is DONE, and the GAP-2 IMPLEMENTATION phase (units 1-6: DM reconnect/resume backend units +
+  the unit-6 richer CLI) is DONE and merged. The next work surface is a STAKEHOLDER DECISION on the
+  queued fragility gaps; see "Next Session Focus" below.
 - **Consequence:** the wire contract must be FROZEN before more than one frontend is built, or every
   frontend breaks on every wire change. Per-frontend UX (approval as inline buttons in Telegram,
   DM-steer as a DM-only channel) is frontend adaptation, NOT backend work.
@@ -92,7 +93,7 @@ The design-phase working artifacts live under `/tmp/gap2/` (design-*.md, review-
 - **Reaper:** keeps the 30 s auto-decline (Option A) via named constant `REAPER_TIMEOUT_SECONDS`; auth-gate precedence ladder in dispatch-reaper.md A.2.2; gate-outcome persistence DEFERRED (OQ-R2).
 - **engine_config:** env-seed-only at create (RULE D1); harness wiring is a later unit (IA-4); `api_token` is unhashable -> never on the wire after create (OQ-B2/D3).
 
-Next work surface: the gap-2 **implementation units** via the localdev pipeline (`.pi/skills/localdev/SKILL.md`: branch -> implement -> independent adversarial review -> merge), in this order:
+The gap-2 **implementation units** via the localdev pipeline (`.pi/skills/localdev/SKILL.md`: branch -> implement -> independent adversarial review -> merge) ran in this order -- ALL SIX ARE NOW DONE AND MERGED (see "Next Session Focus"):
 1. **Room + Player** -- specified by docs/mvp/room-player.md (`Player` class, manager extensions, `player_joined`/extended `room_created` events).
 2. **Connection / Registry** -- docs/mvp/connection-registry.md.
 3. **Bridge handlers** -- docs/mvp/host-bridge.md.
@@ -100,7 +101,7 @@ Next work surface: the gap-2 **implementation units** via the localdev pipeline 
 5. **Wire contract truth-up** -- `docs/mvp/frontend-api.md` rides this unit per the frozen-contract rule (host-bridge.md section 8 lists the deltas).
 6. **Frontend** -- the frontend slice against the updated contract.
 
-## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. GAP-2 IMPLEMENTATION units 1-5 are also DONE and merged to `master` (unit 1 Room+Player tip `d60e176`; unit 2 Connection/Registry `fd7ab79`; unit 3 bridge handlers `da9d2e5`; unit 4 dispatch/reaper `dba31dd`; unit 5 wire contract truth-up tip `49c6234` -- see the Next Session Focus below). Master tip is `49c6234`, test baseline **813 passed**. Master is 20 commits ahead of `origin/master` (`c6b43ae`) -- NOT pushed (push is a stakeholder decision). See the per-milestone sections below for details.
+## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. GAP-2 IMPLEMENTATION units 1-6 are also DONE and merged to `master` (unit 1 Room+Player tip `d60e176`; unit 2 Connection/Registry `fd7ab79`; unit 3 bridge handlers `da9d2e5`; unit 4 dispatch/reaper `dba31dd`; unit 5 wire contract truth-up tip `49c6234`; unit 6 richer CLI tip `e51a96d` -- see the Next Session Focus below). Master tip is `e51a96d`, test baseline **888 passed**. Master is 29 commits ahead of `origin/master` (`c6b43ae`) -- NOT pushed (push is a stakeholder decision). See the per-milestone sections below for details.
 
 The engine (MCP server) is complete (see above). The backend has been built from
 scratch in ordered Units, all merged to `master`:
@@ -555,6 +556,68 @@ Follow-up debt (recorded, NOT done in unit 5):
 - Pre-existing `rpg_system` whitelist gap in wire validation (observed during SU-D2 review;
   out of unit-5 scope).
 
+### GAP-2 unit 6 (richer CLI) -- DONE (merged e51a96d)
+
+Branch `feature/gap2-frontend-cli`, FAST-FORWARD merged into `master` at `e51a96d`, branch
+deleted. Spec: `docs/mvp/frontend-cli.md` (target-state spec promoted at `39258dc`). Shipped as
+7 sub-unit commits:
+
+- SU-1 `ba1e794` -- `frontend/cli/identity.py`: TokenStore (in-memory token vault; disk
+  persistence DEFERRED).
+- SU-2 `6f14c17` -- `frontend/cli/session.py`: CliSession delta (create_room/join_room +
+  owner/player token capture + room_phase props).
+- SU-3 `f462131` -- `frontend/cli/reconnect.py`: ReconnectController (mint_conn_id/note_seq/
+  reconnect; bounded 3 attempts, 1/2/4s backoff).
+- SU-4a `eb3ab0f` -- `frontend/cli/commands.py`: CommandDispatcher (role-gated verb dispatch +
+  plain-text shorthand).
+- SU-4b-i `1842fd8` -- same file: fire-and-forget raw-frame verbs /steer /cancel /close /leave.
+- SU-4b-ii `ec11734` -- same file: frame-consuming verbs /dmtool /approval (v1 REQUIRES an
+  explicit approval id).
+- SU-5 `e51a96d` -- `frontend/cli/__main__.py`: REPL rebuilt around the collaborators
+  (dispatcher delegation + AUTOMATIC reconnect on StreamEndedError + session._client resync +
+  bounded listen-then-speak replay drain).
+
+Test suite: 813 -> **888 passed** (unit-6 baseline was 813). Master tip `e51a96d`, 29 commits
+ahead of `origin/master` (not pushed).
+
+### Post-MVP improvements (unit 6) -- recorded deliberately, NOT implemented in v1
+
+The stakeholder chose the MVP-pragmatic path (validate the idea first); these were consciously
+deferred, not overlooked:
+
+- **Post-MVP #1 -- FULL section-H theatrical rendering.** The spec's section H maps ~18 frame
+  kinds to CLI behavior (room_created, world_bound, room_joined, room_left, membership_changed in
+  BOTH live-roster and replay-fold shapes, session_started, narration, dm_tool_result,
+  chat_appended, turn_complete, room_closed, room_status, harness_state, history, etc.). v1 ships
+  ONLY the minimal subset in `__main__.py` `_drain_replay`/`_render_replay_frame`: narration print
+  (live {text, speaker?} AND replay event kind=narration {text, speaker}), pending_approval
+  re-prompt (id-based "/approval approve|reject <id>" hint -- NO interactive stdin re-prompt),
+  error message display, and note_seq anchor (max-wins on event seq). All other frame kinds are
+  SKIPPED.
+- **Post-MVP #2 -- UNIFORM/JUGGLING frame loop** (select over stdin + client frames for true
+  interleaving of user commands and live DM narration while typing). v1 ships a bounded
+  "LISTEN-then-SPEAK" drain instead: after a successful reconnect, `_drain_replay` consumes frames
+  with frame_timeout=10.0s and stops on TimeoutError (accepted 10s tail-pause) or StreamEndedError
+  (breaks, never propagates). Replay truncation risk on a slow server is an accepted MVP tradeoff.
+
+### Follow-up Debt (consolidated carry list -- recorded, NOT acted on)
+
+New from unit 6:
+- SU-3 reviewer nit #12: auth failure leaves `self.client` set.
+- SU-4b-i nit 1; SU-4b-ii's 7 nits.
+- Vacuous test `test_controller_none_falls_back_to_store`.
+- Token disk persistence -- DEFERRED (v1 is in-memory TokenStore only; spec section D).
+- Opening approval / /go to players -- currently DM-gated client-side (a client-gate-only change
+  when wanted; the server does not DM-gate approval routing).
+- Post-MVP improvements #1 and #2 above.
+
+Carried from earlier units (still open, detailed in their sections above):
+- **R-4**: T-2 `owner_player_id` sub-clause (leg-2 resume room-match) -- separate debt; spec home
+  in `docs/mvp/dispatch-reaper.md` must be ratified first.
+- **R-6**: RoomCreate `title` required-enforcement DEFERRED; CLI `/room <name>` title/name
+  semantics deferred with it.
+- Pre-existing `rpg_system` whitelist gap in wire validation.
+
 ### Delegation lessons (updated, IMPORTANT for continuity)
 - The 4B model (`Spark-X2.6-4B-GGUF-cuda-local`) on this local backend is SLOW and thrash-prone
   (each model turn takes tens of seconds; a U1 implementer run spent ~47 min flailing on 3 bugs;
@@ -695,15 +758,16 @@ B3 coordinator decisions (recorded for future units):
 wire-freeze sweep all merged). FRONTEND SLICE-1 is COMPLETE (U1 `bf67376`, U2 `caf053f`, U3
 `8996987`, U4 `9ad2db9` -- a playable CLI dumb pipe over the frozen wire contract). The GAP-2
 DESIGN PHASE IS CLOSED: the four target-state specs live in `docs/mvp/` (see the GAP-2 section
-above) and the project is now in the **gap-2 IMPLEMENTATION phase**.
+above) and the **gap-2 IMPLEMENTATION phase is COMPLETE** (units 1-6 all merged).
 
-**THE SINGLE IMMEDIATE NEXT ACTION for a fresh session:** GAP-2 implementation unit 6 --
-**frontend** -- via the localdev pipeline (`.pi/skills/localdev/SKILL.md`). Units 1-5 are
-DONE and merged (1 Room+Player `d60e176`, 2 Connection/Registry `fd7ab79`, 3 bridge handlers
-`da9d2e5`, 4 dispatch/reaper `dba31dd`, 5 wire contract truth-up `49c6234`). Unit order:
-1 (DONE), 2 (DONE), 3 (DONE), 4 (DONE), 5 (DONE), **6 frontend**. Test baseline: **813 passed**.
-`master` tip `49c6234`, ahead of `origin/master` (`c6b43ae`) by 20 commits (not pushed -- push is a
-stakeholder decision).
+**THE SINGLE IMMEDIATE NEXT ACTION for a fresh session:** NONE -- the next work surface is a
+**STAKEHOLDER DECISION; do NOT invent one.** GAP-2 implementation units 1-6 are ALL DONE and
+merged (1 Room+Player `d60e176`, 2 Connection/Registry `fd7ab79`, 3 bridge handlers `da9d2e5`,
+4 dispatch/reaper `dba31dd`, 5 wire contract truth-up `49c6234`, 6 richer CLI `e51a96d`). Test
+baseline: **888 passed**. `master` tip `e51a96d`, ahead of `origin/master` (`c6b43ae`) by 29
+commits (not pushed -- push is a stakeholder decision). The still-QUEUED fragility gaps waiting
+on that stakeholder call: gap 1 (live-LLM gate proof), gap 3 (single-room documentation), gap 4
+(recent_events population).
 
 **Unit 5 DONE (merged `49c6234`, 8 commits SU-A..SU-F):** the ratified POST-400 for unknown
 X-Conn-Id, the `frontend-api.md` limitation-10 truth-up, and the CLI approval-test compatibility
@@ -739,13 +803,12 @@ sharp distinction, NOT a yes/no. Record it so the next session does not blur the
    fake-adapter seam (R1 resolved). Nobody has watched a real DM loop trigger a gate and resolve it.
    A frontend built against this is building on a contract that has never met a real LLM. CLOSE:
    an ops-mode run with live LLM credentials proving the real DM loop end-to-end through a gate.
-2. **No DM reconnect / resume / replay (R2 fragility, DESIGN CLOSED -- implementation units 1-5 DONE, frontend unit 6 remains).**
-   The DM role dies with the SSE stream today; there is NO reconnect, NO resume, NO replay for a
-   dropped DM connection. The stakeholder ruled to build a PROPER DM reconnect/resume mechanism
-   ("design this right, no matter the cost") over the cheap "new room on drop" policy. The DESIGN is
-   CLOSED and promoted to the four specs in `docs/mvp/` (room-player, connection-registry,
-   host-bridge, dispatch-reaper). CLOSE: implementation units 1-5 are DONE and merged (Room+Player,
-   Connection/Registry, bridge handlers, dispatch/reaper, wire truth-up); frontend (unit 6) remains.
+2. **DM reconnect / resume / replay (R2 fragility, CLOSED -- implementation units 1-6 DONE).
+   The stakeholder ruled to build a PROPER DM reconnect/resume mechanism ("design this right, no
+   matter the cost") over the cheap "new room on drop" policy. The DESIGN was CLOSED and promoted
+   to the four specs in `docs/mvp/` (room-player, connection-registry, host-bridge, dispatch-reaper).
+   CLOSED: implementation units 1-6 are DONE and merged (Room+Player, Connection/Registry, bridge
+   handlers, dispatch/reaper, wire truth-up, richer CLI frontend).
 3. **Single room, single controlled test setting (v1 constraint, QUEUED AFTER gap-2 units).** v1
    serves exactly one room, no parallel requests. Fine for a CLI demo, a hard constraint for any
    multi-user frontend. CLOSE: document the single-room limitation (and revisit the concurrency
@@ -756,16 +819,14 @@ sharp distinction, NOT a yes/no. Record it so the next session does not blur the
    will expose. CLOSE: populate `recent_events` in the event store path (or strike it from the
    context assembly if it is dead).
 
-**Ordering rationale:** gap 2 (R2 reconnect) is the mandated work list -- its implementation IS
-the gap-2 unit sequence above; the remaining fragility gaps (gap 1 live-LLM gate proof, gap 3
-single-room documentation, gap 4 recent_events) stay queued AFTER the gap-2 units.
+**Ordering rationale:** gap 2 (R2 reconnect) IS the gap-2 unit sequence and it is now CLOSED
+(units 1-6 all merged). The remaining fragility gaps (gap 1 live-LLM gate proof, gap 3 single-room
+documentation, gap 4 recent_events) stay QUEUED pending a stakeholder decision.
 
-**FRONTEND SLICE-2** (the next frontend -- web chat app, Telegram/Discord bot, or a richer CLI with
-steer/resume) is gap-2 unit 6, NOT mandated before the backend units land. The wire contract is
-frozen so a new frontend CAN translate between its platform and the same `messages.py` contract,
-but the gap-2 units must land first (and gap 5 updates the contract doc in the same unit).
-Out of slice 1: steer channel, `dm_tool_call`, resume/reconnect, join/multi-client, `edit` approval
-decisions, history rendering.
+**FRONTEND SLICE-2** (the richer CLI with steer/resume) WAS gap-2 unit 6 -- DONE and merged
+(`e51a96d`). Out of the slice (still deferred): join/multi-client demos, `edit` approval decisions,
+history rendering beyond roster-for-/status, token disk persistence, and the Post-MVP improvements
+#1/#2 recorded under "What Was Done in Recent Sessions".
 
 **Housekeeping** -- ~120 leftover `/tmp/dnt-events-*` temp dirs from hermetic `JsonlEventStore` runs
 are not cleaned up; `dnt-checkpoints.db` is now gitignored. Later doc debt: `cancel-flow.md`
@@ -1058,11 +1119,12 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `49c6234` (docs: client.py docstrings for the ratified
-  inbound 400; GAP-2 unit 5 SU-F) on `master`. Recent chain: `4dc87b0`/`fd71e04`/`5dd97ae`/
-  `bc8029b`/`1026cfe`/`a0a6d21`/`7ef744c`/`49c6234` (unit 5 SU-A..SU-F), prior:
-  `80717ff`/`e218d41`/`aa1ddd0`/`07ed7fb`/`dba31dd` (unit 4 SU-1..SU-5).
-  Test baseline: **813 passed**. `master` is AHEAD of `origin/master` (`c6b43ae`) by 20 commits
+- Latest commit at time of handoff: `e51a96d` (feat(cli): wire REPL to dispatcher +
+  auto-reconnect + replay drain; GAP-2 unit 6 SU-5) on `master`. Recent chain:
+  `ba1e794`/`6f14c17`/`f462131`/`eb3ab0f`/`1842fd8`/`ec11734`/`e51a96d` (unit 6 SU-1..SU-5),
+  plus spec promotion `39258dc` and artifact refresh `a3f6f46`, prior: `4dc87b0`/`fd71e04`/`5dd97ae`/
+  `bc8029b`/`1026cfe`/`a0a6d21`/`7ef744c`/`49c6234` (unit 5 SU-A..SU-F).
+  Test baseline: **888 passed**. `master` is AHEAD of `origin/master` (`c6b43ae`) by 29 commits
   (not pushed; push is a stakeholder decision; repo is PUBLIC at
 github.com/bernardosts/dungeons-and-talkies). Working tree clean except this
   CONTINUATION_PROMPT.md update.
