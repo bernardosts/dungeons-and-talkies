@@ -7,8 +7,9 @@ the ASGI lifespan (not in ``create_app``) so injectable components can be suppli
 Outbound server events stream over SSE (``text/event-stream``) and inbound client messages arrive over
 a separate HTTP endpoint that shares the same sink + dispatch core as the WebSocket transport -- this is
 the SSE deployment. The WS transport has no outbound path, so it is not used here.
-The inbound endpoint resolves connections through the connection registry (register-if-absent),
-and an SSE disconnect removes the connection record from the registry. A SECOND concurrent SSE
+The inbound endpoint resolves connections through the connection registry (register-if-absent:
+look up the conn_id and, if unknown, register it per OBS-1), and an SSE disconnect removes
+the connection record from the registry. A SECOND concurrent SSE
 stream on a conn_id that already has an active stream is rejected with HTTP 409 (W-SSE409):
 WirePushSink keys ONE queue + subscribed-flag per conn_id, so two streams on one conn_id would
 split-brain the frames (the first to close discards the shared queue).
@@ -35,7 +36,7 @@ from backend.harness.dispatcher import HarnessDispatcher
 from backend.harness.llm_adapter import LLMAdapter, LLMError, default_adapter
 from backend.harness.tiers import HARNESS_TIERS
 from backend.host_bridge import HostBridge
-from backend.room_session import RoomSessionManager
+from backend.room_session import RoomNotFoundError, RoomSessionManager
 from backend.wire.dispatch import DispatchAction, DispatchError, RouteInput, route
 from backend.wire.messages import (
     Error,
@@ -44,7 +45,7 @@ from backend.wire.messages import (
     WireValidationError,
     from_json,
 )
-from backend.wire.session_registry import Connection, ConnectionRegistry, Role
+from backend.wire.session_registry import Connection, ConnectionRegistry
 from backend.wire.sse_transport import SSESession
 from backend.wire.ws_transport import WirePushSink
 
@@ -54,6 +55,31 @@ __all__ = ["create_app"]
 # A handler maps (message, registry, sender connection) -> awaitable server events to push.
 # Matches the wire transport seam.
 Handler = Callable[[WireMessage, ConnectionRegistry, Connection], Awaitable[list[WireMessage]]]
+
+
+def make_is_dm_resolver(
+    room_manager: RoomSessionManager,
+) -> Callable[[Connection | None], bool]:
+    """Build the production DM-gate resolver for :class:`RouteInput` (R-I-5: fail CLOSED).
+
+    Every unknown resolves to ``False``: ``conn`` None, unbound conn (``room_id`` or
+    ``player_id`` None), room missing (``RoomNotFoundError``), or player missing --
+    the DM gate then yields "only the DM may ...". Never raises, never defaults True.
+    """
+
+    def resolve(conn: Connection | None) -> bool:
+        if conn is None or conn.room_id is None or conn.player_id is None:
+            return False
+        try:
+            room = room_manager.get_room(conn.room_id)
+        except RoomNotFoundError:
+            return False
+        player = room.find_player(conn.player_id)
+        if player is None:
+            return False
+        return player.is_dm
+
+    return resolve
 
 
 def _build_adapter(injected_adapter: object | None) -> Any:
@@ -84,10 +110,12 @@ class _HttpInboundSession:
         conn: Connection,
         registry: ConnectionRegistry,
         sink: WirePushSink,
+        resolve_is_dm: Callable[[Connection | None], bool],
     ) -> None:
         self._conn = conn
         self._registry = registry
         self._sink = sink
+        self._resolve_is_dm = resolve_is_dm
         self._handlers: dict[DispatchAction, Handler] = {}
 
     def register_handler(self, action: DispatchAction, fn: Handler) -> None:
@@ -95,9 +123,13 @@ class _HttpInboundSession:
 
     async def process(self, msg: WireMessage) -> None:
         try:
-            result = route(RouteInput(msg, self._conn, self._registry))
+            result = route(
+                RouteInput(
+                    msg, self._conn, self._registry, resolve_is_dm=self._resolve_is_dm
+                )
+            )
         except DispatchError as exc:
-            # route() raises DispatchError on role/gate violations; deliver as an error event (like run()).
+            # route() raises DispatchError on auth/DM-gate violations; deliver as an error event (like run()).
             self._emit_error(str(exc))
             return
         handler = self._handlers.get(result.action)
@@ -156,7 +188,7 @@ async def _sse_gen(
 
 async def _sse_endpoint(request: Request) -> Response:
     """GET /sse/{conn_id}: reject a second concurrent stream (409), else register the connection
-    if absent (Role.PLAYER) and open the SSE stream.
+    if absent and open the SSE stream.
 
     W-SSE409: the guard check AND the active-mark happen in this coroutine's synchronous prologue
     (no await between them), which is the only race-free seam under asyncio: a ``def`` endpoint would
@@ -179,7 +211,7 @@ async def _sse_endpoint(request: Request) -> Response:
     # overwritten by the stream open. Done BEFORE marking so a failing register cannot leak a mark
     # (the generator would never start to run its finally).
     if app.state.registry.get(conn_id) is None:
-        app.state.registry.register(conn_id, identity=None, role=Role.PLAYER)
+        app.state.registry.register(conn_id)
     active_sse.add(conn_id)
     return StreamingResponse(
         _sse_gen(app.state.sink, conn_id, app.state.registry, active_sse),
@@ -191,8 +223,8 @@ async def _inbound_endpoint(request: Request) -> Response:
     """POST /inbound: share the sink + dispatch core with the WS transport (one iteration of run()).
 
     Reads the X-Conn-Id header, resolves the connection through the registry (register-if-absent),
-    then parses the frame (reporting a framing error as an ``error`` event when ``from_json`` rejects
-    it) and runs the bridge session's registered handlers for the routed action.
+    then parses the frame (reporting a framing error as an ``error`` event when ``from_json``
+    rejects it) and runs the bridge session's registered handlers for the routed action.
     """
     app = request.app
     conn_id = request.headers.get("x-conn-id")
@@ -201,14 +233,19 @@ async def _inbound_endpoint(request: Request) -> Response:
 
     # OBS-1 reconciliation (host-bootstrap.md section 4.2 step 3): the registry is the
     # single source of truth, resolved register-if-absent. A KNOWN conn_id is returned as-is
-    # (its role and identity are preserved untouched - a DM created by room.create is NOT
-    # demoted per-frame); an absent conn_id is registered as PLAYER (room_id=None, identity
-    # None) and processed, never rejected with a 400; if its SSE stream is not open,
-    # sink.push is simply a no-op and the client receives nothing.
+    # (its record is never modified by per-frame traffic); an absent conn_id is registered
+    # (unauthenticated: room_id=None, player_id=None) and processed, never rejected with a
+    # 400; if its SSE stream is not open, sink.push is simply a no-op and the client
+    # receives nothing.
     conn = app.state.registry.get(conn_id)
     if conn is None:
-        conn = app.state.registry.register(conn_id, identity=None, role=Role.PLAYER)
-    session = _HttpInboundSession(conn=conn, registry=app.state.registry, sink=app.state.sink)
+        conn = app.state.registry.register(conn_id)
+    session = _HttpInboundSession(
+        conn=conn,
+        registry=app.state.registry,
+        sink=app.state.sink,
+        resolve_is_dm=app.state.is_dm_resolver,
+    )
     bridge = app.state.bridge
     bridge.register(session)
 
@@ -308,6 +345,7 @@ def create_app(
         app.state.dispatcher = dispatcher
         app.state.sink = sink
         app.state.room_mgr = room_manager
+        app.state.is_dm_resolver = make_is_dm_resolver(room_manager)
         app.state.registry = registry
         app.state.bridge = bridge
 

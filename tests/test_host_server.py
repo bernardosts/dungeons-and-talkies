@@ -24,7 +24,6 @@ from backend.harness.llm_adapter import LLMAdapter
 from backend.host_server import create_app
 from backend.wire.dispatch import DispatchAction
 from backend.wire.messages import from_json
-from backend.wire.session_registry import Role
 
 
 class FakeEngine:
@@ -77,7 +76,7 @@ def test_routes_expose_sse_inbound_health() -> None:
         resp = client.get("/health")
         assert resp.status_code == 200
         assert resp.json() == {"status": "ok"}
-        # /inbound without a registered conn id is a 400 (not a server error).
+        # /inbound without the X-Conn-Id header is a 400 (not a server error).
         resp = client.post("/inbound", content=b'{"type":"chat","room_id":"r1"}')
         assert resp.status_code == 400
         # /sse/{conn_id} opens (conn is registered) and returns 200. The stream is a long-lived
@@ -296,7 +295,7 @@ def test_u8_built_path_room_create_and_session_start_round_trip() -> None:
 def test_sse_round_trip_room_join() -> None:
     """(HB3-4) End to end: conn-A creates a room over the SSE stack; conn-B joins by invite_code
     (no room_id on the wire); the room_joined event is observed on conn-B's stream carrying the
-    room_id, and the app's own registry/room manager show conn-B bound with identity P1 pending."""
+    room_id, and the app's own registry/room manager show conn-B bound to the room."""
     from backend.wire.messages import from_json
 
     app = _app()
@@ -350,8 +349,8 @@ def test_sse_round_trip_room_join() -> None:
             # membership below outlives the disconnect (no close_room), so it is asserted after.
             conns = client.app.state.registry.lookup_by_room(room_id)
             assert any(
-                c.conn_id == "conn-B" and c.identity == "P1" for c in conns
-            ), "conn-B must be bound to the room with identity P1"
+                c.conn_id == "conn-B" and c.room_id == room_id for c in conns
+            ), "conn-B must be bound to the room"
 
             # Step 2 (cont.): read frames until the room_joined event arrives on conn-B's stream.
             frame_b = None
@@ -406,8 +405,9 @@ def test_built_adapter_path_degrades_gracefully_at_boot() -> None:
 
 
 def test_inbound_unknown_conn_id_registers_and_is_not_400() -> None:
-    """(HB3-1 OBS-1) A present-but-unknown X-Conn-Id is register-if-absent resolved, not rejected:
-    the POST returns 200 and the registry now knows the conn as Role.PLAYER."""
+    """(HB3-1 OBS-1) A present-but-unknown X-Conn-Id is register-if-absent resolved, not
+    rejected: the POST returns 200 and the registry now knows the conn (unauthenticated:
+    room_id=None, player_id=None)."""
     with TestClient(_app()) as client:
         resp = client.post(
             "/inbound",
@@ -415,7 +415,9 @@ def test_inbound_unknown_conn_id_registers_and_is_not_400() -> None:
             content=b'{"type":"chat","room_id":"r1","text":"hello"}',
         )
         assert resp.status_code == 200
-        assert client.app.state.registry.role("ghost-1") == Role.PLAYER
+        conn = client.app.state.registry.get("ghost-1")
+        assert conn is not None
+        assert conn.room_id is None and conn.player_id is None
 
 
 def test_inbound_missing_header_still_400() -> None:
@@ -431,9 +433,9 @@ def test_sse_disconnect_removes_connection_record() -> None:
     connection record from the registry."""
     with TestClient(_app()) as client, client.stream("GET", "/sse/obs2-1") as sse:
         assert sse.status_code == 200
-        assert client.app.state.registry.role("obs2-1") == Role.PLAYER
+        assert client.app.state.registry.get("obs2-1") is not None
     # Exiting the with block closes the SSE generator, running the finally in _sse_gen.
-    assert client.app.state.registry.role("obs2-1") is None
+    assert client.app.state.registry.get("obs2-1") is None
 
 
 def test_app_state_has_no_parallel_conns_dict() -> None:
@@ -491,37 +493,50 @@ def test_built_saver_path_enters_async_context_manager() -> None:
 
 
 def test_per_frame_inbound_does_not_demote_creator_dm() -> None:
-    """(HB3-9 test 8, the P2 proof) After room.create promotes the conn to DM, a SECOND
-    /inbound frame must NOT re-register the conn as PLAYER: register-if-absent returns the
-    existing record untouched, so the DM role survives per-frame traffic."""
+    """(HB3-9 test 8, the P2 proof, reworked) After room.create establishes the creator
+    conn (authenticated against the room), a SECOND /inbound frame must NOT touch the
+    conn record: per-frame traffic is a pure lookup now, so the record survives via
+    player_id/room_id unchanged."""
     with TestClient(_app()) as client:
         conn_id = "conn-p2-proof"
-        resp = client.post(
-            "/inbound",
-            headers={"X-Conn-Id": conn_id},
-            content=b'{"type":"room.create","name":"DM"}',
-        )
-        assert resp.status_code == 200
-        assert client.app.state.registry.role(conn_id) == Role.DM
-        # Second frame (chat to a nonexistent room): routes and the handler pushes an error
-        # event (no SSE open, so it is a no-op), but the registry record stays DM.
-        resp = client.post(
-            "/inbound",
-            headers={"X-Conn-Id": conn_id},
-            content=b'{"type":"chat","room_id":"no-such-room","text":"hi"}',
-        )
-        assert resp.status_code == 200
-        conn = client.app.state.registry.get(conn_id)
-        assert conn is not None
-        assert conn.role == Role.DM
+        # The GET /sse stream establishes the conn record before the frames arrive.
+        with client.stream("GET", f"/sse/{conn_id}") as sse:
+            assert sse.status_code == 200
+            resp = client.post(
+                "/inbound",
+                headers={"X-Conn-Id": conn_id},
+                content=b'{"type":"room.create","name":"DM"}',
+            )
+            assert resp.status_code == 200
+            conn = client.app.state.registry.get(conn_id)
+            assert conn is not None
+            assert conn.player_id is not None
+            assert conn.room_id is not None
+            player_id, room_id = conn.player_id, conn.room_id
+            # Second frame (chat to a nonexistent room): routes and the handler pushes an
+            # error event (the stream is not read here, so it is a no-op), but the record
+            # stays untouched.
+            resp = client.post(
+                "/inbound",
+                headers={"X-Conn-Id": conn_id},
+                content=b'{"type":"chat","room_id":"no-such-room","text":"hi"}',
+            )
+            assert resp.status_code == 200
+            conn = client.app.state.registry.get(conn_id)
+            assert conn is not None
+            assert conn.player_id == player_id
+            assert conn.room_id == room_id
 
 
-def test_inbound_register_if_absent_preserves_identity_and_role() -> None:
-    """(HB3-9 test 9) A known conn's identity and role are preserved by /inbound (register-if-
-    absent); an unknown conn_id is still created as PLAYER and processed (OBS-1 preserved)."""
+def test_inbound_known_conn_lookup_preserved_ghost_registers() -> None:
+    """(HB3-9 test 9) A known conn's record is preserved untouched by /inbound (a pure
+    lookup; player_id/room_id intact -- Connection has NO identity attribute anymore);
+    an unknown conn_id is register-if-absent resolved: 200 and a record is created,
+    never 400'd (OBS-1 preserved)."""
     with TestClient(_app()) as client:
         registry = client.app.state.registry
-        registry.register("conn-known", identity="dm-name", role=Role.DM)
+        registry.register("conn-known")
+        assert registry.authenticate("conn-known", "room-1", "player-dm")
         resp = client.post(
             "/inbound",
             headers={"X-Conn-Id": "conn-known"},
@@ -530,9 +545,9 @@ def test_inbound_register_if_absent_preserves_identity_and_role() -> None:
         assert resp.status_code == 200
         conn = registry.get("conn-known")
         assert conn is not None
-        assert conn.identity == "dm-name"
-        assert conn.role == Role.DM
-        # OBS-1: unknown conn_id -> created as PLAYER, never 400'd.
+        assert conn.player_id == "player-dm"
+        assert conn.room_id == "room-1"
+        # OBS-1: unknown conn_id -> created (register-if-absent), never 400'd.
         resp = client.post(
             "/inbound",
             headers={"X-Conn-Id": "conn-ghost"},
@@ -541,8 +556,7 @@ def test_inbound_register_if_absent_preserves_identity_and_role() -> None:
         assert resp.status_code == 200
         ghost = registry.get("conn-ghost")
         assert ghost is not None
-        assert ghost.role == Role.PLAYER
-        assert ghost.identity is None
+        assert ghost.room_id is None and ghost.player_id is None
 
 
 def test_b3u1_injected_event_store_receives_room_created() -> None:
@@ -729,7 +743,7 @@ def _w1_active_room_via_bridge(app_state: object) -> str:
     from backend.wire.messages import RoomCreate, SessionStart
 
     async def _create() -> str:
-        conn = app_state.registry.register("conn-w1", None, Role.DM)
+        conn = app_state.registry.register("conn-w1")
         events = await app_state.bridge._on_room_create(
             RoomCreate(name="DM"), app_state.registry, conn
         )
@@ -926,12 +940,16 @@ def test_http_inbound_unregistered_action_emits_not_implemented_error() -> None:
     from backend.wire.ws_transport import WirePushSink
 
     registry = ConnectionRegistry()
-    conn = registry.register("conn-a", "dm", Role.DM)
-    registry.bind_connection(conn.conn_id, "room-1")
+    conn = registry.register("conn-a")
+    # Chat is non-exempt: leg 1 needs a player_id, so authenticate the conn (bind room
+    # + player); the DM resolver is never called for CHAT_APPEND (fail-closed anyway).
+    assert registry.authenticate(conn.conn_id, "room-1", "player-dm")
     sink = WirePushSink()
     sink.subscribe(conn.conn_id)
 
-    session = _HttpInboundSession(conn=conn, registry=registry, sink=sink)
+    session = _HttpInboundSession(
+        conn=conn, registry=registry, sink=sink, resolve_is_dm=lambda c: False
+    )
     # No handlers registered: any routed action hits the None-handler path.
 
     asyncio.run(session.process(Chat(text="hello", room_id="room-1")))
@@ -965,12 +983,16 @@ def test_http_inbound_unregistered_action_closed_sink_does_not_crash() -> None:
     from backend.wire.ws_transport import WirePushSink
 
     registry = ConnectionRegistry()
-    conn = registry.register("conn-b", "dm", Role.DM)
-    registry.bind_connection(conn.conn_id, "room-1")
+    conn = registry.register("conn-b")
+    # Same leg-1 reasoning as the conn-a test above: authenticate so the routed
+    # (non-exempt) Chat reaches the closed-sink branch the test targets.
+    assert registry.authenticate(conn.conn_id, "room-1", "player-dm")
     sink = WirePushSink()
     # Never subscribed (simulates a closed SSE stream / disconnect).
 
-    session = _HttpInboundSession(conn=conn, registry=registry, sink=sink)
+    session = _HttpInboundSession(
+        conn=conn, registry=registry, sink=sink, resolve_is_dm=lambda c: False
+    )
     asyncio.run(session.process(Chat(text="hello", room_id="room-1")))  # must not raise
 
     assert sink.all_frames() == []
@@ -1102,7 +1124,7 @@ def test_sse409_exception_mid_stream_clears_the_mark() -> None:
         active = client.app.state.active_sse_streams
         registry = client.app.state.registry
         active.add("conn-boom")
-        registry.register("conn-boom", identity=None, role=Role.PLAYER)
+        registry.register("conn-boom")
 
         async def consume() -> None:
             with mock.patch("backend.host_server.SSESession", _BoomSession):
