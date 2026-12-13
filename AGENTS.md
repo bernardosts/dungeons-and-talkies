@@ -26,19 +26,11 @@ Mechanics (branch -> delegate -> review -> commit -> merge) live in the `localde
 
 ## MVP Status
 
-Design phase is complete. Current state on `master`:
+Design phase complete. The engine (MCP server) and the backend DoD (state machine, wire layer, harness, host/dispatcher, host bridge) are done and merged to `master`. The GAP-2 design specs are PROMOTED and MERGED into `docs/mvp/`: `room-player.md`, `connection-registry.md`, `host-bridge.md`, `dispatch-reaper.md`, plus the unit-6 frontend spec `frontend-cli.md` and the wire contract `frontend-api.md`.
 
-- **Engine (MCP server):** done, merged at `feature/mcp-engine-v1` (`0f57b3a`). 16 v1 tools, state machine + persistence + event log, stdio transport.
-- **Backend state machine (Units 1-2):** done. Room/session/turn-buffer (`backend/room_session.py`, `backend/turn_buffer.py`, ...).
-- **Wire layer (Unit 3, WS/SSE):** done. `backend/wire/` routes messages to `DispatchAction`.
-- **Harness loop (Unit 4):** done. `backend/harness/turn_graph.py` plus checkpoint store, LLM adapter, and tiers.
-- **Mid-turn CANCEL flow (Unit 5):** done. `turn_bookkeeping.py`, `abort.py`, `cancel.py`, and the `__canceled__` terminal routing in `turn_graph.should_continue`.
-- **Host / dispatcher (Unit 6 / H2):** done. `backend/harness/dispatcher.py` plus `host_run_handle.py`. Owns room turn locks, per-turn bookkeeping + control, interrupt-resume via RunControl drain, reaper auto-decline on stuck gates, and cooperative cancel.
-- **Frontend (chat app):** PENDING. Comes last: registration/identity, room model, session-kickoff, event loop, context payload, approval tiers, DM steer channel, narration, character visibility (per `docs/mvp/harness.md`).
+The GAP-2 IMPLEMENTATION units 1-6 are ALL DONE and merged to `master`: (1) Room + Player, (2) Connection/Registry, (3) bridge handlers, (4) dispatch/reaper, (5) wire contract truth-up, (6) the richer CLI frontend (reconnect/resume/auth + steer + dm_tool_call + approval; single-client/single-room only). The richer CLI is the shipped frontend for v1. Out of its slice (still deferred): join/multi-client demos, `edit` approval decisions, full history rendering, token disk persistence.
 
-The GAP-2 design session CLOSED four target-state specs, promoted to `docs/mvp/` on branch `docs/gap2-target-state-specs` (NOT merged): `room-player.md` (Player/Room objects, token identity), `connection-registry.md` (reduced Connection record, frozen registry interface, auth handshake), `host-bridge.md` (bridge handler flows + wire-contract deltas), `dispatch-reaper.md` (auth gate ladder, is_dm resolver, 30 s auto-decline reaper -- Option A kept). All four are NOT IMPLEMENTED; implementation is the next work surface (Room + Player unit first, via the localdev pipeline).
-
-The harness is the active work surface until the frontend begins. Per-unit history and the next immediate step live in `CONTINUATION_PROMPT.md`.
+The next work surface is a STAKEHOLDER DECISION over the queued fragility gaps: gap 1 (live-LLM gate proof), gap 3 (single-room documentation), gap 4 (recent_events population). Current tip, per-unit history, test baseline, and push state live in `CONTINUATION_PROMPT.md`.
 
 ## Character Encoding
 
