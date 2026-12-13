@@ -194,7 +194,16 @@ async def _test_mark_aborted_before_release_ordering() -> None:
     room_id = "room-a"
 
     # Create the room on the shared singleton so begin_turn can hold the lock.
-    assert ROOM_MANAGER.create_room(room_id, "code") is not None
+    assert ROOM_MANAGER.create_room(
+        room_id,
+        "code",
+        title="test room",
+        world_background="",
+        rpg_system="dnd",
+        owner_player_id="player-000000000001",
+        owner_display_name="dm",
+        owner_token="0123456789abcdef0123456789abcdef",
+    ) is not None
 
     # Begin a turn on the shared singleton so the lock is actually held before cancel.
     assert ROOM_MANAGER.begin_turn(room_id) is True
@@ -262,7 +271,16 @@ def test_module_level_shared_room_manager() -> None:
     assert isinstance(ROOM_MANAGER, RoomSessionManager)
 
     # create_room + begin_turn on the SAME shared singleton used by the cancel tests.
-    ROOM_MANAGER.create_room("room-x", "code")
+    ROOM_MANAGER.create_room(
+        "room-x",
+        "code",
+        title="test room",
+        world_background="",
+        rpg_system="dnd",
+        owner_player_id="player-000000000001",
+        owner_display_name="dm",
+        owner_token="0123456789abcdef0123456789abcdef",
+    )
     assert ROOM_MANAGER.has_room("room-x") is True
     assert ROOM_MANAGER.begin_turn("room-x") is True
     ROOM_MANAGER.end_turn("room-x")

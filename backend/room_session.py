@@ -25,9 +25,20 @@ Domain-neutral: this module owns no game logic and imports no engine package.
 All room/session state is delegated to the composed modules above.
 """
 
+import hashlib
+import re
+
 from backend.event_store import Event, EventStore
 from backend.room_lock import RoomLock
-from backend.session_state import Phase, RoomSession
+from backend.session_state import (
+    RPG_SYSTEMS,
+    EngineConfig,
+    LLMConfig,
+    Phase,
+    Player,
+    RoomSession,
+    is_valid_token_shape,
+)
 from backend.turn_buffer import TurnBuffer
 
 
@@ -37,6 +48,130 @@ class RoomNotFoundError(Exception):
 
 class RoomClosedError(Exception):
     """Raised when an operation is attempted on a CLOSED room."""
+
+
+class RoomFullError(Exception):
+    """Raised when add_player targets a room already at the player cap (A4)."""
+
+
+class DuplicatePlayerNameError(Exception):
+    """Raised when add_player reuses a display_name already held in the room
+    (exact, case-sensitive string comparison; spec 2.4, I-7)."""
+
+
+# Player ids are "player-" + 12 lowercase hex chars (spec 2.1).
+_PLAYER_ID_RE = re.compile(r"player-[0-9a-f]{12}")
+# Stored token hashes are sha256 hexdigests: 64 lowercase hex chars (spec 2.1).
+_TOKEN_HASH_RE = re.compile(r"[0-9a-f]{64}")
+# Cap enforcement (A4, I-1): len(players) is in 1..5 at all times.
+_MAX_PLAYERS = 5
+
+
+def _is_player_id_shape(value: object) -> bool:
+    return isinstance(value, str) and _PLAYER_ID_RE.fullmatch(value) is not None
+
+
+def _is_token_hash_shape(value: object) -> bool:
+    return isinstance(value, str) and _TOKEN_HASH_RE.fullmatch(value) is not None
+
+
+def _engine_config_payload(engine_config) -> dict | None:
+    """Validate an engine_config argument and normalize it to the spec 5.2
+    store payload shape. Returns None when engine_config is None (the key is
+    omitted from the payload entirely -- T-6 default; fold accepts both).
+    Accepts dicts (store/wire shape) or EngineConfig/LLMConfig instances.
+    Raises ValueError on any shape violation BEFORE anything is appended.
+    """
+    if engine_config is None:
+        return None
+    accepted = isinstance(engine_config, (dict, EngineConfig))
+    if not accepted:
+        raise ValueError("engine_config must be a dict or EngineConfig")
+    if isinstance(engine_config, EngineConfig):
+        llm = engine_config.llm
+        source = {
+            "llm": {
+                "base_url": llm.base_url,
+                "model_id": llm.model_id,
+                "api_token": llm.api_token,
+                "headers": llm.headers,
+            },
+            "system_prompt": engine_config.system_prompt,
+            "tool_schema": engine_config.tool_schema,
+        }
+    elif isinstance(engine_config, dict):
+        source = engine_config
+    llm = source.get("llm") if isinstance(source, dict) else None
+    llm_ok = isinstance(llm, dict)
+    if not llm_ok:
+        raise ValueError("engine_config.llm is required and must be a dict")
+    for key in ("base_url", "model_id", "api_token"):
+        value = llm.get(key)
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"engine_config.llm.{key} must be a non-empty string")
+    headers = llm.get("headers", {})
+    if headers is None:
+        headers = {}
+    if not isinstance(headers, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+    ):
+        raise ValueError("engine_config.llm.headers must be a dict[str, str]")
+    system_prompt = source.get("system_prompt")
+    if system_prompt is not None and not isinstance(system_prompt, str):
+        raise ValueError("engine_config.system_prompt must be a string or null")
+    tool_schema = source.get("tool_schema")
+    if tool_schema is not None and (
+        not isinstance(tool_schema, list)
+        or not all(isinstance(item, str) for item in tool_schema)
+    ):
+        raise ValueError("engine_config.tool_schema must be a list[str] or null")
+    return {
+        "llm": {
+            "base_url": llm["base_url"],
+            "model_id": llm["model_id"],
+            "api_token": llm["api_token"],
+            "headers": dict(headers),
+        },
+        "system_prompt": system_prompt,
+        "tool_schema": list(tool_schema) if tool_schema is not None else None,
+    }
+
+
+def _engine_config_from_payload(payload: dict) -> EngineConfig:
+    """Fold side of _engine_config_payload: validate the stored engine_config
+    shape and build the EngineConfig. Loud ValueError on any violation
+    (spec 5.2: llm required-when-present with non-empty base_url/model_id/
+    api_token; headers optional -> {}; system_prompt/tool_schema optional ->
+    None)."""
+    llm = payload.get("llm")
+    llm_ok = isinstance(llm, dict)
+    if not llm_ok:
+        raise ValueError("corrupt log: engine_config.llm is required and must be a dict")
+    for key in ("base_url", "model_id", "api_token"):
+        value = llm.get(key)
+        if not isinstance(value, str) or not value:
+            raise ValueError(
+                f"corrupt log: engine_config.llm.{key} must be a non-empty string"
+            )
+    headers = llm.get("headers", {})
+    if headers is None:
+        headers = {}
+    if not isinstance(headers, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+    ):
+        raise ValueError("corrupt log: engine_config.llm.headers must be a dict[str, str]")
+    system_prompt = payload.get("system_prompt")
+    tool_schema = payload.get("tool_schema")
+    return EngineConfig(
+        llm=LLMConfig(
+            base_url=llm["base_url"],
+            model_id=llm["model_id"],
+            api_token=llm["api_token"],
+            headers=dict(headers),
+        ),
+        system_prompt=system_prompt,
+        tool_schema=list(tool_schema) if tool_schema is not None else None,
+    )
 
 
 class RoomSessionManager:
@@ -115,9 +250,7 @@ class RoomSessionManager:
                     f"corrupt log: duplicate room_created for room {room_id}"
                     f" at seq {event.seq}"
                 )
-            self._sessions[room_id] = RoomSession(
-                room_id=room_id, invite_code=payload["invite_code"]
-            )
+            self._sessions[room_id] = self._fold_room_created(room_id, event)
             self._buffers[room_id] = TurnBuffer()
             return
         session = self._sessions.get(room_id)
@@ -138,6 +271,8 @@ class RoomSessionManager:
             self._thinking.discard(room_id)
             self._lock.release(room_id)
             self._buffers[room_id].clear()
+        elif kind == "player_joined":
+            self._fold_player_joined(room_id, session, event)
         elif kind == "membership_changed":
             session.set_membership(payload["identity"], payload["character_id"])
         elif kind == "chat_appended":
@@ -169,20 +304,273 @@ class RoomSessionManager:
             )
 
     # ------------------------------------------------------------------
+    # GAP-2 fold helpers (room_created full shape, player_joined)
+    # ------------------------------------------------------------------
+    def _fold_room_created(self, room_id: str, event: Event) -> RoomSession:
+        """Fold one room_created event of the FULL spec 5.2 shape. Required
+        keys are validated with loud ValueError enumerating ALL missing keys
+        (I-10/A6: NO .get() defaults, NO empty-string fallbacks)."""
+        payload = event.payload
+        required = (
+            "room_id",
+            "invite_code",
+            "title",
+            "world_background",
+            "rpg_system",
+            "owner",
+            "dm_player_id",
+        )
+        missing = [key for key in required if key not in payload]
+        owner = payload.get("owner") if "owner" in payload else None
+        if isinstance(owner, dict):
+            missing += [
+                f"owner.{key}"
+                for key in ("player_id", "display_name", "token_hash")
+                if key not in owner
+            ]
+        elif "owner" in payload:
+            missing.append("owner (must be an object)")
+        if missing:
+            raise ValueError(
+                f"corrupt log: room_created for room {room_id} at seq "
+                f"{event.seq} missing required keys: {', '.join(missing)}"
+            )
+        if payload["rpg_system"] not in RPG_SYSTEMS:
+            raise ValueError(
+                f"corrupt log: room_created for room {room_id} at seq "
+                f"{event.seq}: rpg_system {payload['rpg_system']!r} not in "
+                f"{sorted(RPG_SYSTEMS)}"
+            )
+        if not _is_token_hash_shape(owner["token_hash"]):
+            raise ValueError(
+                f"corrupt log: room_created for room {room_id} at seq "
+                f"{event.seq}: owner.token_hash must be 64 lowercase hex chars"
+            )
+        if owner["player_id"] != payload["dm_player_id"]:
+            raise ValueError(
+                f"corrupt log: room_created for room {room_id} at seq "
+                f"{event.seq}: dm_player_id {payload['dm_player_id']!r} != "
+                f"owner.player_id {owner['player_id']!r}"
+            )
+        engine_payload = payload.get("engine_config")
+        if engine_payload is None:
+            engine_config = None
+        elif not isinstance(engine_payload, dict):
+            raise ValueError(
+                f"corrupt log: room_created for room {room_id} at seq "
+                f"{event.seq}: engine_config must be an object or null"
+            )
+        else:
+            engine_config = _engine_config_from_payload(engine_payload)
+        owner_player = Player(
+            owner["player_id"], owner["display_name"], owner["token_hash"], True
+        )
+        session = RoomSession(
+            room_id=room_id,
+            invite_code=payload["invite_code"],
+            title=payload["title"],
+            world_background=payload["world_background"],
+            rpg_system=payload["rpg_system"],
+            owner_player_id=owner["player_id"],
+            dm_player_id=payload["dm_player_id"],
+            players=[owner_player],
+            engine_config=engine_config,
+        )
+        # DM membership entry created at room birth (spec 2.3).
+        session.set_membership(owner["display_name"], None)
+        return session
+
+    def _fold_player_joined(self, room_id: str, session: RoomSession, event: Event) -> None:
+        """Fold one player_joined event (spec 5.3/5.4): required keys loud,
+        is_dm must be false (I-2), duplicates loud (I-7/I-9), membership
+        entry + back-reference via the existing set_membership path."""
+        payload = event.payload
+        required = ("player_id", "display_name", "token_hash", "is_dm")
+        missing = [key for key in required if key not in payload]
+        if missing:
+            raise ValueError(
+                f"corrupt log: player_joined for room {room_id} at seq "
+                f"{event.seq} missing required keys: {', '.join(missing)}"
+            )
+        if payload["is_dm"] is not False:
+            raise ValueError(
+                f"corrupt log: player_joined for room {room_id} at seq "
+                f"{event.seq}: is_dm must be false (exactly one DM, I-2)"
+            )
+        if session.find_player(payload["player_id"]) is not None:
+            raise ValueError(
+                f"corrupt log: player_joined for room {room_id} at seq "
+                f"{event.seq}: duplicate player_id {payload['player_id']!r}"
+            )
+        if any(
+            player.display_name == payload["display_name"]
+            for player in session.players
+        ):
+            raise ValueError(
+                f"corrupt log: player_joined for room {room_id} at seq "
+                f"{event.seq}: duplicate display_name "
+                f"{payload['display_name']!r}"
+            )
+        player = Player(
+            payload["player_id"], payload["display_name"], payload["token_hash"], False
+        )
+        session.players.append(player)
+        player.room = session
+        session.set_membership(payload["display_name"], None)
+
+    # ------------------------------------------------------------------
     # room lifecycle
     # ------------------------------------------------------------------
-    def create_room(self, room_id: str, invite_code: str) -> RoomSession:
-        """Register a room in OPEN with a fresh buffer. Idempotent: if the room
-        already exists, return the existing RoomSession."""
+    def create_room(
+        self,
+        room_id: str,
+        invite_code: str,
+        *,
+        title: str,
+        world_background: str,
+        rpg_system: str,
+        owner_player_id: str,
+        owner_display_name: str,
+        owner_token: str,
+        engine_config=None,
+    ) -> RoomSession:
+        """Register a room in OPEN with a fresh buffer and its owner/DM player
+        (spec 3.5, 5.2). Idempotent: if the room already exists, return the
+        existing RoomSession WITHOUT re-issuing birth state or appending
+        anything -- a second call with different args still returns the
+        existing session.
+
+        Every argument shape is validated BEFORE anything is appended; the
+        owner token is hashed (sha256 hexdigest) and the plaintext is never
+        stored (A1, I-4). engine_config=None omits the payload key entirely
+        (T-6 default; fold accepts absent-or-null)."""
+        # (1) Idempotent early-return FIRST: never re-issues.
         if room_id in self._sessions:
             return self._sessions[room_id]
-        session = RoomSession(room_id=room_id, invite_code=invite_code)
+        # (2) Validate EVERY argument shape BEFORE appending anything.
+        if not isinstance(title, str) or not title:
+            raise ValueError("title must be a non-empty string")
+        wb_ok = isinstance(world_background, str)
+        if not wb_ok:
+            raise ValueError("world_background must be a string")
+        if rpg_system not in RPG_SYSTEMS:
+            raise ValueError(
+                f"rpg_system {rpg_system!r} not in {sorted(RPG_SYSTEMS)}"
+            )
+        if not is_valid_token_shape(owner_token):
+            raise ValueError(
+                "owner_token must be exactly 32 lowercase hex characters"
+            )
+        if not _is_player_id_shape(owner_player_id):
+            raise ValueError(
+                "owner_player_id must be 'player-' + 12 lowercase hex chars"
+            )
+        if not isinstance(owner_display_name, str) or not owner_display_name:
+            raise ValueError("owner_display_name must be a non-empty string")
+        engine_payload = _engine_config_payload(engine_config)
+        # (3) Hash the token; plaintext never stored (A1, I-4).
+        token_hash = hashlib.sha256(owner_token.encode("utf-8")).hexdigest()
+        # (4) Build the birth state; RoomSession assigns the owner back-reference.
+        owner = Player(owner_player_id, owner_display_name, token_hash, True)
+        session = RoomSession(
+            room_id=room_id,
+            invite_code=invite_code,
+            title=title,
+            world_background=world_background,
+            rpg_system=rpg_system,
+            owner_player_id=owner_player_id,
+            dm_player_id=owner_player_id,
+            players=[owner],
+            engine_config=(
+                _engine_config_from_payload(engine_payload)
+                if engine_payload is not None
+                else None
+            ),
+        )
+        session.set_membership(owner_display_name, None)
         self._sessions[room_id] = session
         self._buffers[room_id] = TurnBuffer()
-        self._append_event(
-            room_id, "room_created", {"room_id": room_id, "invite_code": invite_code}
-        )
+        # (5) Append room_created with the FULL spec 5.2 payload; the
+        # engine_config key is omitted entirely when engine_config is None.
+        payload = {
+            "room_id": room_id,
+            "invite_code": invite_code,
+            "title": title,
+            "world_background": world_background,
+            "rpg_system": rpg_system,
+            "owner": {
+                "player_id": owner_player_id,
+                "display_name": owner_display_name,
+                "token_hash": token_hash,
+            },
+            "dm_player_id": owner_player_id,
+        }
+        if engine_payload is not None:
+            payload["engine_config"] = engine_payload
+        self._append_event(room_id, "room_created", payload)
         return session
+
+    def add_player(
+        self,
+        room_id: str,
+        *,
+        player_id: str,
+        display_name: str,
+        player_token: str,
+    ) -> Player:
+        """Join a new player to an OPEN room (spec 3.5, 7.1-7.2).
+
+        Failure order (T-8 default; spec fixes only cap-before-dup-name):
+        unknown room -> closed -> arg shapes -> cap -> dup player_id ->
+        dup display_name. Every failure path leaves the log untouched
+        (append AFTER mutation succeeds). The token is hashed; the plaintext
+        is never stored (A1, I-4)."""
+        # (1) Unknown room.
+        session = self._require_room(room_id)
+        # (2) Closed room (I-15, spec 7.5).
+        if session.is_closed():
+            raise RoomClosedError(f"room {room_id} is closed")
+        # (3) Argument shapes -- all BEFORE any mutation/append.
+        if not _is_player_id_shape(player_id):
+            raise ValueError(
+                "player_id must be 'player-' + 12 lowercase hex chars"
+            )
+        if not isinstance(display_name, str) or not display_name:
+            raise ValueError("display_name must be a non-empty string")
+        if not is_valid_token_shape(player_token):
+            raise ValueError(
+                "player_token must be exactly 32 lowercase hex characters"
+            )
+        # (4) Cap (I-1): checked BEFORE the duplicate-name check (7.1).
+        if len(session.players) >= _MAX_PLAYERS:
+            raise RoomFullError(f"room {room_id} is full ({_MAX_PLAYERS} players)")
+        # (5) Duplicate player_id.
+        if session.find_player(player_id) is not None:
+            raise ValueError(f"duplicate player_id: {player_id}")
+        # (6) Duplicate display_name (exact, case-sensitive; I-7).
+        if any(
+            player.display_name == display_name for player in session.players
+        ):
+            raise DuplicatePlayerNameError(
+                f"display_name already taken in room {room_id}: {display_name}"
+            )
+        # Success: hash, mutate, then append (room_session.py:82-93 discipline).
+        token_hash = hashlib.sha256(player_token.encode("utf-8")).hexdigest()
+        player = Player(player_id, display_name, token_hash, False)
+        session.players.append(player)
+        player.room = session
+        session.set_membership(display_name, None)
+        self._append_event(
+            room_id,
+            "player_joined",
+            {
+                "player_id": player_id,
+                "display_name": display_name,
+                "token_hash": token_hash,
+                "is_dm": False,
+            },
+        )
+        return player
 
     def bind_world(self, room_id: str, world_id: str) -> RoomSession:
         """Bind the world for the room and persist a ``world_bound`` event.

@@ -207,7 +207,16 @@ def _gated_approval(approval_id: str = "approval-1") -> dict[str, Any]:
 
 def _active_room(room_id: str) -> None:
     """Create a room and move it to ACTIVE (the kickoff gate requires phase == ACTIVE)."""
-    ROOM_MANAGER.create_room(room_id, "code")
+    ROOM_MANAGER.create_room(
+        room_id,
+        "code",
+        title="test room",
+        world_background="",
+        rpg_system="dnd",
+        owner_player_id="player-000000000001",
+        owner_display_name="dm",
+        owner_token="0123456789abcdef0123456789abcdef",
+    )
     ROOM_MANAGER.transition_phase(room_id, Phase.ACTIVE)
 
 
@@ -272,7 +281,16 @@ def test_narration_only_completes():
 def test_queue_serialization():
     """run_turn queue serializes concurrent dispatch against the room lock."""
     room_id = "room-queue"
-    ROOM_MANAGER.create_room(room_id, "code")
+    ROOM_MANAGER.create_room(
+        room_id,
+        "code",
+        title="test room",
+        world_background="",
+        rpg_system="dnd",
+        owner_player_id="player-000000000001",
+        owner_display_name="dm",
+        owner_token="0123456789abcdef0123456789abcdef",
+    )
     try:
         assert ROOM_MANAGER.begin_turn(room_id) is True
         # Busy now: a second begin_turn returns False (caller would queue).

@@ -163,7 +163,16 @@ def _active_room_unique(room_id: str) -> str:
     fragility (the clean suite only survives because test_harness_cancel
     leaves an OPEN "code" room first); this file must not perturb it.
     """
-    ROOM_MANAGER.create_room(room_id, f"u3code-{room_id}")
+    ROOM_MANAGER.create_room(
+        room_id,
+        f"u3code-{room_id}",
+        title="test room",
+        world_background="",
+        rpg_system="dnd",
+        owner_player_id="player-000000000001",
+        owner_display_name="dm",
+        owner_token="0123456789abcdef0123456789abcdef",
+    )
     ROOM_MANAGER.transition_phase(room_id, Phase.ACTIVE)
     return room_id
 
