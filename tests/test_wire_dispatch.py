@@ -34,7 +34,7 @@ from backend.wire import (
 # SessionStart (U4) and RoomClose (B6-U2) are not yet re-exported from the
 # backend.wire package (the package __init__ is out of their touch scope), so
 # they are imported from the defining module directly.
-from backend.wire.messages import RoomClose, SessionStart
+from backend.wire.messages import Auth, RoomClose, SessionStart
 
 
 def _registry() -> ConnectionRegistry:
@@ -72,6 +72,24 @@ def _input(
     return RouteInput(
         message=message, conn=conn, registry=registry, resolve_is_dm=resolve_is_dm
     )
+
+
+def test_auth_enum_member_value() -> None:
+    assert DispatchAction.AUTH.value == "auth"
+
+
+def test_auth_routes_for_unauthenticated_conn() -> None:
+    """SU-C (GAP-2 U5, dispatch-reaper.md A.2.2): "auth" is in the leg-1
+    exemption set, so an UNAUTHENTICATED conn sending the auth frame is NOT
+    refused with "authentication required"; it routes to AUTH."""
+    registry = _registry()
+    conn = registry.get("conn-1")  # registered but not authenticated
+    assert conn.player_id is None
+    result = route(_input(Auth(room_id="room-1", token="t"), registry, conn=conn))
+
+    assert result.action == DispatchAction.AUTH
+    assert result.room_id == "room-1"
+    assert result.detail is None
 
 
 def test_room_create_routes_to_room_create_with_null_room_id() -> None:

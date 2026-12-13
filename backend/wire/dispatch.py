@@ -38,8 +38,8 @@ from .messages import WireMessage, WireValidationError
 from .session_registry import Connection, ConnectionRegistry
 
 # Leg-1 exemption set (R-I-1): message types that route without an
-# authenticated connection. "auth" is dormant until the Auth wire class
-# exists; the string check is implemented now per R-I-1.
+# authenticated connection. "auth" must stay exempt (dispatch-reaper.md
+# A.2.2): an unauthenticated conn sends the auth frame to become one.
 _AUTH_EXEMPT_TYPES = frozenset({"room.create", "room.join", "auth"})
 
 # Leg-3 DM-only message types and their refusal vocabulary (the strings are
@@ -61,6 +61,7 @@ class DispatchAction(Enum):
     route (it is a valid routing decision, not an error).
     """
 
+    AUTH = "auth"
     ROOM_CREATE = "room_create"
     ROOM_JOIN = "room_join"
     ROOM_LEAVE = "room_leave"
@@ -172,6 +173,8 @@ def route(input: RouteInput) -> RouteResult:
     if mtype in _DM_ONLY_VERBS and not input.resolve_is_dm(conn):
         raise DispatchError(_DM_ONLY_VERBS[mtype])
 
+    if mtype == "auth":
+        return RouteResult(action=DispatchAction.AUTH, room_id=room_id, detail=None)
     if mtype == "room.create":
         return RouteResult(action=DispatchAction.ROOM_CREATE, room_id=None, detail=None)
     if mtype == "room.join":
