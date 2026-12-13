@@ -164,8 +164,12 @@ class CommandDispatcher:
                 return self._close(rest)
             if verb == "leave":
                 return self._leave(rest)
-            # Gated but not implemented (SU-4b-ii owns /dmtool and /approval):
-            # fall through to the unknown-command message rather than silently dropping.
+            if verb == "dmtool":
+                return self._dmtool(rest)
+            if verb == "approval":
+                return self._approval(rest)
+            # Unknown verb: fall through to the unknown-command message rather than
+            # silently dropping.
             print(f"*** Unknown command: /{verb} ***")
             return True
         except _TRANSIENT_ERRORS as exc:
@@ -353,6 +357,90 @@ class CommandDispatcher:
             return True
         self._controller.client.send({"room_id": rid, "type": "room.leave"})
         print("left room")
+        return True
+
+    # ------------------------------------------------------- frame-consuming verbs (SU-4b-ii)
+
+    def _dmtool(self, rest: str) -> bool:
+        """/dmtool <tool> <json-object>: send the dm_tool_call frame (DM-only) and AWAIT the
+        sender-only dm_tool_result event -- the ONE frame-consuming verb (spec section E).
+
+        SU-5 note: this bounded sub-wait does NOT render or anchor other frames -- the SU-5
+        REPL loop owns the main frame loop. StreamEndedError from next_frame PROPAGATES out
+        of handle() (SU-5 reconnects); TimeoutError is caught locally (it is NOT transient).
+        A bad args JSON raises json.JSONDecodeError BEFORE any send (transient wrapper prints;
+        no frame goes out).
+        """
+        rid = self._raw_room_id()
+        if not rid:
+            print("*** no room bound: /room or /join first ***")
+            return True
+        parts = rest.split(None, 1)
+        if len(parts) < 2:
+            print("*** Usage: /dmtool <tool> <json-object> ***")
+            return True
+        tool, json_str = parts
+        args = json.loads(json_str)  # JSONDecodeError PROPAGATES (parse before any send).
+        if not isinstance(args, dict):
+            # ValueError, NOT TypeError: ValueError is in _TRANSIENT_ERRORS (wrapper prints,
+            # no frame sent); TypeError would escape the wrapper and break the error policy.
+            raise ValueError(  # noqa: TRY004 -- ruff prefers TypeError; see error policy above.
+                f"/dmtool args must be a JSON object, got {type(args).__name__}"
+            )
+        self._controller.client.send(
+            {"room_id": rid, "tool": tool, "args": args, "type": "dm_tool_call"}
+        )
+        try:
+            while True:
+                frame = self._controller.client.next_frame(timeout=self._frame_timeout)
+                ftype = frame.get("type")
+                if ftype == "event" and frame.get("kind") == "dm_tool_result":
+                    print(frame.get("payload", {}).get("result", ""))  # verbatim result.
+                    return True
+                if ftype == "error":
+                    print(f"*** dm_tool_call error: {frame.get('message', '')} ***")
+                    return True
+                # Any other frame: SKIP and keep waiting (do NOT render, do NOT note_seq --
+                # the SU-5 REPL loop owns the main frame loop; this is a bounded sub-wait).
+        except TimeoutError:
+            print("*** dm_tool_call timed out: no dm_tool_result within frame timeout ***")
+            return True
+
+    def _approval(self, rest: str) -> bool:
+        """/approval <approve|reject> <approval-id>: decide a held gate via ApprovalGate
+        (REUSE UNCHANGED; the gate sends the approval frame + consumes the resumed tail
+        itself -- this handler sends NO frame directly). ApprovalError PROPAGATES to the
+        transient wrapper.
+
+        DEVIATION (forced; spec section B writes "/approval <approve|reject> [approval-id]"):
+        in v1 the id is EFFECTIVELY REQUIRED. ApprovalGate.approve/reject(approval_id) takes
+        it as a positional arg, and the dispatcher NEVER consumes frames (SU-4a contract) so
+        it CANNOT track the current pending gate from a resume/replay. A missing id is a
+        usage error; the user obtains the id from the printed pending_approval (the /go
+        prompt prints approval_id=...). SU-5 MAY later add inference (the REPL tracks the
+        current gate) if the stakeholder wants the id optional -- that is SU-5 wiring.
+
+        SU-5 note: ApprovalGate reads session._client, while the raw-verb handlers send via
+        controller.client -- SU-5 wiring must keep both pointing at the SAME live WireClient
+        (resync on every reconnect).
+        """
+        parts = rest.split(None, 1)
+        if len(parts) < 2:
+            print("*** Usage: /approval <approve|reject> <approval-id> ***")
+            return True
+        decision, approval_id = parts
+        if decision not in ("approve", "reject"):  # "edit" is OUT of this slice (section F).
+            print("*** Usage: /approval <approve|reject> <approval-id> ***")
+            return True
+        gate = ApprovalGate(self._session, frame_timeout=self._frame_timeout)
+        if decision == "approve":
+            outcome = gate.approve(approval_id)
+        else:
+            outcome = gate.reject(approval_id)
+        print(
+            f"Approval outcome: state={outcome.state} decision={outcome.decision} "
+            f"reaped={outcome.reaped} narrations={outcome.narrations}"
+        )
         return True
 
     # ------------------------------------------------------------------ approval tail

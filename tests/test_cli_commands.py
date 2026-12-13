@@ -17,7 +17,7 @@ import sys
 import pytest
 
 from frontend.cli import commands
-from frontend.cli.approval import ApprovalOutcome
+from frontend.cli.approval import ApprovalError, ApprovalOutcome
 from frontend.cli.client import StreamEndedError
 from frontend.cli.identity import TokenStore
 from frontend.cli.session import SessionError, TurnResult
@@ -29,11 +29,16 @@ _SECRET_TOKEN = "SUPERSECRET-TOKEN-XYZ"  # must NEVER leak into captured output
 
 
 class FakeClient:
-    """Minimal WireClient stand-in: records send(); counts next_frame() calls (the dispatcher
-    must NEVER consume frames -- the SU-5 REPL loop owns the replay)."""
+    """Minimal WireClient stand-in: records send(); counts next_frame() calls. Scripted
+    frames mode (SU-4b-ii): ``frames`` entries are popped in order -- a dict is returned,
+    an Exception instance is raised (TimeoutError / StreamEndedError). With EMPTY frames
+    the SU-4a contract stands: the dispatcher must NEVER consume frames (the SU-5 REPL
+    loop owns the replay) -- the AssertionError guard below is never reached by SU-4a/SU-4b-i
+    tests (they assert next_frame_calls == 0 without calling next_frame)."""
 
-    def __init__(self) -> None:
+    def __init__(self, frames: list | None = None) -> None:
         self.sent: list[dict] = []
+        self.frames: list = list(frames) if frames else []
         self.next_frame_calls = 0
         self.close_calls = 0
 
@@ -42,7 +47,12 @@ class FakeClient:
 
     def next_frame(self, timeout: float | None = None) -> dict:
         self.next_frame_calls += 1
-        raise AssertionError("dispatcher must not consume frames")
+        if self.frames:
+            item = self.frames.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        raise AssertionError("dispatcher must not consume frames")  # SU-4a guard, unchanged
 
     def close(self) -> None:
         self.close_calls += 1
@@ -725,3 +735,240 @@ def test_raw_frame_verb_no_room_bound_guard(
     assert d.handle("/cancel") is True
     assert controller.client.sent == []
     assert "*** no room bound: /room or /join first ***" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ SU-4b-ii: /dmtool + /approval
+# /dmtool is the ONE frame-consuming verb (spec section E: await the sender-only
+# dm_tool_result). FakeClient.frames scripts the frames: a dict is returned, an Exception
+# instance is raised. /approval reuses ApprovalGate via monkeypatched fake (decision
+# recorder); the handler sends NO frame directly.
+
+
+_DMTOOL_RESULT = {
+    "kind": "dm_tool_result",
+    "payload": {"tool": "npc.create", "result": "Gorm created"},
+    "type": "event",
+}
+
+
+def _dmtool_dm(monkeypatch: pytest.MonkeyPatch):
+    """Common /dmtool fixture: DM role via store + /room DMRoom (session.room_id ==
+    store.room_id == "room-1")."""
+    d, _, controller, _ = _build(monkeypatch, store_is_dm=True)
+    d.handle("/room DMRoom")
+    return d, controller
+
+
+def test_dmtool_success_sends_frame_and_prints_result(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Exact dm_tool_call frame sent (field is args, NOT payload); payload.result printed
+    verbatim; exactly ONE frame consumed."""
+    d, controller = _dmtool_dm(monkeypatch)
+    controller.client.frames = [dict(_DMTOOL_RESULT)]
+    assert d.handle('/dmtool npc.create {"name": "Gorm"}') is True
+    assert controller.client.sent == [
+        {"room_id": "room-1", "tool": "npc.create", "args": {"name": "Gorm"}, "type": "dm_tool_call"}
+    ]
+    assert controller.client.next_frame_calls == 1
+    out = capsys.readouterr().out
+    assert "Gorm created" in out  # payload.result VERBATIM
+
+
+def test_dmtool_error_frame_prints_message(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """An error frame (e.g. "room busy: ...") prints the server message; returns True."""
+    d, controller = _dmtool_dm(monkeypatch)
+    controller.client.frames = [{"type": "error", "message": "room busy: x"}]
+    assert d.handle('/dmtool npc.create {"name": "Gorm"}') is True
+    assert controller.client.next_frame_calls == 1
+    out = capsys.readouterr().out
+    assert "dm_tool_call error" in out
+    assert "room busy: x" in out
+
+
+def test_dmtool_timeout_prints_timeout_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """TimeoutError from next_frame is caught LOCALLY (not transient): a timeout line is
+    printed, returns True (never an infinite wait)."""
+    d, controller = _dmtool_dm(monkeypatch)
+    controller.client.frames = [TimeoutError("t")]
+    assert d.handle('/dmtool npc.create {"name": "Gorm"}') is True
+    assert controller.client.next_frame_calls == 1
+    assert "dm_tool_call timed out" in capsys.readouterr().out
+
+
+def test_dmtool_stream_end_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """StreamEndedError from next_frame PROPAGATES out of handle() (SU-5 REPL reconnects)."""
+    d, controller = _dmtool_dm(monkeypatch)
+    controller.client.frames = [StreamEndedError("gone")]
+    with pytest.raises(StreamEndedError):
+        d.handle('/dmtool npc.create {"name": "Gorm"}')
+
+
+def test_dmtool_skips_non_matching_frames(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """A narration frame BEFORE the dm_tool_result is SKIPPED (not printed, not anchored);
+    two frames consumed, the result still prints."""
+    d, controller = _dmtool_dm(monkeypatch)
+    controller.client.frames = [
+        {"room_id": None, "text": "narration-never-printed", "type": "narration"},
+        dict(_DMTOOL_RESULT),
+    ]
+    assert d.handle('/dmtool npc.create {"name": "Gorm"}') is True
+    assert controller.client.next_frame_calls == 2
+    out = capsys.readouterr().out
+    assert "Gorm created" in out
+    assert "narration-never-printed" not in out
+
+
+def test_dmtool_bad_json_no_frame_sent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Malformed args JSON: json.JSONDecodeError reaches the transient wrapper ("Dmtool
+    error"); parse happens BEFORE any send, so NO frame goes out; returns True."""
+    d, controller = _dmtool_dm(monkeypatch)
+    assert d.handle("/dmtool npc.create {bad") is True
+    assert controller.client.sent == []
+    out = capsys.readouterr().out
+    assert "*** Dmtool error: JSONDecodeError:" in out
+
+
+def test_dmtool_non_object_json_no_frame_sent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """A JSON array is NOT an object: ValueError from the handler reaches the transient
+    wrapper; NO frame sent; returns True."""
+    d, controller = _dmtool_dm(monkeypatch)
+    assert d.handle("/dmtool npc.create [1,2]") is True
+    assert controller.client.sent == []
+    assert "*** Dmtool error: ValueError:" in capsys.readouterr().out
+
+
+def test_dmtool_usage_errors_no_frame(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Missing json-object (tool only) and bare /dmtool: usage line printed twice; no frame."""
+    d, controller = _dmtool_dm(monkeypatch)
+    assert d.handle("/dmtool npc.create") is True
+    assert d.handle("/dmtool") is True
+    assert controller.client.sent == []
+    assert capsys.readouterr().out.count("*** Usage: /dmtool <tool> <json-object> ***") == 2
+
+
+def test_dmtool_no_room_bound_guard(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """No room bound (role forced via controller.is_dm=True, no /room /join): no-room
+    message printed; NOTHING sent."""
+    d, _, controller, _ = _build(monkeypatch, controller_is_dm=True)
+    assert d.handle('/dmtool npc.create {"name": "Gorm"}') is True
+    assert controller.client.sent == []
+    assert "*** no room bound: /room or /join first ***" in capsys.readouterr().out
+
+
+def test_dmtool_player_refused_no_frame(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Player (role False after /join): refused by the DM_ONLY gate BEFORE dispatch; no
+    frame, no consumption."""
+    d, _, controller, _ = _build(monkeypatch, store_is_dm=False)
+    d.handle("/join INV-1 hero")
+    controller.client.sent.clear()
+    assert d.handle('/dmtool npc.create {"name": "Gorm"}') is True
+    assert controller.client.sent == []
+    assert controller.client.next_frame_calls == 0
+    assert "*** DM-only command: /dmtool ***" in capsys.readouterr().out
+
+
+def test_approval_approve_records_decision_and_prints_outcome(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/approval approve ap-1: fake gate records ("approve", "ap-1"); the SU-4a outcome
+    line is printed (mirrors _approve_parked)."""
+    recorder: dict = {}
+    monkeypatch.setattr(commands, "ApprovalGate", _make_fake_gate(recorder))
+    d, _, _, _ = _build(monkeypatch, store_is_dm=True)
+    assert d.handle("/approval approve ap-1") is True
+    assert recorder["decision"] == ("approve", "ap-1")
+    out = capsys.readouterr().out
+    assert "Approval outcome: state=complete decision=approve reaped=False" in out
+
+
+def test_approval_reject_records_decision(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/approval reject ap-1: fake gate records ("reject", "ap-1"); outcome line printed."""
+    recorder: dict = {}
+    monkeypatch.setattr(commands, "ApprovalGate", _make_fake_gate(recorder))
+    d, _, _, _ = _build(monkeypatch, store_is_dm=True)
+    assert d.handle("/approval reject ap-1") is True
+    assert recorder["decision"] == ("reject", "ap-1")
+    assert "Approval outcome: state=complete decision=reject reaped=False" in capsys.readouterr().out
+
+
+def test_approval_missing_id_usage_error_gate_never_built(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/approval approve (no id): usage line printed; the gate is NEVER built (recorder
+    stays empty) -- the forced v1 required-id deviation."""
+    recorder: dict = {}
+    monkeypatch.setattr(commands, "ApprovalGate", _make_fake_gate(recorder))
+    d, _, _, _ = _build(monkeypatch, store_is_dm=True)
+    assert d.handle("/approval approve") is True
+    assert "decision" not in recorder
+    assert "*** Usage: /approval <approve|reject> <approval-id> ***" in capsys.readouterr().out
+
+
+def test_approval_invalid_decision_usage_error_gate_never_built(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """"edit" is OUT of this slice (spec section F): /approval edit ap-1 prints the usage
+    line; the gate is NEVER built."""
+    recorder: dict = {}
+    monkeypatch.setattr(commands, "ApprovalGate", _make_fake_gate(recorder))
+    d, _, _, _ = _build(monkeypatch, store_is_dm=True)
+    assert d.handle("/approval edit ap-1") is True
+    assert "decision" not in recorder
+    assert "*** Usage: /approval <approve|reject> <approval-id> ***" in capsys.readouterr().out
+
+
+def test_approval_player_refused_gate_never_built(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Player (role False after /join): refused by the DM_ONLY gate BEFORE dispatch; the
+    gate is never built and nothing is sent."""
+    recorder: dict = {}
+    monkeypatch.setattr(commands, "ApprovalGate", _make_fake_gate(recorder))
+    d, _, controller, _ = _build(monkeypatch, store_is_dm=False)
+    d.handle("/join INV-1 hero")
+    controller.client.sent.clear()
+    assert d.handle("/approval approve ap-1") is True
+    assert "decision" not in recorder
+    assert controller.client.sent == []
+    assert "*** DM-only command: /approval ***" in capsys.readouterr().out
+
+
+def test_approval_error_transient_printed_loop_continues(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """ApprovalError from the gate PROPAGATES to the transient wrapper (it IS in
+    _TRANSIENT_ERRORS): "*** Approval error: ApprovalError: deadline ***"; returns True."""
+
+    class RaisingGate:
+        def __init__(self, session, *, frame_timeout: float = 10.0) -> None:
+            pass
+
+        def approve(self, approval_id: str) -> ApprovalOutcome:
+            raise ApprovalError("deadline")
+
+        def reject(self, approval_id: str) -> ApprovalOutcome:
+            raise ApprovalError("deadline")
+
+    monkeypatch.setattr(commands, "ApprovalGate", RaisingGate)
+    d, _, _, _ = _build(monkeypatch, store_is_dm=True)
+    assert d.handle("/approval approve ap-1") is True
+    assert "*** Approval error: ApprovalError: deadline ***" in capsys.readouterr().out
