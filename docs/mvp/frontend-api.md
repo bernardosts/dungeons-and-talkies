@@ -57,9 +57,9 @@ You pick a connection id (a random string). It identifies your client session an
 `X-Conn-Id` header on every `POST /inbound`.
 
 - Missing `X-Conn-Id` header: HTTP 400 with `{"error": "missing or unknown connection id (X-Conn-Id)"}`.
-- Unknown `X-Conn-Id`: the server registers it on the fly as a `PLAYER` (register-if-absent). It
-  is never rejected. If no SSE stream is open for that id yet, frames you would receive are
-  silently dropped (the sink push is a no-op).
+- Unknown `X-Conn-Id`: HTTP 400 with the same body as above. The server does NOT register it on
+  the fly -- records are born ONLY by `GET /sse/{conn_id}` (section 2.2), so a `POST /inbound`
+  with an unknown conn_id is rejected and creates no record.
 - A KNOWN `X-Conn-Id` is never re-registered or demoted by sending frames: a connection that is
   the DM of a room stays the DM.
 
@@ -75,6 +75,8 @@ You pick a connection id (a random string). It identifies your client session an
   - A later `GET /sse/{conn_id}` succeeds (the 409 mark is released).
   - The connection is re-registered fresh as `PLAYER` -- any DM role held by that conn_id did NOT
     survive the disconnect (see section 7, limitation L1).
+  - A `POST /inbound` with that `X-Conn-Id` after teardown is a 400 (the record is gone ->
+    unknown conn_id, section 2.1).
 
 ### 2.3 Reconnect = resume, never a parallel stream
 
@@ -91,8 +93,10 @@ Do not open a second stream for the same conn_id (you would get 409). On reconne
 ## 3. Client -> server messages (12)
 
 Send each as the raw JSON body of one `POST /inbound` (with `X-Conn-Id`). The HTTP response is
-always `200` with an empty body -- everything you receive comes back as server events on the SSE
-stream. Role gates and guard violations arrive as `error` events, never as HTTP error codes.
+`200` with an empty body, EXCEPT the contract-level exceptions: a missing or unknown `X-Conn-Id`
+is a 400 (section 2.1) and a second concurrent stream is a 409 (section 2.2). Everything else
+you receive comes back as server events on the SSE stream. Role gates and guard violations arrive
+as `error` events, never as HTTP error codes.
 
 "Sender-only" = only your connection receives the frame. "Room-wide" = every connection bound to
 the room receives it.
@@ -654,5 +658,6 @@ join frame order from section 3.2.
    run status; a `complete` frame can follow a `canceled` frame for the same run.
 9. **`queued.turn_seq` is a prediction**, not a pairing key (4.4).
 10. **Errors are events, not HTTP codes.** Every server-side failure arrives as an `error` frame
-    on the stream; `POST /inbound` always answers `200` (only a missing `X-Conn-Id` header is a
-    400, and a second concurrent stream a 409).
+    on the stream. `POST /inbound` answers `200` except for the HTTP-level exceptions: a missing
+    `X-Conn-Id` header is a 400, an UNKNOWN `X-Conn-Id` is also a 400 (no record is created --
+    records are born ONLY by `GET /sse/{conn_id}`), and a second concurrent stream is a 409.
