@@ -576,3 +576,152 @@ def test_controller_none_falls_back_to_store(monkeypatch: pytest.MonkeyPatch) ->
     assert session._named("start_session") == []  # ...nothing called
     assert d.handle("/go") is True
     assert session._named("run_turn") == []
+
+
+# ------------------------------------------------------------------ SU-4b-i: raw-frame verbs
+# Fire-and-forget: send the frame via controller.client, print a local confirmation,
+# return True. The dispatcher must NEVER call next_frame() (the SU-5 REPL loop owns all
+# frame consumption).
+
+
+def test_steer_dm_sends_frame_and_prints_confirmation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/steer (DM, after /room): exact steer frame sent, "steer sent" printed, no consumption."""
+    d, _, controller, _ = _build(monkeypatch, store_is_dm=True)
+    d.handle("/room DMRoom")
+    assert d.handle("/steer make it darker") is True
+    assert controller.client.sent == [
+        {"room_id": "room-1", "text": "make it darker", "type": "steer"}
+    ]
+    assert controller.client.next_frame_calls == 0  # NO frame consumption
+    out = capsys.readouterr().out
+    assert "steer sent" in out
+    # room_phase is None: the OPEN-phase reminder must NOT appear.
+    assert "declines all pending approvals" not in out
+
+
+def test_steer_open_phase_prints_decline_reminder(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/steer with session.room_phase == "OPEN": the decline-reminder line is printed in
+    addition to "steer sent" (room_phase is the proxy for "a gate is held")."""
+    d, session, controller, _ = _build(monkeypatch, store_is_dm=True)
+    d.handle("/room DMRoom")
+    session.room_phase = "OPEN"
+    assert d.handle("/steer dim the lights") is True
+    assert controller.client.sent == [
+        {"room_id": "room-1", "text": "dim the lights", "type": "steer"}
+    ]
+    assert controller.client.next_frame_calls == 0
+    out = capsys.readouterr().out
+    assert "steer sent" in out
+    assert "*** note: a steer while a gate is held declines all pending approvals ***" in out
+
+
+def test_steer_player_refused_no_frame(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/steer player (role False): refused with the DM-only message BEFORE dispatch; no frame."""
+    d, _, controller, _ = _build(monkeypatch, store_is_dm=False)
+    d.handle("/join INV-1 hero")
+    controller.client.sent.clear()  # the /join itself sends nothing; assert the verb sent nothing
+    assert d.handle("/steer sneaky text") is True
+    assert controller.client.sent == []
+    assert "*** DM-only command: /steer ***" in capsys.readouterr().out
+
+
+def test_steer_empty_text_usage_error_no_frame(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/steer with empty/whitespace text: usage error printed; no frame sent."""
+    d, _, controller, _ = _build(monkeypatch, store_is_dm=True)
+    d.handle("/room DMRoom")
+    assert d.handle("/steer") is True
+    assert d.handle("/steer    ") is True
+    assert controller.client.sent == []
+    out = capsys.readouterr().out
+    assert out.count("*** Usage: /steer <text> ***") == 2
+
+
+def test_cancel_dm_sends_frame_and_prints_confirmation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/cancel (DM): exact cancel frame sent, "cancel sent" printed, no consumption."""
+    d, _, controller, _ = _build(monkeypatch, store_is_dm=True)
+    d.handle("/room DMRoom")
+    assert d.handle("/cancel") is True
+    assert controller.client.sent == [{"room_id": "room-1", "type": "cancel"}]
+    assert controller.client.next_frame_calls == 0
+    assert "cancel sent" in capsys.readouterr().out
+
+
+def test_cancel_player_refused_no_frame(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/cancel player (role False): refused with the DM-only message; no frame."""
+    d, _, controller, _ = _build(monkeypatch, store_is_dm=False)
+    d.handle("/join INV-1 hero")
+    controller.client.sent.clear()
+    assert d.handle("/cancel") is True
+    assert controller.client.sent == []
+    assert "*** DM-only command: /cancel ***" in capsys.readouterr().out
+
+
+def test_close_dm_sends_frame_and_prints_confirmation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/close (DM): exact room.close frame sent, "close sent" printed, no consumption."""
+    d, _, controller, _ = _build(monkeypatch, store_is_dm=True)
+    d.handle("/room DMRoom")
+    assert d.handle("/close") is True
+    assert controller.client.sent == [{"room_id": "room-1", "type": "room.close"}]
+    assert controller.client.next_frame_calls == 0
+    assert "close sent" in capsys.readouterr().out
+
+
+def test_close_player_refused_no_frame(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/close player (role False): refused with the DM-only message; no frame."""
+    d, _, controller, _ = _build(monkeypatch, store_is_dm=False)
+    d.handle("/join INV-1 hero")
+    controller.client.sent.clear()
+    assert d.handle("/close") is True
+    assert controller.client.sent == []
+    assert "*** DM-only command: /close ***" in capsys.readouterr().out
+
+
+def test_leave_player_sends_frame_and_prints_confirmation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/leave player (role False): exact room.leave frame sent, "left room" printed, no
+    consumption."""
+    d, _, controller, _ = _build(monkeypatch, store_is_dm=False)
+    d.handle("/join INV-1 hero")
+    controller.client.sent.clear()
+    assert d.handle("/leave") is True
+    assert controller.client.sent == [{"room_id": "room-1", "type": "room.leave"}]
+    assert controller.client.next_frame_calls == 0
+    assert "left room" in capsys.readouterr().out
+
+
+def test_leave_roleless_refused_no_frame(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """/leave role-less (role None): refused with the no-role message; no frame."""
+    d, _, controller, _ = _build(monkeypatch)
+    assert d.handle("/leave") is True
+    assert controller.client.sent == []
+    assert "*** no role yet: /room (DM) or /join (player) first ***" in capsys.readouterr().out
+
+
+def test_raw_frame_verb_no_room_bound_guard(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Guard: no room bound (session.room_id None, no store token): role forced via
+    controller.is_dm=True, /cancel prints the no-room message and sends nothing."""
+    d, _, controller, _ = _build(monkeypatch, controller_is_dm=True)
+    assert d.handle("/cancel") is True
+    assert controller.client.sent == []
+    assert "*** no room bound: /room or /join first ***" in capsys.readouterr().out

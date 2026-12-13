@@ -156,7 +156,15 @@ class CommandDispatcher:
                 return self._help(rest)
             if verb in ("quit", "exit"):
                 return self._quit(rest)
-            # Gated but not implemented in SU-4a (SU-4b adds the raw-frame verb branches):
+            if verb == "steer":
+                return self._steer(rest)
+            if verb == "cancel":
+                return self._cancel(rest)
+            if verb == "close":
+                return self._close(rest)
+            if verb == "leave":
+                return self._leave(rest)
+            # Gated but not implemented (SU-4b-ii owns /dmtool and /approval):
             # fall through to the unknown-command message rather than silently dropping.
             print(f"*** Unknown command: /{verb} ***")
             return True
@@ -292,6 +300,60 @@ class CommandDispatcher:
         job; the dispatcher only signals shutdown.)"""
         print("Goodbye.")
         return False
+
+    # -------------------------------------------------- raw-frame verb helpers (SU-4b-i)
+
+    def _raw_room_id(self) -> str | None:
+        """Return the room_id for raw-frame verbs: session.room_id wins, else store.room_id."""
+        return self._session.room_id or self._token_store.room_id
+
+    def _steer(self, rest: str) -> bool:
+        """/steer <text>: send steer frame (DM-only); print confirmation; no frame consumption."""
+        text = rest.strip()
+        if not text:
+            print("*** Usage: /steer <text> ***")
+            return True
+        rid = self._raw_room_id()
+        if not rid:
+            print("*** no room bound: /room or /join first ***")
+            return True
+        self._controller.client.send({"room_id": rid, "text": text, "type": "steer"})
+        print("steer sent")
+        if self._session.room_phase == "OPEN":
+            print(
+                "*** note: a steer while a gate is held declines all pending approvals ***"
+            )
+        return True
+
+    def _cancel(self, rest: str) -> bool:
+        """/cancel: send cancel frame (DM-only); print confirmation; no frame consumption."""
+        rid = self._raw_room_id()
+        if not rid:
+            print("*** no room bound: /room or /join first ***")
+            return True
+        self._controller.client.send({"room_id": rid, "type": "cancel"})
+        print("cancel sent")
+        return True
+
+    def _close(self, rest: str) -> bool:
+        """/close: send room.close frame (DM-only); print confirmation; no frame consumption."""
+        rid = self._raw_room_id()
+        if not rid:
+            print("*** no room bound: /room or /join first ***")
+            return True
+        self._controller.client.send({"room_id": rid, "type": "room.close"})
+        print("close sent")
+        return True
+
+    def _leave(self, rest: str) -> bool:
+        """/leave: send room.leave frame (ROLE_REQUIRED); print confirmation; no frame consumption."""
+        rid = self._raw_room_id()
+        if not rid:
+            print("*** no room bound: /room or /join first ***")
+            return True
+        self._controller.client.send({"room_id": rid, "type": "room.leave"})
+        print("left room")
+        return True
 
     # ------------------------------------------------------------------ approval tail
 
