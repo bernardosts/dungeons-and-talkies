@@ -50,6 +50,11 @@ class CliSession:
         self.session_id = None
         self.world_id = None
         self.last_seq = 0
+        # Identity/phase state, captured from the wire frames (GAP-2 unit 6).
+        self.owner_token = None      # DM token, from room_created payload (set by create_room)
+        self.player_token = None     # player token, from room_joined payload (set by join_room)
+        self.player_id = None        # DM player_id (create_room) OR joiner player_id (join_room)
+        self.room_phase = None       # last room_status phase seen (OPEN/ACTIVE/CLOSED), for /status
 
     # ------------------------------------------------------------------ public API
 
@@ -66,6 +71,33 @@ class CliSession:
             status = self._await_frame(self._room_created_predicate, "create_room")
             if status is not None:
                 # room_created signal received; the loop stops here.
+                break
+        return self.room_id
+
+    def join_room(self, invite_code: str, name: str) -> str:
+        """Join a room by invite code via the wire, consume the join frame order, and return the
+        room_id.
+
+        Sends ``room.join`` (``room_id`` null on an invite-code join), then consumes frames until
+        the ``room_status`` frame -- the LAST deterministic frame of the join response. Along the
+        way it captures the joiner identity (``room_id``/``player_id``/``player_token``) from the
+        ``room_joined`` event and records the phase from ``room_status``. ``last_seq`` is anchored
+        automatically: ``_await_frame`` records the seq of every event frame (last-wins), and the
+        ``room_joined`` event carries the durable join-time anchor seq (spec C.1). An ``error``
+        frame while waiting is terminal (raises SessionError). Stream end propagates.
+
+        Deliberate deviation from the spec's "consume the live snapshot" phrasing: the conditional
+        run-state snapshot (harness_state started / pending_approval) is only emitted when a run
+        is live, so blocking on it would hang idle-room joins until frame_timeout. The REPL frame
+        loop (a later SU) consumes it; this method deliberately stops at ``room_status``.
+        """
+        self._client.send(
+            {"type": "room.join", "invite_code": invite_code, "name": name, "room_id": None}
+        )
+        while True:
+            status = self._await_frame(self._room_joined_predicate, "join_room")
+            if status is not None:
+                # room_status received; the join response is fully consumed here.
                 break
         return self.room_id
 
@@ -208,13 +240,53 @@ class CliSession:
             payload = frame["payload"]
             self.room_id = payload["room_id"]
             self.invite_code = payload["invite_code"]
+            self.owner_token = payload["owner_token"]
+            self.player_id = payload["player_id"]
             return "room_created"
         if frame.get("type") == "event" and frame.get("kind") == "world_bound":
             # Tolerate, but record the world_id when present (brief create_room step 4).
             payload = frame.get("payload") or {}
             if "world_id" in payload:
                 self.world_id = payload["world_id"]
-        # room_status / other tolerated events: return None to continue.
+        if frame.get("type") == "room_status":
+            # Record the room phase (the room_status FRAME carries it in "status",
+            # frontend-api.md 4.3 -- NOT the "phase" of the session_started EVENT payload),
+            # then keep waiting for the room_created signal.
+            self.room_phase = frame.get("status")
+            return None
+        # Other tolerated events: return None to continue.
+
+    def _room_joined_predicate(self, frame: dict) -> str | None:
+        """Room-joined signal handler. Returns "joined" on the terminal room_status frame, raises
+        SessionError on an error frame, and returns ``None`` for every tolerated frame.
+
+        Join frame order (frontend-api.md 3.2): membership_changed (room-wide, may arrive before
+        history), history, the room_joined event (joiner identity + durable anchor seq),
+        room_status (LAST deterministic frame -- stop here). The conditional run-state snapshot is
+        deliberately NOT waited on (idle rooms emit none; blocking would hang -- see join_room).
+        """
+        if frame.get("type") == "error":
+            raise SessionError(frame["message"])
+        if frame.get("type") == "event" and frame.get("kind") == "room_joined":
+            payload = frame["payload"]
+            self.room_id = payload["room_id"]
+            self.player_id = payload["player_id"]
+            self.player_token = payload["player_token"]
+            # Continue: room_status is the next deterministic frame. last_seq is anchored
+            # automatically by _await_frame's event-seq recording (no manual seq logic).
+            return None
+        if frame.get("type") == "room_status":
+            # room_status frame carries the phase in "status" (frontend-api.md 4.3).
+            self.room_phase = frame.get("status")
+            return "joined"
+        if frame.get("type") == "event" and frame.get("kind") == "membership_changed":
+            # Tolerate: room-wide roster frame observed before history. Roster storage for
+            # /status is deferred -- do not parse it here.
+            return None
+        if frame.get("type") == "history":
+            # Tolerate: carries no seq; full history rendering is out of scope.
+            return None
+        return None
 
     def _session_started_predicate(self, frame: dict) -> str | None:
         """Session-start signal handler. Returns the status string "session_started" on the
