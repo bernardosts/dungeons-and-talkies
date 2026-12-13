@@ -10,6 +10,7 @@ ASCII only. Modern type syntax. No emoji/arrows/box-drawing anywhere."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import tempfile
 from typing import Self
@@ -594,10 +595,26 @@ def test_b3u1_restart_rebuilds_rooms_from_event_store() -> None:
     the log and the manager knows the room (get_room works) without any live traffic."""
     room_id = "room-restarted"
     store = _hermetic_store()
+    # The hand-written fixture must carry the FULL spec 5.2 room_created shape (the
+    # fold rejects the old 2-key form). Fixed birth values, mirroring the
+    # test_room_session.py deterministic fixtures.
+    owner_token = "0123456789abcdef0123456789abcdef"  # 32 lowercase hex
     store.append(
         room_id,
         "room_created",
-        {"room_id": room_id, "invite_code": "INV1"},
+        {
+            "room_id": room_id,
+            "invite_code": "INV1",
+            "title": "test room",
+            "world_background": "",
+            "rpg_system": "dnd",
+            "owner": {
+                "player_id": "player-000000000001",
+                "display_name": "dm",
+                "token_hash": hashlib.sha256(owner_token.encode("utf-8")).hexdigest(),
+            },
+            "dm_player_id": "player-000000000001",
+        },
     )
     app = create_app(
         engine=FakeEngine(),

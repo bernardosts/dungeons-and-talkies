@@ -443,7 +443,22 @@ class HostBridge:
             world_id = candidate
         room_id = f"room-{uuid.uuid4().hex[:12]}"
         invite_code = secrets.token_hex(8)
-        self._room_manager.create_room(room_id, invite_code)
+        # Birth identity (spec 2.1/2.2, room-player.md): the bridge mints the owner's
+        # player id and a fresh 32-hex token; the manager hashes the token and stores
+        # ONLY the digest. The wire response below stays {room_id, invite_code} only.
+        owner_player_id = "player-" + uuid.uuid4().hex[:12]
+        owner_token = secrets.token_hex(16)
+        self._room_manager.create_room(
+            room_id,
+            invite_code,
+            title=msg.name,
+            world_background="",
+            rpg_system="dnd",
+            owner_player_id=owner_player_id,
+            owner_display_name=msg.name,
+            owner_token=owner_token,
+            engine_config=None,
+        )
         if world_id is not None:
             # The manager is the ONLY writer to the event store: bind_world appends the
             # world_bound event (create_room appended room_created). The bridge never writes
