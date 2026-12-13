@@ -7,8 +7,9 @@ the ASGI lifespan (not in ``create_app``) so injectable components can be suppli
 Outbound server events stream over SSE (``text/event-stream``) and inbound client messages arrive over
 a separate HTTP endpoint that shares the same sink + dispatch core as the WebSocket transport -- this is
 the SSE deployment. The WS transport has no outbound path, so it is not used here.
-The inbound endpoint resolves connections through the connection registry (register-if-absent:
-look up the conn_id and, if unknown, register it per OBS-1), and an SSE disconnect removes
+The inbound endpoint resolves connections through the connection registry (bare lookup: an
+unknown X-Conn-Id is rejected with a 400 and creates no record -- records are born ONLY by
+GET /sse, connection-registry.md 3.6 / C-I-10), and an SSE disconnect removes
 the connection record from the registry. A SECOND concurrent SSE
 stream on a conn_id that already has an active stream is rejected with HTTP 409 (W-SSE409):
 WirePushSink keys ONE queue + subscribed-flag per conn_id, so two streams on one conn_id would
@@ -222,24 +223,29 @@ async def _sse_endpoint(request: Request) -> Response:
 async def _inbound_endpoint(request: Request) -> Response:
     """POST /inbound: share the sink + dispatch core with the WS transport (one iteration of run()).
 
-    Reads the X-Conn-Id header, resolves the connection through the registry (register-if-absent),
-    then parses the frame (reporting a framing error as an ``error`` event when ``from_json``
-    rejects it) and runs the bridge session's registered handlers for the routed action.
+    Reads the X-Conn-Id header, resolves the connection through the registry (bare lookup:
+    an unknown conn_id is rejected with a 400 -- records are born ONLY by GET /sse, so POST
+    creates nothing), then parses the frame (reporting a framing error as an ``error`` event
+    when ``from_json`` rejects it) and runs the bridge session's registered handlers for the
+    routed action. The two 400s (missing header, unknown conn_id) precede parsing: a 400 has
+    no stream to push an error frame to.
     """
     app = request.app
     conn_id = request.headers.get("x-conn-id")
     if conn_id is None:
         return JSONResponse({"error": "missing or unknown connection id (X-Conn-Id)"}, status_code=400)
 
-    # OBS-1 reconciliation (host-bootstrap.md section 4.2 step 3): the registry is the
-    # single source of truth, resolved register-if-absent. A KNOWN conn_id is returned as-is
-    # (its record is never modified by per-frame traffic); an absent conn_id is registered
-    # (unauthenticated: room_id=None, player_id=None) and processed, never rejected with a
-    # 400; if its SSE stream is not open, sink.push is simply a no-op and the client
-    # receives nothing.
+    # connection-registry.md 3.6 / C-I-10: records mirror LIVE STREAMS and are born ONLY by
+    # GET /sse/{conn_id}. A POST with an unknown X-Conn-Id is rejected with a 400 (the body
+    # string is shared with the missing-header case: "missing or unknown connection id
+    # (X-Conn-Id)") and creates NO record; a known conn is returned as-is (its record is
+    # never modified by per-frame traffic).
     conn = app.state.registry.get(conn_id)
     if conn is None:
-        conn = app.state.registry.register(conn_id)
+        return JSONResponse(
+            {"error": "missing or unknown connection id (X-Conn-Id)"},
+            status_code=400,
+        )
     session = _HttpInboundSession(
         conn=conn,
         registry=app.state.registry,

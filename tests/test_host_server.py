@@ -404,20 +404,20 @@ def test_built_adapter_path_degrades_gracefully_at_boot() -> None:
         assert client.app.state.dispatcher._emitter == client.app.state.bridge.emit
 
 
-def test_inbound_unknown_conn_id_registers_and_is_not_400() -> None:
-    """(HB3-1 OBS-1) A present-but-unknown X-Conn-Id is register-if-absent resolved, not
-    rejected: the POST returns 200 and the registry now knows the conn (unauthenticated:
-    room_id=None, player_id=None)."""
+def test_inbound_unknown_conn_id_is_400_no_record() -> None:
+    """(connection-registry.md 3.6 / C-I-10) A present-but-unknown X-Conn-Id is rejected
+    with a 400 (body shared with the missing-header case), and the POST creates NO
+    registry record: records are born ONLY by GET /sse/{conn_id}."""
     with TestClient(_app()) as client:
         resp = client.post(
             "/inbound",
             headers={"X-Conn-Id": "ghost-1"},
             content=b'{"type":"chat","room_id":"r1","text":"hello"}',
         )
-        assert resp.status_code == 200
-        conn = client.app.state.registry.get("ghost-1")
-        assert conn is not None
-        assert conn.room_id is None and conn.player_id is None
+        assert resp.status_code == 400
+        assert resp.json() == {"error": "missing or unknown connection id (X-Conn-Id)"}
+        # C-I-10: POST creates nothing -- no record is born.
+        assert client.app.state.registry.get("ghost-1") is None
 
 
 def test_inbound_missing_header_still_400() -> None:
@@ -528,11 +528,11 @@ def test_per_frame_inbound_does_not_demote_creator_dm() -> None:
             assert conn.room_id == room_id
 
 
-def test_inbound_known_conn_lookup_preserved_ghost_registers() -> None:
-    """(HB3-9 test 9) A known conn's record is preserved untouched by /inbound (a pure
-    lookup; player_id/room_id intact -- Connection has NO identity attribute anymore);
-    an unknown conn_id is register-if-absent resolved: 200 and a record is created,
-    never 400'd (OBS-1 preserved)."""
+def test_inbound_known_conn_lookup_preserved_ghost_is_400_no_record() -> None:
+    """(HB3-9 test 9, reworked to the ratified 400) A known conn's record is preserved
+    untouched by /inbound (a pure lookup; player_id/room_id intact -- Connection has NO
+    identity attribute anymore); an unknown conn_id is rejected with a 400 and creates NO
+    record (connection-registry.md 3.6 / C-I-10: records are born ONLY by GET /sse)."""
     with TestClient(_app()) as client:
         registry = client.app.state.registry
         registry.register("conn-known")
@@ -547,16 +547,14 @@ def test_inbound_known_conn_lookup_preserved_ghost_registers() -> None:
         assert conn is not None
         assert conn.player_id == "player-dm"
         assert conn.room_id == "room-1"
-        # OBS-1: unknown conn_id -> created (register-if-absent), never 400'd.
+        # 3.6/C-I-10: unknown conn_id -> 400, and NO record is created (POST creates nothing).
         resp = client.post(
             "/inbound",
             headers={"X-Conn-Id": "conn-ghost"},
             content=b'{"type":"chat","room_id":"r1","text":"hi"}',
         )
-        assert resp.status_code == 200
-        ghost = registry.get("conn-ghost")
-        assert ghost is not None
-        assert ghost.room_id is None and ghost.player_id is None
+        assert resp.status_code == 400
+        assert registry.get("conn-ghost") is None
 
 
 def test_b3u1_injected_event_store_receives_room_created() -> None:

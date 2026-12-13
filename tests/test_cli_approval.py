@@ -251,23 +251,24 @@ def test_reaped_frame_is_not_terminal_predicate_level() -> None:
 def test_approval_error_on_deadline_expiry(
     wire_server: tuple[str, uvicorn.Server, threading.Thread, object]
 ) -> None:
-    """After a parked run_turn, ApprovalGate with a VERY short frame_timeout and the
-    gate unresolvable raises ApprovalError (U3's own failure class, not SessionError).
+    """ApprovalGate with a VERY short frame_timeout and an UNRESOLVABLE gate raises
+    ApprovalError (U3's own failure class, not SessionError).
 
-    Close the client so no frames can ever resolve the gate tail; approve() then times
-    out and raises ApprovalError."""
+    The stream stays OPEN (the registry record exists via GET /sse, so send() returns
+    200); the gate is made unresolvable by approving an approval_id for which NO gate is
+    open (a room is created but no run is started), so route() answers with an error frame
+    ("approval requires an open gate") that the predicate tolerates ("continue"). No
+    terminal frame ever arrives, the frame_timeout expires, and approve() raises
+    ApprovalError via the deadline path."""
     base_url, _, _, _ = wire_server
     session, _ = _make_session(base_url)
     try:
-        result = _park_run(session)
-        assert result.parked is True
-        assert result.approval_id is not None
-
-        # Close the client so no frames can ever resolve the gate tail.
-        session.close()
+        # Create a room (NO run_turn): the conn is authenticated but NO gate is open, so
+        # the approval frame routes to DispatchError -> error frame -> never terminal.
+        session.create_room("DM")
 
         gate = ApprovalGate(session, frame_timeout=0.05)
         with pytest.raises(ApprovalError):
-            gate.approve(result.approval_id)
+            gate.approve("ap-no-open-gate")
     finally:
         session.close()
