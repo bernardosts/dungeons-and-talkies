@@ -13,8 +13,8 @@
 > status document (unit history, open items, emission provenance). This doc is the
 > frontend-consumption view of the same protocol. Both were verified against the code at `48b2aa7`.
 
-Schemas live in `backend/wire/messages.py`: 12 client message types
-(`WIRE_CLIENT_TYPES`) and 7 server event types (`WIRE_SERVER_TYPES`). Every field below was
+Schemas live in `backend/wire/messages.py`: 13 client message types
+(`WIRE_CLIENT_TYPES`) and 8 server event types (`WIRE_SERVER_TYPES`). Every field below was
 verified field-by-field against those dataclasses and their `to_json()` output.
 
 ---
@@ -72,25 +72,32 @@ You pick a connection id (a random string). It identifies your client session an
   (`{"error": "sse stream already active for this connection"}`). One stream per conn_id, always.
 - **Teardown**: when the stream ends (disconnect, error, or normal end), the server removes the
   connection record from the registry entirely. Consequences:
-  - A later `GET /sse/{conn_id}` succeeds (the 409 mark is released).
-  - The connection is re-registered fresh as `PLAYER` -- any DM role held by that conn_id did NOT
-    survive the disconnect (see section 7, limitation L1).
+  - A later `GET /sse/{conn_id}` succeeds (the 409 mark is released) and registers a fresh
+    `PLAYER` record -- but DM authority is NOT lost by a drop: re-prove it with `auth` on
+    reconnect (section 2.3).
   - A `POST /inbound` with that `X-Conn-Id` after teardown is a 400 (the record is gone ->
     unknown conn_id, section 2.1).
 
-### 2.3 Reconnect = resume, never a parallel stream
+### 2.3 Reconnect = fresh conn + auth + resume, never a parallel stream
 
-Do not open a second stream for the same conn_id (you would get 409). On reconnect:
+Use a FRESH connection id for every stream attempt (a dropped stream's record is gone, and a
+reused conn_id risks the 409). On reconnect:
 
-1. `GET /sse/{conn_id}` again (fresh stream, fresh registry record).
-2. Send `resume` with `room_id` and your last-seen `seq` (section 6) to replay everything you
+1. `GET /sse/{new_conn_id}` -- a fresh conn_id, a fresh registry record.
+2. Send `auth` with `room_id` and your persisted `token` (section 3.13) to re-prove identity;
+   the server replies `auth_ok` (section 4.8) carrying `is_dm`.
+3. Send `resume` with `room_id` and your last-seen `seq` (section 5) to replay everything you
    missed, plus a live run-state snapshot if a run is active.
+
+**Token storage (sender-only, mandatory).** The `owner_token` (room.create) / `player_token`
+(room.join) is issued exactly once and NEVER re-sent by the server. Persist it the moment you
+receive it: a lost token means a lost identity -- there is no recovery path in v1.
 
 `resume` also works on CLOSED rooms (read-only replay). `room.join` refuses CLOSED rooms.
 
 ---
 
-## 3. Client -> server messages (12)
+## 3. Client -> server messages (13)
 
 Send each as the raw JSON body of one `POST /inbound` (with `X-Conn-Id`). The HTTP response is
 `200` with an empty body, EXCEPT the contract-level exceptions: a missing or unknown `X-Conn-Id`
@@ -106,10 +113,14 @@ the room receives it.
 | Field | Type | Required |
 |---|---|---|
 | `room_id` | null | must be absent/null (bootstrap; no room exists yet) |
-| `name` | string | yes |
+| `name` | string | yes (the owner's display name) |
+| `title` | string | yes (the room title) |
+| `world_background` | string | no |
+| `rpg_system` | string | no |
+| `engine_config` | object | no (optional engine-seeding config; a malformed shape is rejected bridge-side with `invalid engine_config: ...` and nothing is created) |
 
 ```json
-{"name":"Waterdeep","room_id":null,"type":"room.create"}
+{"name":"Waterdeep","title":"Waterdeep","room_id":null,"type":"room.create"}
 ```
 
 Send once to create a room. The server generates the `room_id` and the invite code, creates the
@@ -118,12 +129,14 @@ room in `OPEN`, and binds your connection as `DM` and into the room.
 Returns (sender-only): one `event` carrying the room binding:
 
 ```json
-{"kind":"room_created","payload":{"invite_code":"ab12cd34ef567890","room_id":"room-aabbccddeeff"},"room_id":null,"seq":1,"type":"event"}
+{"kind":"room_created","payload":{"dm_player_id":"player-7c3e9a1f5b2d","invite_code":"ab12cd34ef567890","owner":{"display_name":"Waterdeep","player_id":"player-7c3e9a1f5b2d"},"owner_token":"f3a9c2e1b8d7465a9c0e1f2a3b4c5d6e","player_id":"player-7c3e9a1f5b2d","room_id":"room-aabbccddeeff","rpg_system":"dnd","title":"Waterdeep","world_background":""},"room_id":null,"seq":1,"type":"event"}
 ```
 
-The `invite_code` in that payload is the only copy you get from the server -- persist it.
+The `invite_code` and the `owner_token` in that payload are issued exactly once -- persist both
+(the token re-proves your DM identity on reconnect, section 2.3).
 
-Errors: `error` "world.create failed: ..." (engine failure; nothing is created), or
+Errors: `error` "invalid engine_config: ..." (malformed client config; nothing is created),
+"world.create failed: ..." (engine failure; nothing is created), or
 "world.create returned no usable world_id".
 
 ### 3.2 `room.join` -- join a room by invite code
@@ -143,8 +156,7 @@ The backend resolves `invite_code` -> room. An existing DM is never demoted by j
 Returns, in this exact order (sender-only):
 
 1. `history` -- room snapshot (see 4.7).
-2. `event` `kind: "room_joined"`, `payload: {"room_id": ...}` (carries the durable seq; this is
-   your join-time anchor).
+2. `event` `kind: "room_joined"`, `payload: {"room_id": ..., "player_id": ..., "player_token": ...}` (carries the durable seq; this is your join-time anchor; the `player_token` is issued exactly once -- persist it).
 3. `room_status` -- the room's current phase (`OPEN` or `ACTIVE`; CLOSED rooms are refused).
 4. If a run is live right now, a run-state snapshot is appended sender-only: one
    `harness_state` `started` frame, plus one `pending_approval` frame per held approval if the run
@@ -155,8 +167,9 @@ member): one `event` `kind: "membership_changed"` with the roster snapshot (see 
 is pushed while the join handler runs, you observe it BEFORE your own `history` frame; both carry
 the same roster data.
 
-Errors: `error` "unknown invite code or room: ..." or "room is closed: {room_id}" (CLOSED rooms
-are join-refused -- use `resume` for those).
+Errors: `error` "unknown invite code or room: ...", "room is closed: {room_id}" (CLOSED rooms
+are join-refused -- use `resume` for those), "room is full: {room_id}", or "name already taken:
+{display_name}".
 
 ### 3.3 `resume` -- replay missed events after reconnect
 
@@ -224,7 +237,7 @@ Errors (sender-only `error`): "unknown room: ...", "room is closed: ...", "room 
 
 Buffered into the room's turn context; it is NOT a turn. Zero frames on success -- you receive no
 ack. The line is persisted as a `chat_appended` event (so it appears in OTHER clients' `resume`
-replays, and in your own if you reconnect, but never in `history` -- see section 7, L2).
+replays, and in your own if you reconnect, but never in `history` -- see section 7, L1).
 
 Errors: `error` "unknown room_id: ...".
 
@@ -329,7 +342,7 @@ Errors: "unknown room: ...", "room is closed: ...", "room busy: ...", "engine no
 
 Returns: zero frames from the handler. The lifecycle follows: room-wide
 `harness_state` `gate_resolved`, then the run continues (`started` narration ... `complete`) or
-fails. A declined gate leaves no durable trace (section 7, L6).
+fails. A declined gate leaves no durable trace (section 7, L5).
 
 Errors: routing requires an open gate ("approval requires an open gate").
 
@@ -375,9 +388,32 @@ Idempotent: closing an already-CLOSED room is a silent no-op (no second fan-out,
 
 Errors: "unknown room_id: ...".
 
+### 3.13 `auth` -- prove identity for a room (pre-auth)
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | string | yes |
+| `token` | string | yes (the `owner_token` / `player_token` from the create/join response) |
+
+```json
+{"room_id":"room-aabbccddeeff","token":"f3a9c2e1b8d7465a9c0e1f2a3b4c5d6e","type":"auth"}
+```
+
+Re-proves your identity on a freshly opened stream (reconnect, section 2.3). `room.create` and
+`room.join` authenticate you implicitly; `auth` is for a conn that holds a valid token but is not
+yet bound. Works on CLOSED rooms too (identity is phase-independent), which is what makes
+closed-room resume possible.
+
+Returns (sender-only): one `auth_ok` frame (section 4.8) carrying `room_id`, `player_id`, and
+`is_dm` -- your role, so DM-gated UI can light up without a roster read.
+
+Errors: `error` "unknown room: {room_id}", "authentication failed" (wrong/malformed/empty token
+-- all three are deliberately indistinguishable), or "connection already authenticated" (send
+this on an already-bound conn).
+
 ---
 
-## 4. Server -> client events (7)
+## 4. Server -> client events (8)
 
 All arrive as SSE `data:` frames. Persistence column: `seq` means the event is a durable store
 event (it has a `seq`, is replayed on `resume`); "live-only" means never persisted, no `seq`,
@@ -397,7 +433,7 @@ gone on disconnect.
 
 Room-wide. **Live frame has NO seq.** But narration is ALSO persisted as a store event
 (kind `narration`, payload `{text, speaker}`), so a resuming client receives it as
-`event kind="narration"` WITH a seq -- the dual shape (section 7, L3). Narration from a
+`event kind="narration"` WITH a seq -- the dual shape (section 7, L2). Narration from a
 canceled turn is persisted too ("the words were said").
 
 ### 4.2 `event`
@@ -417,9 +453,9 @@ The resume replay carrier. Kinds the frontend will actually see:
 
 | kind | payload | scope |
 |---|---|---|
-| `room_created` | `{room_id, invite_code}` | sender-only (on room.create) |
+| `room_created` | `{room_id, invite_code, title, world_background, rpg_system, player_id, owner{player_id, display_name}, dm_player_id, owner_token}` | sender-only (on room.create) |
 | `world_bound` | `{world_id}` | durable (engine-configured rooms; room.create binds the world) |
-| `room_joined` | `{room_id}` | appended by join; excluded from resume replay |
+| `room_joined` | `{room_id, player_id, player_token}` | appended by join; excluded from resume replay |
 | `room_left` | `{room_id}` | appended by leave; excluded from resume replay |
 | `membership_changed` | live: `{roster: {identity -> character_id-or-null}}`; replay: `{identity, character_id}` -- handle BOTH shapes | room-wide on a new member joining |
 | `session_started` | `{room_id, session_id, world_id, phase}` | sender-only (echoed idempotently to every session_start caller) |
@@ -519,9 +555,12 @@ rejected and only `approval` (and a DM `steer` veto) routes. A declined/reaped g
 Live-only, no seq. Scope varies by path:
 
 - Sender-only: framing/parse failures, role and gate violations ("only the DM may steer",
-  "run_turn requires no open gate", "approval requires an open gate"), handler errors (unknown
-  room, room closed/busy, engine failures), the idle-cancel ack ("no active turn: ..."),
-  unknown-type rejections ("unknown message type: ...").
+  "run_turn requires no open gate", "approval requires an open gate", "authentication required"),
+  auth failures ("authentication failed", "connection already authenticated", "unknown room:
+  {room_id}", "connection bound to a different room"), handler errors (unknown room, room
+  closed/busy, engine failures, "invalid engine_config: {detail}"), join rejections ("room is
+  full: {room_id}", "name already taken: {display_name}"), the idle-cancel ack ("no active
+  turn: ..."), unknown-type rejections ("unknown message type: ...").
 - Room-wide: the turn-failure companion -- exactly ONE per failed run, immediately after that
   run's `harness_state` `failed` frame (4.4).
 
@@ -543,6 +582,21 @@ Treat every `error` as displayable; there is no retry/backoff contract.
 Emitted on `room.join` ONLY (sender-only, first frame of the join response). Carries NO `seq` --
 never anchor your resume position on it. No chat field: player chat lines are not in history.
 Roster updates after join ride `membership_changed` events (4.2), not `history`.
+
+### 4.8 `auth_ok`
+
+| Field | Type | Notes |
+|---|---|---|
+| `room_id` | string | the authenticated room |
+| `player_id` | string | your player id |
+| `is_dm` | bool | your role (public topology, no secret) |
+
+```json
+{"is_dm":true,"player_id":"player-7c3e9a1f5b2d","room_id":"room-aabbccddeeff","type":"auth_ok"}
+```
+
+The ack for `auth` (3.13), sender-only, live-only (no `seq`). Unlike the server events in this
+section, `auth_ok` carries a REAL `room_id` (not null) -- it is a typed frame, not an `event`.
 
 ---
 
@@ -577,13 +631,13 @@ consumes seqs too -- treat the numbers below as this scenario's, not a contract.
 Client sends (`POST /inbound`, header `X-Conn-Id: dm-1`):
 
 ```json
-{"name":"Waterdeep","room_id":null,"type":"room.create"}
+{"name":"Waterdeep","title":"Waterdeep","room_id":null,"type":"room.create"}
 ```
 
 Stream arrives (`GET /sse/dm-1`):
 
 ```json
-{"kind":"room_created","payload":{"invite_code":"ab12cd34ef567890","room_id":"room-aabbccddeeff"},"room_id":null,"seq":1,"type":"event"}
+{"kind":"room_created","payload":{"dm_player_id":"player-7c3e9a1f5b2d","invite_code":"ab12cd34ef567890","owner":{"display_name":"Waterdeep","player_id":"player-7c3e9a1f5b2d"},"owner_token":"f3a9c2e1b8d7465a9c0e1f2a3b4c5d6e","player_id":"player-7c3e9a1f5b2d","room_id":"room-aabbccddeeff","rpg_system":"dnd","title":"Waterdeep","world_background":""},"room_id":null,"seq":1,"type":"event"}
 ```
 
 DM sends:
@@ -626,38 +680,30 @@ join frame order from section 3.2.
 
 ## 7. Known limitations the frontend must handle
 
-1. **DM role does not survive an SSE disconnect.** Teardown removes the connection record from
-   the registry (host_server.py `_sse_gen` finally-block `registry.remove`); a reconnecting
-   conn_id is re-registered as `PLAYER`, and no wire message restores DM (`room.join` only
-   preserves an ALREADY-DM role). Consequence: after a disconnect, the DM-only actions --
-   `steer`, `cancel`, `dm_tool_call`, `session_start`, `room.close` -- are rejected with "only
-   the DM may ..." on that conn_id. (`approval` is NOT role-gated -- it only requires an open
-   gate -- so deciding pending approvals still works after a reconnect.) Design the session so
-   the DM's conn_id is stable across disconnects, or expect a backend change here.
-2. **Player chat is not in `history` and has no live ack.** `history` has no chat field; `chat`
+1. **Player chat is not in `history` and has no live ack.** `history` has no chat field; `chat`
    returns zero frames. A player's own line is invisible to everyone live (no echo frame) and
    only surfaces on `resume` replay as a `chat_appended` event. Do not build optimistic-echo UX
    on server frames; echo locally.
-3. **Narration has two shapes.** Live: `narration` frame, no seq. Replayed (resume):
+2. **Narration has two shapes.** Live: `narration` frame, no seq. Replayed (resume):
    `event` with `kind: "narration"` and payload `{text, speaker}`, WITH a seq. Render both; they
    are the same words. Likewise `membership_changed` has a live snapshot shape and a replay fold
    shape (4.2).
-4. **CLOSED rooms are resume-only.** `room.join` refuses them; `resume` works and replays
+3. **CLOSED rooms are resume-only.** `room.join` refuses them; `resume` works and replays
    through the `room_closed` event. Render closed rooms as read-only.
-5. **Approval UX is DM-decided, two ways.** A parked turn emits `pending_approval` (room-wide);
+4. **Approval UX is DM-decided, two ways.** A parked turn emits `pending_approval` (room-wide);
    the DM resolves with `approval` or `steer`. There is no intent classification on steer: steer
    at a gate ALWAYS declines. The reaper auto-declines after a 30 s timeout (`reaped`). While
    parked, `run_turn` is rejected.
-6. **Decline-blindness.** A gate that is declined (by steer, by cancel, or by the reaper) leaves
+5. **Decline-blindness.** A gate that is declined (by steer, by cancel, or by the reaper) leaves
    no durable event -- `pending_approval` and `gate_resolved` are live-only. If the frontend
    needs a record of "tool X was declined", it must keep it client-side from the live frames.
-7. **Character sheets are deferred.** No wire frame carries character-sheet data. A DM inspecting
+6. **Character sheets are deferred.** No wire frame carries character-sheet data. A DM inspecting
    a character sees the raw engine tool result on their own connection only (`dm_tool_result`,
    sender-only, DM-only). Do not design any sheet UI around server frames.
-8. **`turn_complete` (event) != success.** It means "reached publish". Use `harness_state` for
+7. **`turn_complete` (event) != success.** It means "reached publish". Use `harness_state` for
    run status; a `complete` frame can follow a `canceled` frame for the same run.
-9. **`queued.turn_seq` is a prediction**, not a pairing key (4.4).
-10. **Errors are events, not HTTP codes.** Every server-side failure arrives as an `error` frame
+8. **`queued.turn_seq` is a prediction**, not a pairing key (4.4).
+9. **Errors are events, not HTTP codes.** Every server-side failure arrives as an `error` frame
     on the stream. `POST /inbound` answers `200` except for the HTTP-level exceptions: a missing
     `X-Conn-Id` header is a 400, an UNKNOWN `X-Conn-Id` is also a 400 (no record is created --
     records are born ONLY by `GET /sse/{conn_id}`), and a second concurrent stream is a 409.
