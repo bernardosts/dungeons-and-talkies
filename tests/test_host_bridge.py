@@ -1263,9 +1263,12 @@ async def test_room_leave_preserves_membership() -> None:
     bridge, registry, _ = _bridge()
     rid = _room()
     ROOM_MANAGER.create_room(rid, "code", **_birth())
-    ROOM_MANAGER.set_character(rid, "P1", "char-1")
+    # GAP-2 join contract: join FIRST -- the handler mints the player and its
+    # mark_pending overwrites the membership entry to None -- THEN bind the
+    # character, THEN leave (the guard under test: leave preserves the binding).
     conn = registry.register("c-test")
     await bridge._on_room_join(RoomJoin(name="P1", invite_code="code", room_id=rid), registry, conn)
+    ROOM_MANAGER.set_character(rid, "P1", "char-1")
     await bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn)
     members = ROOM_MANAGER.get_room(rid).members()
     assert "P1" in members
@@ -1290,8 +1293,9 @@ async def test_room_leave_is_idempotent() -> None:
 @pytest.mark.asyncio
 async def test_room_leave_wire_seq_equals_room_left_store_seq(tmp_path) -> None:
     """B3-U2: the leave handler persists room_left through the manager BEFORE returning, and the
-    wire Event carries exactly that store seq (create=1, join membership=2, join=3, leave=4,
-    second leave=5 -- exact values via replay)."""
+    wire Event carries exactly that store seq (create=1, join player_joined=2,
+    membership_changed=3, room_joined=4, leave=5, second leave=6 -- exact values
+    via replay; the GAP-2 join log carries THREE store events, not two)."""
     store = JsonlEventStore(tmp_path)
     bridge, registry, manager = _bridge_with_store(store)
     rid = _room()
@@ -1301,13 +1305,13 @@ async def test_room_leave_wire_seq_equals_room_left_store_seq(tmp_path) -> None:
     first = (await bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn))[0]
     assert isinstance(first, Event)
     left = [e.seq for e in list(store.replay(rid)) if e.kind == "room_left"]
-    assert left == [4]
-    assert first.seq == 4
+    assert left == [5]
+    assert first.seq == 5
     second = (await bridge._on_room_leave(RoomLeave(room_id=rid), registry, conn))[0]
     assert isinstance(second, Event)
     left = [e.seq for e in list(store.replay(rid)) if e.kind == "room_left"]
-    assert left == [4, 5]
-    assert second.seq == 5
+    assert left == [5, 6]
+    assert second.seq == 6
 
 
 @pytest.mark.asyncio
@@ -1614,9 +1618,11 @@ async def test_room_join_registers_player_for_newcomer() -> None:
     fresh non-DM player."""
     bridge, registry, _ = _bridge()
     rid = _room()
-    ROOM_MANAGER.create_room(rid, "code", **_birth())
+    # UNIQUE invite code: the shared "code" collides with other tests' rooms in
+    # the module-global ROOM_MANAGER (first-match-wins invite lookup).
+    ROOM_MANAGER.create_room(rid, "code-newcomer", **_birth())
     conn = registry.register("c-newcomer")
-    await bridge._on_room_join(RoomJoin(name="P9", invite_code="code"), registry, conn)
+    await bridge._on_room_join(RoomJoin(name="P9", invite_code="code-newcomer"), registry, conn)
     player = ROOM_MANAGER.get_room(rid).find_player(conn.player_id)
     assert player is not None and player.display_name == "P9" and not player.is_dm
 
@@ -1654,13 +1660,21 @@ async def test_creator_can_cancel_and_dm_tool_call_after_create() -> None:
     conn = registry.register("c-creator")
     created = (await bridge._on_room_create(RoomCreate(name="DM"), registry, conn))[0]
     room_id = created.payload["room_id"]
-    result = route(RouteInput(message=Cancel(room_id=room_id), conn=conn, registry=registry))
+    result = route(
+        RouteInput(
+            message=Cancel(room_id=room_id),
+            conn=conn,
+            registry=registry,
+            resolve_is_dm=lambda c: True,
+        )
+    )
     assert result.action == DispatchAction.CANCEL
     result = route(
         RouteInput(
             message=DmToolCall(tool="dice", args={}, room_id=room_id),
             conn=conn,
             registry=registry,
+            resolve_is_dm=lambda c: True,
         )
     )
     assert result.action == DispatchAction.DM_TOOL_CALL
@@ -1674,8 +1688,16 @@ async def test_player_conn_cannot_cancel_or_dm_tool_call() -> None:
     created = (await bridge._on_room_create(RoomCreate(name="DM"), registry, creator))[0]
     room_id = created.payload["room_id"]
     player = registry.register("c-player")
+    registry.authenticate("c-player", room_id, BOUND_PLAYER_ID)
     with pytest.raises(DispatchError) as excinfo:
-        route(RouteInput(message=Cancel(room_id=room_id), conn=player, registry=registry))
+        route(
+            RouteInput(
+                message=Cancel(room_id=room_id),
+                conn=player,
+                registry=registry,
+                resolve_is_dm=lambda c: False,
+            )
+        )
     assert str(excinfo.value) == "only the DM may cancel"
     with pytest.raises(DispatchError) as excinfo:
         route(
@@ -1683,6 +1705,7 @@ async def test_player_conn_cannot_cancel_or_dm_tool_call() -> None:
                 message=DmToolCall(tool="dice", args={}, room_id=room_id),
                 conn=player,
                 registry=registry,
+                resolve_is_dm=lambda c: False,
             )
         )
     assert str(excinfo.value) == "only the DM may call tools"
@@ -1729,6 +1752,7 @@ def test_pending_approval_makes_approval_route() -> None:
             message=Approval(approval_id="a1", decision="approve", room_id=rid),
             conn=dm,
             registry=registry,
+            resolve_is_dm=lambda c: False,  # never called (approval has no DM gate)
         )
     )
     assert result.action == DispatchAction.APPROVAL
@@ -1743,7 +1767,14 @@ def test_run_turn_route_raises_while_gate_open() -> None:
     registry.authenticate("c-dm", rid, OWNER_PLAYER_ID)
     bridge.emit(rid, "pending_approval", {"approval_id": "a1", "tool": "t", "summary": "s"})
     with pytest.raises(DispatchError) as excinfo:
-        route(RouteInput(message=RunTurn(room_id=rid), conn=conn, registry=registry))
+        route(
+            RouteInput(
+                message=RunTurn(room_id=rid),
+                conn=conn,
+                registry=registry,
+                resolve_is_dm=lambda c: False,  # never called (run_turn has no DM gate)
+            )
+        )
     assert str(excinfo.value) == "run_turn requires no open gate"
 
 
@@ -4020,7 +4051,9 @@ async def test_join_persists_membership_before_fan_out_failure(tmp_path) -> None
     """Ruling 2 (persist-before-fan-out): when the fan-out push EXPLODES mid-iteration,
     the durable log already holds membership_changed (appended by mark_pending BEFORE
     any push) -- the store survives the live-push failure and rebuild stays intact.
-    The exception propagates out of the handler (not swallowed here)."""
+    The exception propagates out of the handler (not swallowed here). The joiner
+    conn is registered but NOT authenticated (join precondition,
+    connection-registry.md 6.1); c-good/c-boom stay the sink fan-out targets."""
     store = JsonlEventStore(tmp_path)
     registry = ConnectionRegistry()
     sink = _RaisingSink()
@@ -4028,16 +4061,20 @@ async def test_join_persists_membership_before_fan_out_failure(tmp_path) -> None
     bridge = HostBridge(FakeDispatcher(), manager, registry, sink)
     rid = _room()
     manager.create_room(rid, "code", **_birth())
-    good = registry.register("c-good")
+    registry.register("c-good")
     registry.authenticate("c-good", rid, BOUND_PLAYER_ID)
     registry.register("c-boom")
     registry.authenticate("c-boom", rid, BOUND_PLAYER_ID)
     sink.subscribe("c-good")
     sink.subscribe("c-boom")
+    # The joiner must be a FRESH UNAUTHENTICATED conn: an authenticated conn is
+    # refused by the handler gate BEFORE any fan-out, so the RuntimeError below
+    # could never raise (connection-registry.md 6.1 precondition).
+    joiner = registry.register("c-joiner")
 
     with pytest.raises(RuntimeError):
         await bridge._on_room_join(
-            RoomJoin(name="P1", invite_code="code", room_id=rid), registry, good
+            RoomJoin(name="P1", invite_code="code", room_id=rid), registry, joiner
         )
 
     kinds = [e.kind for e in store.replay(rid)]
@@ -4326,10 +4363,14 @@ async def test_join_idle_room_frame_set_unchanged() -> None:
     (Existing join tests assert this shape unmodified and stay green.)"""
     bridge, registry, _ = _bridge()
     rid = _room()
-    ROOM_MANAGER.create_room(rid, "code", **_birth())
+    # UNIQUE invite code: the shared "code" collides with other tests' rooms in
+    # the module-global ROOM_MANAGER (first-match-wins invite lookup).
+    ROOM_MANAGER.create_room(rid, "code-idle-frames", **_birth())
     conn = registry.register("c-test")
     try:
-        result = await bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, conn)
+        result = await bridge._on_room_join(
+            RoomJoin(name="P1", invite_code="code-idle-frames"), registry, conn
+        )
         assert [type(f) for f in result] == [History, Event, RoomStatus]
     finally:
         ROOM_MANAGER.close_room(rid)
@@ -4440,10 +4481,14 @@ async def test_snapshot_guard_dispatcher_without_h3_accessors_is_noop() -> None:
     sink = WirePushSink()
     bridge = HostBridge(_StubDispatcher(), ROOM_MANAGER, registry, sink)
     rid = _room()
-    ROOM_MANAGER.create_room(rid, "code", **_birth())
+    # UNIQUE invite code: the shared "code" collides with other tests' rooms in
+    # the module-global ROOM_MANAGER (first-match-wins invite lookup).
+    ROOM_MANAGER.create_room(rid, "code-noop-guard", **_birth())
     conn = registry.register("c-test")
     try:
-        result = await bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, conn)
+        result = await bridge._on_room_join(
+            RoomJoin(name="P1", invite_code="code-noop-guard"), registry, conn
+        )
         # No crash, no snapshot: the pre-H3 frame set survives verbatim.
         assert [type(f) for f in result] == [History, Event, RoomStatus]
     finally:
