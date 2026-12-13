@@ -33,6 +33,10 @@ HARD_STOP_TEXT = "The moment fades -- the tale will resume when the dust settles
 # HARD_STOP_TEXT).
 REAPER_NARRATION_TEXT = "the DM is slow to respond; nothing happens"
 
+# D-1: the 30 s auto-decline reaper timeout, named (Option A ratified; zero behavioral
+# delta -- the value is unchanged, it only gets a name).
+REAPER_TIMEOUT_SECONDS = 30.0
+
 
 class HarnessDispatcher:
     """Turn-graph host for one room: owns run state and exposes primitive accessors."""
@@ -85,7 +89,7 @@ class HarnessDispatcher:
         self._held_approvals: dict[str, list[dict]] = {}
         self._decision_waiters: dict[str, asyncio.Future[dict[str, object] | None]] = {}
         # Reaper timeout (seconds): a gate held past this is abandoned (declined).
-        self._reaper_timeout = 30.0
+        self._reaper_timeout = REAPER_TIMEOUT_SECONDS
         # Output emitter sink (set via register_emitter); None until the host bridge wires it.
         self._emitter: Emitter | None = None
 
