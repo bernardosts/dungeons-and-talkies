@@ -50,7 +50,13 @@ from typing import Protocol
 from backend.engine_client import EngineClient, EngineError
 from backend.harness.cancel import RunState
 from backend.harness.dispatcher import HarnessDispatcher
-from backend.room_session import RoomClosedError, RoomNotFoundError, RoomSessionManager
+from backend.room_session import (
+    DuplicatePlayerNameError,
+    RoomClosedError,
+    RoomFullError,
+    RoomNotFoundError,
+    RoomSessionManager,
+)
 from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction
 from backend.wire.messages import (
@@ -71,7 +77,7 @@ from backend.wire.messages import (
     Steer,
     WireMessage,
 )
-from backend.wire.session_registry import Connection, ConnectionRegistry, Role
+from backend.wire.session_registry import Connection, ConnectionRegistry
 from backend.wire.ws_transport import WirePushSink
 
 # A handler maps (message, registry, sender connection) -> awaitable server events to push. Matches the transport seam.
@@ -464,11 +470,15 @@ class HostBridge:
             # world_bound event (create_room appended room_created). The bridge never writes
             # to the store directly.
             self._room_manager.bind_world(room_id, world_id)
-        # Creator = DM (CONTINUATION_PROMPT.md architecture: "Creator = DM"; harness.md section 3).
-        # register() OVERWRITES identity, so pass the conn's CURRENT identity through untouched.
-        registry.register(conn.conn_id, identity=conn.identity, role=Role.DM)
-        # The creator is in the room: bind so room fan-out (_emit_to_room) reaches the DM.
-        registry.bind_connection(conn.conn_id, room_id)
+        # Creator = DM (CONTINUATION_PROMPT.md architecture: "Creator = DM"; harness.md
+        # section 3): authenticate the creator's conn against the minted owner identity
+        # so room fan-out (_emit_to_room) reaches the DM. True by construction (the conn
+        # is unauthenticated and the room/player are fresh); False is a PROGRAMMER error
+        # -> fail loud, never silently swallow.
+        if not registry.authenticate(conn.conn_id, room_id, owner_player_id):
+            raise RuntimeError(
+                f"create: authenticate failed for conn {conn.conn_id} in room {room_id}"
+            )
         # The room payload IS the room_created store event's payload: look up the seq
         # the manager assigned to it (a second append would duplicate room_created and
         # corrupt rebuild -- B3-U2).
@@ -493,41 +503,61 @@ class HostBridge:
             return [Error(message=f"unknown invite code or room: {msg.room_id or msg.invite_code}")]
         if room.is_closed():
             return [Error(message=f"room is closed: {room.room_id}")]
-        # Guard: never demote an existing DM. The creator's conn is registered DM at
-        # room.create; joining with the same conn (typical v1 flow) must keep DM.
-        # "Only register when new" is NOT sufficient: the transport pre-registers every
-        # conn as PLAYER (host_server.py), so the conn is never unknown here.
-        existing_role = registry.role(conn.conn_id)
-        role = Role.DM if existing_role is Role.DM else Role.PLAYER
-        registry.register(conn.conn_id, identity=msg.name, role=role)
-        registry.bind_connection(conn.conn_id, room.room_id)
-        new_member = msg.name not in room.members()
-        if new_member:
-            self._room_manager.mark_pending(room.room_id, msg.name)
-            # B7-U2 (membership roster wire feed, ruling 4): the membership map just
-            # changed, so EVERY bound member -- INCLUDING the joiner -- must learn the
-            # new roster. mark_pending already appended the store event above
-            # (persist-before-fan-out, B3-U2 contract); the wire Event REUSES that exact
-            # store seq via last_seq_for (never a second append) and carries the roster
-            # SNAPSHOT -- same semantics as History.roster below (identity ->
-            # character_id-or-None; dict() re-copies so the frame cannot alias live
-            # state). Ruled choice: the joiner's own echo is harmless (it already sees
-            # itself in History.roster) and keeps the seam uniform. Ordering note: the
-            # sink push happens while the handler runs, i.e. BEFORE the transport pushes
-            # the handler's return frames, so the joiner's socket observes this Event
-            # before History -- harmless: both carry the same roster data.
-            membership_seq = self._room_manager.last_seq_for(
-                room.room_id, "membership_changed"
-            )
-            self._emit_to_room(
+        # Identity core (spec 2.1, room-player.md): the bridge mints the joiner's player
+        # id and a fresh 32-hex token; name uniqueness, the cap, and the token shape are
+        # ALL delegated to the manager's add_player (it hashes the token, stores only the
+        # digest, appends player_joined, and sets the membership entry).
+        player_id = "player-" + uuid.uuid4().hex[:12]
+        player_token = secrets.token_hex(16)
+        try:
+            player = self._room_manager.add_player(
                 room.room_id,
-                Event(
-                    seq=membership_seq,
-                    kind="membership_changed",
-                    payload={"roster": dict(room.members())},
-                ),
+                player_id=player_id,
+                display_name=msg.name,
+                player_token=player_token,
             )
-        # Rejoin by an existing name mutates nothing: no fan-out, no append (idempotent).
+        except RoomFullError:
+            return [Error(message=f"room is full: {room.room_id}")]
+        except DuplicatePlayerNameError:
+            return [Error(message=f"name already taken: {msg.name}")]
+        # T-3: the landed manager's add_player appends player_joined ONLY; the
+        # membership_changed append lives in mark_pending. Keep the idempotent
+        # mark_pending re-set (spec 7 permits "mark-pending-equivalents") so the
+        # fan-out membership_seq lookup below is unchanged and the join log keeps the
+        # expected player_joined + membership_changed + room_joined.
+        self._room_manager.mark_pending(room.room_id, player.display_name)
+        # Authenticate the joiner against the minted identity (connection-registry.md
+        # 3.3). True by construction (the conn is unauthenticated and the player is
+        # fresh); False is a PROGRAMMER error -> fail loud, never silently swallow.
+        if not registry.authenticate(conn.conn_id, room.room_id, player.player_id):
+            raise RuntimeError(
+                f"join: authenticate failed for conn {conn.conn_id} "
+                f"in room {room.room_id}"
+            )
+        # B7-U2 (membership roster wire feed, ruling 4): the membership map just
+        # changed, so EVERY bound member -- INCLUDING the joiner -- must learn the
+        # new roster. UNCONDITIONAL: every accepted join is a new member (names are
+        # unique, room-player.md 2.4). mark_pending already appended the store event
+        # above (persist-before-fan-out, B3-U2 contract); the wire Event REUSES that
+        # exact store seq via last_seq_for (never a second append) and carries the
+        # roster SNAPSHOT -- same semantics as History.roster below (identity ->
+        # character_id-or-None; dict() re-copies so the frame cannot alias live
+        # state). Ruled choice: the joiner's own echo is harmless (it already sees
+        # itself in History.roster) and keeps the seam uniform. Ordering note: the
+        # sink push happens while the handler runs, i.e. BEFORE the transport pushes
+        # the handler's return frames, so the joiner's socket observes this Event
+        # before History -- harmless: both carry the same roster data.
+        membership_seq = self._room_manager.last_seq_for(
+            room.room_id, "membership_changed"
+        )
+        self._emit_to_room(
+            room.room_id,
+            Event(
+                seq=membership_seq,
+                kind="membership_changed",
+                payload={"roster": dict(room.members())},
+            ),
+        )
         # Persist BEFORE emitting (B3-U2): the manager appends room_joined (a wire-only,
         # no-op-fold kind) and the wire Event carries the assigned store seq.
         seq = self._room_manager.record_event(
@@ -608,7 +638,7 @@ class HostBridge:
         if not self._room_manager.has_room(room_id):
             return [Error(message=f"unknown room_id: {room_id}")]
         room = self._room_manager.get_room(room_id)
-        registry.unbind_connection(conn.conn_id)
+        registry.deauthenticate(conn.conn_id)
         if room.is_closed():
             seq = self._room_manager.last_seq_for(room_id, "room_closed")
             return [
@@ -618,8 +648,6 @@ class HostBridge:
                     payload={"room_id": room_id},
                 )
             ]
-        # Idempotent: a conn that was never bound still gets the ack (leaving twice is
-        # not an error), so the frontend can treat room_left as "I am out".
         # Persist BEFORE emitting (B3-U2): wire Event.seq == store seq.
         seq = self._room_manager.record_event(room_id, "room_left", {"room_id": room_id})
         return [
@@ -984,23 +1012,27 @@ class HostBridge:
         # other events pass through in store order with their store seq
         # (wire Event.seq == store seq since B3-U2).
         #
-        # Role filter (B4-U3, RISK 8 ruling): dm_tool_result is DM-only machinery
-        # (results of DM-authority tool calls). Delivery is sender-only, but the
-        # SENDER may itself be a PLAYER connection, so sender-only delivery alone
-        # does not protect it: exclude kind "dm_tool_result" from the replay
-        # UNLESS the resuming connection's role is Role.DM. Everything that is not
-        # Role.DM is treated as a player (the transport pre-registers conns as
-        # PLAYER, HB3-9, so the role is always set; a None/unknown role would also
-        # fail this check and fall on the player side -- fail-closed).
+        # DM filter (B4-U3, RISK 8 ruling, reworked for token identity): dm_tool_result
+        # is DM-only machinery (results of DM-authority tool calls). Delivery is
+        # sender-only, but the SENDER may itself be a PLAYER connection, so
+        # sender-only delivery alone does not protect it: exclude kind
+        # "dm_tool_result" from the replay UNLESS the resuming connection resolves to
+        # a DM. is_dm is sourced from the Player the conn is bound to
+        # (connection-registry.md 5.1 chain): room.find_player(conn.player_id) ->
+        # player.is_dm. FAIL-CLOSED (spec 4(a)): an unauthenticated conn
+        # (player_id None) or a player that does not resolve is treated as a player
+        # (is_dm False).
         #
         # Delivery: returning the list is enough -- the transport pushes handler
         # results to the SENDER's conn only, so the replay reaches the resuming
         # client with NO fan-out (sender-only kinds like dm_tool_result never leak
         # to other connections).
-        is_dm = conn.role is Role.DM
         room_id = msg.room_id
         if not self._room_manager.has_room(room_id):
             return [Error(message=f"unknown room: {room_id}")]
+        room = self._room_manager.get_room(room_id)
+        player = room.find_player(conn.player_id) if conn.player_id is not None else None
+        is_dm = player is not None and player.is_dm
         if not self._room_manager.has_event_store():
             return [
                 Error(
