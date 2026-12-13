@@ -42,9 +42,12 @@ Modern type syntax. No emoji/arrows/box-drawing anywhere."""
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import secrets
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Protocol
 
 from backend.engine_client import EngineClient, EngineError
@@ -101,6 +104,123 @@ def _is_dm_steer_chat(kind: str, payload: object) -> bool:
         return True
     turn_request = payload.get("turn_request")
     return isinstance(turn_request, dict) and turn_request.get("role") == "dm_steer"
+
+
+# GAP-2 SU-2 / RULE D1 (host-bridge.md 1.2): engine_config seeding for room.create.
+# The bridge reads the env seed EXACTLY ONCE per create request (B-I-8: os.environ
+# appears nowhere else in this module). Env names match harness llm_adapter's
+# default_adapter: OPENROUTER_BASE_URL -> llm.base_url, LLM_MODEL -> llm.model_id,
+# OPENROUTER_API_KEY -> llm.api_token.
+# MERGE RULE: client-supplied fields win; a client field counts as supplied ONLY
+# when it is a non-empty string (the manager requires non-empty strings, so an
+# empty/non-string client value is not a usable field and falls through to the
+# env seed).
+# Failure posture (D1, failure flow 1):
+# - client_config None + env seed incomplete (missing/empty): return None -- the
+#   room is created anyway (engine_config=None is legal state; the harness-wiring
+#   unit owns the None fallback).
+# - client_config supplied + post-merge incomplete: raise ValueError naming the
+#   missing llm keys -- the handler maps it to Error "invalid engine_config:
+#   {detail}" BEFORE world.create / create_room (a shape error never orphans an
+#   engine world).
+# - client_config supplied: the full spec 5.2 shape is validated here (messages
+#   mirror RoomSessionManager._engine_config_payload) so EVERY shape error fails
+#   before world.create, not just the missing-key case.
+def _seed_engine_config(client_config: object) -> dict | None:
+    env_seed = {
+        "base_url": os.environ.get("OPENROUTER_BASE_URL"),
+        "model_id": os.environ.get("LLM_MODEL"),
+        "api_token": os.environ.get("OPENROUTER_API_KEY"),
+    }
+    if client_config is None:
+        # No client config: the env seed alone decides. Incomplete env -> None
+        # (room created anyway, D1); complete env -> seeded config.
+        if any(not value for value in env_seed.values()):
+            return None
+        return {
+            "llm": {
+                "base_url": env_seed["base_url"],
+                "model_id": env_seed["model_id"],
+                "api_token": env_seed["api_token"],
+                "headers": {},
+            },
+            "system_prompt": None,
+            "tool_schema": None,
+        }
+    config_is_dict = isinstance(client_config, dict)
+    if not config_is_dict:
+        raise ValueError("engine_config must be a dict")
+    client_llm = client_config.get("llm")
+    llm_is_dict = isinstance(client_llm, dict)
+    if not llm_is_dict:
+        raise ValueError("engine_config.llm is required and must be a dict")
+    merged: dict[str, str] = {}
+    missing: list[str] = []
+    for key in ("base_url", "model_id", "api_token"):
+        client_value = client_llm.get(key)
+        if isinstance(client_value, str) and client_value:
+            merged[key] = client_value
+        elif env_seed[key]:
+            merged[key] = env_seed[key]
+        else:
+            missing.append(f"llm.{key}")
+    if missing:
+        raise ValueError(", ".join(missing) + " missing")
+    headers = client_llm.get("headers")
+    if headers is None:
+        headers = {}
+    if not isinstance(headers, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+    ):
+        raise ValueError("engine_config.llm.headers must be a dict[str, str]")
+    system_prompt = client_config.get("system_prompt")
+    if system_prompt is not None and not isinstance(system_prompt, str):
+        raise ValueError("engine_config.system_prompt must be a string or null")
+    tool_schema = client_config.get("tool_schema")
+    if tool_schema is not None and (
+        not isinstance(tool_schema, list)
+        or not all(isinstance(item, str) for item in tool_schema)
+    ):
+        raise ValueError("engine_config.tool_schema must be a list[str] or null")
+    return {
+        "llm": {
+            "base_url": merged["base_url"],
+            "model_id": merged["model_id"],
+            "api_token": merged["api_token"],
+            "headers": dict(headers),
+        },
+        "system_prompt": system_prompt,
+        "tool_schema": list(tool_schema) if tool_schema is not None else None,
+    }
+
+
+# GAP-2 SU-5 / T-2 PLACEHOLDER: the canonical AuthOk wire dataclass lands in
+# backend/wire/messages.py in unit 5 (host-bridge.md 8.1-8.3, NG-B1). Until
+# then this PRIVATE placeholder mirrors the messages.py wire framing
+# convention exactly (_WireMessageBase.to_json: the "type" and "room_id"
+# envelope fields are always present, every other field is emitted only when
+# it is not None, deterministic sort_keys compact JSON). UNIT 5 REPLACES this
+# placeholder with the canonical import and DELETES it here. Used ONLY by
+# _on_auth (RULE D2 auth_ok frame shape).
+@dataclass
+class _AuthOk:
+    """auth_ok ack frame (RULE D2): {"type": "auth_ok", "room_id": ...,
+    "player_id": ..., "is_dm": bool} -- the caller's identity, no secret."""
+
+    _TYPE = "auth_ok"
+    room_id: str
+    player_id: str
+    is_dm: bool
+
+    def to_json(self) -> str:
+        """Serialize this message to deterministic JSON text (messages.py convention)."""
+        fields = {
+            key: value for key, value in self.__dict__.items() if value is not None
+        }
+        fields["type"] = self._TYPE
+        fields["room_id"] = self.__dict__.get("room_id", None)
+        return json.dumps(fields, sort_keys=True, separators=(",", ":"))
+
 
 # HB3-8 (dm_tool_call, spec 3.5): the call waits for the per-room lock to free (a running
 # graph turn holds the SAME RoomLock) but must never block the event loop, so the wait is a
@@ -433,6 +553,21 @@ class HostBridge:
         # description passes msg.name (do not change the wire in this unit).
         # Only EngineError and the error-envelope / world_id shape checks are handled; any other
         # exception propagates (fail loud).
+        # GATE CHECK FIRST (spec 6.1 step 5 / 6.2, handler-side): the dispatch auth-gate does
+        # NOT cover create (it must run pre-auth), so an ALREADY-authenticated conn is refused
+        # HERE, before anything else. Exact string per 6.2.
+        if conn.player_id is not None:
+            return [Error(message="connection already authenticated")]
+        # RULE D1 (spec 1.2): seed + validate engine_config at the wire boundary, BEFORE the
+        # world.create block below (failure flow 1: a config shape error never orphans an
+        # engine world). T-4: RoomCreate carries only `name` on the current wire -- the
+        # engine_config wire field lands in unit 5, so today this getattr always yields None.
+        client_config = getattr(msg, "engine_config", None)
+        try:
+            engine_config = _seed_engine_config(client_config)
+        except ValueError as exc:
+            # Sender-only formal error (spec 6.2 D1 row); NOTHING created (B-I-9).
+            return [Error(message=f"invalid engine_config: {exc}")]
         world_id: str | None = None
         if self._engine is not None:
             try:
@@ -451,7 +586,8 @@ class HostBridge:
         invite_code = secrets.token_hex(8)
         # Birth identity (spec 2.1/2.2, room-player.md): the bridge mints the owner's
         # player id and a fresh 32-hex token; the manager hashes the token and stores
-        # ONLY the digest. The wire response below stays {room_id, invite_code} only.
+        # ONLY the digest. The plaintext token rides the D3 response below (sender-only,
+        # issued exactly once -- B-I-2); no token_hash ever reaches the wire (B-I-1).
         owner_player_id = "player-" + uuid.uuid4().hex[:12]
         owner_token = secrets.token_hex(16)
         self._room_manager.create_room(
@@ -463,7 +599,7 @@ class HostBridge:
             owner_player_id=owner_player_id,
             owner_display_name=msg.name,
             owner_token=owner_token,
-            engine_config=None,
+            engine_config=engine_config,
         )
         if world_id is not None:
             # The manager is the ONLY writer to the event store: bind_world appends the
@@ -479,21 +615,46 @@ class HostBridge:
             raise RuntimeError(
                 f"create: authenticate failed for conn {conn.conn_id} in room {room_id}"
             )
-        # The room payload IS the room_created store event's payload: look up the seq
-        # the manager assigned to it (a second append would duplicate room_created and
-        # corrupt rebuild -- B3-U2).
+        # RULE D3 (spec 1.3 / 8.3): the response payload is composed from BRIDGE LOCALS --
+        # NEVER the store payload (the store carries owner.token_hash and the env-seeded
+        # engine_config.llm.api_token secret; neither may reach the wire -- B-I-1: no
+        # token_hash, no engine_config echo). Effective values per T-4: RoomCreate carries
+        # only `name` today, so title = msg.name, world_background = "", rpg_system = "dnd"
+        # -- identical to the values passed to create_room above. Top-level player_id ==
+        # owner.player_id == dm_player_id BY CONSTRUCTION (the same owner_player_id local).
+        # The wire Event REUSES the manager-assigned seq via last_seq_for (a second append
+        # would duplicate room_created and corrupt rebuild -- B3-U2).
         seq = self._room_manager.last_seq_for(room_id, "room_created")
         return [
             Event(
                 seq=seq,
                 kind="room_created",
-                payload={"room_id": room_id, "invite_code": invite_code},
+                payload={
+                    "room_id": room_id,
+                    "invite_code": invite_code,
+                    "title": msg.name,
+                    "world_background": "",
+                    "rpg_system": "dnd",
+                    "player_id": owner_player_id,
+                    "owner": {
+                        "player_id": owner_player_id,
+                        "display_name": msg.name,
+                    },
+                    "dm_player_id": owner_player_id,
+                    "owner_token": owner_token,
+                },
             )
         ]
 
     async def _on_room_join(
         self, msg: RoomJoin, registry: ConnectionRegistry, conn: Connection
     ) -> list[WireMessage]:
+        # GATE CHECK FIRST (spec 6.1 step 5 / 6.2, handler-side): the dispatch
+        # auth-gate does NOT cover join (it must run pre-auth), so an
+        # ALREADY-authenticated conn is refused HERE, before the room lookups.
+        # Exact string per 6.2 -- the SAME gate as room.create above.
+        if conn.player_id is not None:
+            return [Error(message="connection already authenticated")]
         room = None
         if msg.room_id is not None and self._room_manager.has_room(msg.room_id):
             room = self._room_manager.get_room(msg.room_id)
@@ -520,6 +681,10 @@ class HostBridge:
             return [Error(message=f"room is full: {room.room_id}")]
         except DuplicatePlayerNameError:
             return [Error(message=f"name already taken: {msg.name}")]
+        # RoomClosedError cannot reach here (the closed-room refusal above fires
+        # first), but the mapping exists in the Room vocabulary; the handler
+        # keeps the closed-room-style Error if the manager ever raises it
+        # (spec 2.1 note).
         # T-3: the landed manager's add_player appends player_joined ONLY; the
         # membership_changed append lives in mark_pending. Keep the idempotent
         # mark_pending re-set (spec 7 permits "mark-pending-equivalents") so the
@@ -593,10 +758,21 @@ class HostBridge:
         )
         frames: list[WireMessage] = [
             history,
+            # RULE D4 (spec 2.1): the room_joined Event carries the issuance
+            # fields -- the JUST-MINTED joiner identity. player_token is
+            # PLAINTEXT, sender-only, and appears in EXACTLY ONE frame ever
+            # (this Event, on the handler return path; B-I-2). The room-wide
+            # membership_changed fan-out above carries NO token, and the STORE
+            # record_event payload stays {"room_id"} (wire-only kind; the store
+            # never carries the plaintext -- only the sha256 digest).
             Event(
                 seq=seq,
                 kind="room_joined",
-                payload={"room_id": room.room_id},
+                payload={
+                    "room_id": room.room_id,
+                    "player_id": player.player_id,
+                    "player_token": player_token,
+                },
             ),
             # B6-U1 (emission point B): History carries no phase field, so tell the joiner
             # the room's current status. Sender-only via the handler return is CORRECT here
@@ -611,6 +787,55 @@ class HostBridge:
         # common case) contribute nothing and the frame set is byte-for-byte unchanged.
         frames.extend(self._run_snapshot(room.room_id))
         return frames
+
+    async def _on_auth(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+        """auth handler (spec 3): token -> identity, bind, auth_ok ack (RULE D2).
+
+        Wire dependency (T-2): the canonical Auth message class does not
+        exist until unit 5; the handler reads msg.room_id and msg.token only
+        (the unit-5 wire shape is {"type": "auth", "room_id": str, "token": str}).
+        Step 1 (conn resolution) is GUARANTEED by the transport layer -- an
+        inbound POST with an unknown X-Conn-Id is HTTP 400 and creates NO
+        record (connection-registry.md 3.6) -- so the handler receives a
+        resolved conn by construction and does NOT re-check existence.
+
+        PRECONDITION: the conn is unauthenticated (auth is one of the three
+        handlers reachable pre-auth, connection-registry.md 3.5 leg 2).
+        CLOSED rooms: auth SUCCEEDS (phase-independent identity,
+        room-player.md I-6) -- required for closed-room resume.
+        """
+        # Step 2: resolve room. Unknown room -> sender-only Error (exact
+        # string per 6.2 / connection-registry.md 7.7); conn stays
+        # unauthenticated, no state changes.
+        try:
+            room = self._room_manager.get_room(msg.room_id)
+        except RoomNotFoundError:
+            return [Error(message=f"unknown room: {msg.room_id}")]
+        # Step 3: identity (room-player.md 2.5): find_player_by_token is
+        # phase-independent, constant-time, full-scan; None for wrong/
+        # malformed/empty token -- all three deliberately indistinguishable
+        # (room-player.md 7.3). A token VALID in ANOTHER room folds into the
+        # same generic Error (the scan covers the target room only -- spec 3
+        # failure flow 5).
+        player = room.find_player_by_token(msg.token)
+        if player is None:
+            return [Error(message="authentication failed")]
+        # Step 4: authenticate (atomic; connection-registry.md 3.4): sets
+        # room_id AND player_id together. False iff the conn is ALREADY
+        # authenticated (an unknown conn is impossible -- step 1): formal
+        # error, no state change (C-I-6 / 7.6; failure flow 6).
+        if not registry.authenticate(conn.conn_id, room.room_id, player.player_id):
+            return [Error(message="connection already authenticated")]
+        # Step 5: success ack (RULE D2): the frame carries the caller's
+        # identity -- room_id, player_id, is_dm (public room topology, no
+        # secret). Frame class is the T-2 placeholder until unit 5.
+        return [
+            _AuthOk(
+                room_id=room.room_id,
+                player_id=player.player_id,
+                is_dm=player.is_dm,
+            )
+        ]
 
     async def _on_room_leave(
         self, msg: RoomLeave, registry: ConnectionRegistry, conn: Connection
@@ -974,6 +1199,18 @@ class HostBridge:
     async def _on_resume(
         self, msg: Resume, registry: ConnectionRegistry, conn: Connection
     ) -> list[WireMessage]:
+        """Resume replay for a reconnected client (spec 4, SU-4).
+
+        PRECONDITION (spec 4(d); stated, NOT enforced here): the conn is
+        AUTHENTICATED and bound to msg.room_id. The dispatch auth-gate
+        (connection-registry.md 3.5 leg 2 + the room-match check) enforces
+        this BEFORE the handler runs; the handler does not re-check (one
+        enforcement site, not two).
+
+        Replay-only handler: it NEVER binds (spec 4(c) / B-I-4) -- zero
+        binding or auth-gate calls here; the only writer of room_id/player_id
+        is the auth handler (connection-registry.md 4.3 step 3).
+        """
         # B3-U3 (resume; harness.md section 13, wire-endpoints.md O5): reconnect replay.
         # msg.seq is the last-seen wire seq, EXCLUSIVE: the backend replays every event
         # whose seq is GREATER than msg.seq. event_store.replay is inclusive-from, so
@@ -996,10 +1233,13 @@ class HostBridge:
         # that guard now uses the public has_event_store() view. The host_server
         # wiring (B3-U1) always configures a store.
         #
-        # Replay exclusions (B3-U3 ruling + DEF-1 fix): kind "steer" (log-only;
-        # kept for the day record_steer gains a production caller) and the
-        # connection-lifecycle kinds "room_joined" / "room_left" (membership
-        # noise, not per-room state). In PRODUCTION a DM steer is persisted by
+        # Replay exclusions (B3-U3 ruling + DEF-1 fix + SU-4 / spec 4(b)): kind
+        # "steer" (log-only; kept for the day record_steer gains a production
+        # caller), the connection-lifecycle kinds "room_joined" / "room_left"
+        # (membership noise, not per-room state), and "player_joined" (durable,
+        # but the joiner's identity is re-established via auth on reconnect,
+        # not replay -- spec 4(b); roster data already reaches members via the
+        # membership_changed roster snapshot). In PRODUCTION a DM steer is persisted by
         # _on_steer via manager.add_chat as kind "chat_appended" with payload
         # {"turn_request": {"role": "dm_steer", ...}} -- record_steer has no
         # production caller, so the kind-level "steer" exclusion alone never
@@ -1019,8 +1259,8 @@ class HostBridge:
         # "dm_tool_result" from the replay UNLESS the resuming connection resolves to
         # a DM. is_dm is sourced from the Player the conn is bound to
         # (connection-registry.md 5.1 chain): room.find_player(conn.player_id) ->
-        # player.is_dm. FAIL-CLOSED (spec 4(a)): an unauthenticated conn
-        # (player_id None) or a player that does not resolve is treated as a player
+        # player.is_dm. FAIL-CLOSED (spec 4(a)): a conn whose player_id is None,
+        # or a player that does not resolve, is treated as a player
         # (is_dm False).
         #
         # Delivery: returning the list is enough -- the transport pushes handler
@@ -1039,7 +1279,7 @@ class HostBridge:
                     message=f"resume unavailable: room {room_id} has no event store"
                 )
             ]
-        excluded = {"steer", "room_joined", "room_left"}
+        excluded = {"steer", "room_joined", "room_left", "player_joined"}
         replayed: list[WireMessage] = []
         for ev in self._room_manager.replay_events(room_id, start_from_seq=msg.seq + 1):
             if ev.kind in excluded:
@@ -1049,7 +1289,23 @@ class HostBridge:
             # B4-U3 (RISK 8 ruling): DM tool results replay to DMs only.
             if not is_dm and ev.kind == "dm_tool_result":
                 continue
-            replayed.append(Event(seq=ev.seq, kind=ev.kind, payload=ev.payload))
+            if ev.kind == "room_created":
+                # OQ-2 / OQ-B3(b) strip (spec 4(b), SU-4): replay a SHALLOW COPY
+                # with the secrets popped -- "engine_config" (env-seeded config
+                # incl. the API key) and owner."token_hash". Absent-key
+                # discipline: .pop(key, None) so a payload missing either key
+                # passes through without KeyError. The STORE line is untouched:
+                # the copy is per-replay-frame and thrown away (B-I-5: replay
+                # never carries engine_config, player_joined, or any hash).
+                wire_payload = dict(ev.payload)
+                wire_payload.pop("engine_config", None)
+                owner = dict(wire_payload.get("owner") or {})
+                owner.pop("token_hash", None)
+                if owner:
+                    wire_payload["owner"] = owner
+                replayed.append(Event(seq=ev.seq, kind=ev.kind, payload=wire_payload))
+            else:
+                replayed.append(Event(seq=ev.seq, kind=ev.kind, payload=ev.payload))
         # H3 (OQ1): append the run-state snapshot AFTER the replay frames (same
         # ordering contract as join), on the handler RETURN path -- sender-only,
         # never fanned out. CLOSED rooms MAY resume (read-only ruling) and CAN

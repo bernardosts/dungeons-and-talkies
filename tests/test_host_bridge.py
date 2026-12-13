@@ -15,14 +15,25 @@ import json
 import re
 import secrets
 import uuid
+from dataclasses import dataclass
 
 import pytest
 
 from backend.engine_client import EngineError
 from backend.event_store import JsonlEventStore
 from backend.harness.cancel import ROOM_MANAGER, RunState
-from backend.host_bridge import NARRATION_HISTORY_TAIL, HostBridge
-from backend.room_session import RoomClosedError, RoomNotFoundError, RoomSessionManager
+from backend.host_bridge import (
+    NARRATION_HISTORY_TAIL,
+    HostBridge,
+    _AuthOk,
+    _seed_engine_config,
+)
+from backend.room_session import (
+    RoomClosedError,
+    RoomFullError,
+    RoomNotFoundError,
+    RoomSessionManager,
+)
 from backend.session_state import Phase
 from backend.wire.dispatch import DispatchAction, DispatchError, RouteInput, route
 from backend.wire.messages import (
@@ -159,6 +170,27 @@ def _birth(**overrides):
     }
     kwargs.update(overrides)
     return kwargs
+
+
+# GAP-2 SU-2 / RULE D3 (host-bridge.md 1.3): the exact room_created response payload
+# grammar -- composed from bridge locals; NO token_hash, NO engine_config (B-I-1).
+ROOM_CREATE_RESPONSE_KEYS = {
+    "room_id",
+    "invite_code",
+    "title",
+    "world_background",
+    "rpg_system",
+    "player_id",
+    "owner",
+    "dm_player_id",
+    "owner_token",
+}
+
+# GAP-2 SU-3 / RULE D4 (host-bridge.md 2.1): the exact room_joined response
+# payload grammar -- the issuance fields. player_token is PLAINTEXT,
+# sender-only, and appears in EXACTLY ONE frame ever (B-I-2); the store
+# payload stays {"room_id"} (never the plaintext).
+ROOM_JOIN_RESPONSE_KEYS = {"room_id", "player_id", "player_token"}
 
 
 def test_register_wires_all_control_actions() -> None:
@@ -395,7 +427,9 @@ async def test_room_create_creates_open_room() -> None:
 
 @pytest.mark.asyncio
 async def test_room_create_returns_single_event() -> None:
-    """Exactly one generic room_created event with exactly {room_id, invite_code} in the payload."""
+    """Exactly one generic room_created event with exactly the D3 grammar keys in the
+    payload (GAP-2 SU-2: {room_id, invite_code, title, world_background, rpg_system,
+    player_id, owner, dm_player_id, owner_token})."""
     bridge, registry, _ = _bridge()
     conn = registry.register("c-test")
     events = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
@@ -403,7 +437,7 @@ async def test_room_create_returns_single_event() -> None:
     event = events[0]
     assert isinstance(event, Event)
     assert event.kind == "room_created"
-    assert set(event.payload.keys()) == {"room_id", "invite_code"}
+    assert set(event.payload.keys()) == ROOM_CREATE_RESPONSE_KEYS
 
 
 @pytest.mark.asyncio
@@ -446,7 +480,10 @@ async def test_room_create_ids_unique_across_calls() -> None:
     bridge, registry, _ = _bridge()
     conn = registry.register("c-test")
     p1 = (await bridge._on_room_create(RoomCreate(name="DM"), registry, conn))[0].payload
-    p2 = (await bridge._on_room_create(RoomCreate(name="DM"), registry, conn))[0].payload
+    # SU-2 gate check: an authenticated conn cannot create again, so the second
+    # call uses a FRESH conn (two conns, two rooms).
+    conn2 = registry.register("c-test-2")
+    p2 = (await bridge._on_room_create(RoomCreate(name="DM"), registry, conn2))[0].payload
     assert p1["room_id"] != p2["room_id"]
     assert p1["invite_code"] != p2["invite_code"]
 
@@ -791,7 +828,8 @@ def test_build_event_generic_event_roundtrips_without_payload():
 @pytest.mark.asyncio
 async def test_room_join_by_invite_code_binds_and_responds() -> None:
     """room.join with an invite_code resolves the room, registers identity P1, binds the conn,
-    marks the joiner pending, and returns exactly one room_joined event carrying the room_id."""
+    marks the joiner pending, and returns exactly one room_joined event carrying the
+    D4 issuance fields (room_id + the just-minted player_id/player_token)."""
     bridge, registry, _ = _bridge()
     rid = _room()
     code = uuid.uuid4().hex[:8]
@@ -803,8 +841,9 @@ async def test_room_join_by_invite_code_binds_and_responds() -> None:
     event = result[1]
     assert isinstance(event, Event)
     assert event.kind == "room_joined"
-    assert set(event.payload.keys()) == {"room_id"}
+    assert set(event.payload.keys()) == ROOM_JOIN_RESPONSE_KEYS
     assert event.payload["room_id"] == rid
+    assert event.payload["player_id"] == conn.player_id
     assert any(c.conn_id == "c-test" for c in registry.lookup_by_room(rid))
     player = ROOM_MANAGER.get_room(rid).find_player(conn.player_id)
     assert player is not None and player.display_name == "P1" and not player.is_dm
@@ -828,8 +867,9 @@ async def test_room_join_by_explicit_room_id() -> None:
     event = result[1]
     assert isinstance(event, Event)
     assert event.kind == "room_joined"
-    assert set(event.payload.keys()) == {"room_id"}
+    assert set(event.payload.keys()) == ROOM_JOIN_RESPONSE_KEYS
     assert event.payload["room_id"] == rid
+    assert event.payload["player_id"] == conn.player_id
     assert any(c.conn_id == "c-test" for c in registry.lookup_by_room(rid))
     player = ROOM_MANAGER.get_room(rid).find_player(conn.player_id)
     assert player is not None and player.display_name == "P1" and not player.is_dm
@@ -929,6 +969,226 @@ async def test_room_join_wire_seq_equals_room_joined_store_seq(tmp_path) -> None
     joined = [e.seq for e in list(store.replay(rid)) if e.kind == "room_joined"]
     assert joined == [4, 7]
     assert second.seq == 7
+
+
+# --------------------------------------------------------------------------- #
+# GAP-2 SU-3: join handler completion (spec 2.1 deltas: gate check + RULE D4)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_room_join_player_token_exactly_once_sender_only(tmp_path, monkeypatch) -> None:
+    """B-I-2 (SU-3 / RULE D4): the plaintext player_token appears in EXACTLY
+    ONE frame ever -- the sender-only room_joined Event. The membership_changed
+    fan-out frames carry no token, and the store carries only the digest."""
+    import backend.host_bridge as hb
+
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    code = uuid.uuid4().hex[:8]
+    # Fixed birth (no token_hex involvement), then bind a creator conn so the
+    # fan-out has a second observer.
+    manager.create_room(rid, code, **_birth())
+    registry.register("c-creator")
+    assert registry.authenticate("c-creator", rid, OWNER_PLAYER_ID) is True
+    joiner = registry.register("c-joiner")
+    bridge._sink.subscribe("c-creator")
+    bridge._sink.subscribe("c-joiner")
+    plaintext = "ab" * 16  # 32 lowercase hex: the patched player token
+    orig_token_hex = hb.secrets.token_hex
+    monkeypatch.setattr(
+        hb.secrets,
+        "token_hex",
+        lambda n: plaintext if n == 16 else orig_token_hex(n),
+    )
+    result = await bridge._on_room_join(RoomJoin(name="P1", invite_code=code), registry, joiner)
+    assert len(result) == 3
+    event = result[1]
+    assert isinstance(event, Event) and event.kind == "room_joined"
+    assert set(event.payload.keys()) == ROOM_JOIN_RESPONSE_KEYS
+    assert event.payload["player_token"] == plaintext
+    assert event.payload["player_id"] == joiner.player_id
+    # Every frame the sender and the room observer can see: handler returns +
+    # sink pushes. The plaintext must occur EXACTLY once, in the room_joined
+    # Event frame.
+    observed = [frame.to_json() for frame in result]
+    observed += bridge._sink.drain("c-creator")
+    observed += bridge._sink.drain("c-joiner")
+    hits = [wire for wire in observed if plaintext in wire]
+    assert len(hits) == 1
+    assert hits[0] == event.to_json()
+    # The fan-out frames carry no token at all (not even the key).
+    fanout = [wire for wire in observed if "membership_changed" in wire]
+    assert fanout
+    for wire in fanout:
+        assert "player_token" not in wire
+    # The store never carries the plaintext (only the sha256 digest).
+    assert all(
+        plaintext not in json.dumps(ev.payload) for ev in store.replay(rid)
+    )
+
+
+@pytest.mark.asyncio
+async def test_room_join_refuses_already_authenticated_conn(tmp_path) -> None:
+    """Gate check (spec 6.1 step 5 / 6.2, SU-3): an ALREADY-authenticated conn
+    calling room.join is refused with the EXACT string "connection already
+    authenticated"; the gate fires BEFORE the room lookups -- no player is
+    minted, no log line is appended, and the binding is untouched."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    code = uuid.uuid4().hex[:8]
+    manager.create_room(rid, code, **_birth())
+    conn = registry.register("c-authed")
+    assert registry.authenticate("c-authed", rid, OWNER_PLAYER_ID) is True
+    before = len(list(store.replay(rid)))
+    events = await bridge._on_room_join(
+        RoomJoin(name="Intruder", invite_code=code), registry, conn
+    )
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert events[0].message == "connection already authenticated"
+    assert len(list(store.replay(rid))) == before
+    names = [p.display_name for p in manager.get_room(rid).players]
+    assert "Intruder" not in names
+    assert conn.player_id == OWNER_PLAYER_ID
+    assert conn.room_id == rid
+
+
+@pytest.mark.asyncio
+async def test_room_join_refusals_mutate_nothing(tmp_path) -> None:
+    """B-I-9 (SU-3): a refused join (full room / duplicate display name / closed
+    room) appends NO store event, leaves the registry unbound, and the minted
+    ids/tokens are discarded locals (the conn stays unauthenticated)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    # (a) Full room: fill to the cap, then one refused join.
+    rid_full = _room()
+    manager.create_room(rid_full, "code-full", **_birth())
+    # Fill to the cap, then one refused join. Ids start at 10 to stay clear of
+    # OWNER_PLAYER_ID (player-000000000001): a colliding player_id raises
+    # ValueError (duplicate player_id) while the room is not yet at the cap.
+    n = 10
+    while True:
+        try:
+            manager.add_player(
+                rid_full,
+                player_id=f"player-{n:012x}",
+                display_name=f"Filler{n}",
+                player_token=f"{n:032x}",
+            )
+        except RoomFullError:
+            break
+        n += 1
+    before_full = len(list(store.replay(rid_full)))
+    conn_full = registry.register("c-full")
+    events = await bridge._on_room_join(
+        RoomJoin(name="Overflow", invite_code="code-full"), registry, conn_full
+    )
+    assert len(events) == 1 and isinstance(events[0], Error)
+    assert events[0].message == f"room is full: {rid_full}"
+    assert len(list(store.replay(rid_full))) == before_full
+    assert conn_full.player_id is None and conn_full.room_id is None
+    # (b) Duplicate display name.
+    rid_dup = _room()
+    manager.create_room(rid_dup, "code-dup", **_birth())
+    manager.add_player(
+        rid_dup,
+        player_id="player-0000000000b1",
+        display_name="P1",
+        player_token="b1" * 16,
+    )
+    before_dup = len(list(store.replay(rid_dup)))
+    conn_dup = registry.register("c-dup")
+    events = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code-dup"), registry, conn_dup
+    )
+    assert len(events) == 1 and isinstance(events[0], Error)
+    assert events[0].message == "name already taken: P1"
+    assert len(list(store.replay(rid_dup))) == before_dup
+    assert conn_dup.player_id is None and conn_dup.room_id is None
+    # (c) Closed room.
+    rid_closed = _room()
+    manager.create_room(rid_closed, "code-closed", **_birth())
+    manager.close_room(rid_closed)
+    before_closed = len(list(store.replay(rid_closed)))
+    conn_closed = registry.register("c-closed")
+    events = await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code-closed"), registry, conn_closed
+    )
+    assert len(events) == 1 and isinstance(events[0], Error)
+    assert events[0].message == f"room is closed: {rid_closed}"
+    assert len(list(store.replay(rid_closed))) == before_closed
+    assert conn_closed.player_id is None and conn_closed.room_id is None
+
+
+@pytest.mark.asyncio
+async def test_room_join_membership_fanout_unconditional_two_joins(tmp_path) -> None:
+    """SU-3: EVERY accepted join fans membership_changed out room-wide -- two
+    DISTINCT joins produce TWO fan-out frames (no new_member gating), each
+    reusing its own membership_changed store seq."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    code = uuid.uuid4().hex[:8]
+    manager.create_room(rid, code, **_birth())  # seq 1: room_created
+    registry.register("c-creator")
+    assert registry.authenticate("c-creator", rid, OWNER_PLAYER_ID) is True
+    bridge._sink.subscribe("c-creator")
+    j1 = registry.register("c-j1")
+    r1 = await bridge._on_room_join(RoomJoin(name="P1", invite_code=code), registry, j1)
+    j2 = registry.register("c-j2")
+    r2 = await bridge._on_room_join(RoomJoin(name="P2", invite_code=code), registry, j2)
+    assert isinstance(r1[1], Event) and r1[1].kind == "room_joined"
+    assert isinstance(r2[1], Event) and r2[1].kind == "room_joined"
+    # Both fan-out frames reached the pre-bound observer (room-wide, the sink).
+    fanout = [json.loads(w) for w in bridge._sink.drain("c-creator")]
+    membership = [f for f in fanout if f.get("kind") == "membership_changed"]
+    assert len(membership) == 2
+    # Each fan-out reuses the DISTINCT membership_changed store seqs (join 1:
+    # player_joined 2 / membership 3 / room_joined 4; join 2: 5 / 6 / 7).
+    store_seqs = [
+        ev.seq for ev in store.replay(rid) if ev.kind == "membership_changed"
+    ]
+    assert [f["seq"] for f in membership] == store_seqs == [3, 6]
+    # Roster growth: the second fan-out carries BOTH joiners.
+    assert set(membership[0]["payload"]["roster"]) == {"dm", "P1"}
+    assert set(membership[1]["payload"]["roster"]) == {"dm", "P1", "P2"}
+
+
+@pytest.mark.asyncio
+async def test_room_join_log_line_shape(tmp_path) -> None:
+    """B-I-3 (SU-3): each join appends player_joined + membership_changed +
+    room_joined, in order, no duplicates; the full room log after create + two
+    joins is exactly [room_created, player_joined, membership_changed,
+    room_joined, player_joined, membership_changed, room_joined], and each wire
+    room_joined Event carries its own store seq."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())  # seq 1
+    j1 = registry.register("c-j1")
+    r1 = await bridge._on_room_join(RoomJoin(name="P1", invite_code="code"), registry, j1)
+    assert [ev.kind for ev in store.replay(rid)] == [
+        "room_created",
+        "player_joined",
+        "membership_changed",
+        "room_joined",
+    ]
+    assert r1[1].seq == 4
+    j2 = registry.register("c-j2")
+    r2 = await bridge._on_room_join(RoomJoin(name="P2", invite_code="code"), registry, j2)
+    assert [ev.kind for ev in store.replay(rid)] == [
+        "room_created",
+        "player_joined",
+        "membership_changed",
+        "room_joined",
+        "player_joined",
+        "membership_changed",
+        "room_joined",
+    ]
+    assert r2[1].seq == 7
 
 
 # --------------------------------------------------------------------------- #
@@ -1429,14 +1689,18 @@ async def test_player_conn_cannot_cancel_or_dm_tool_call() -> None:
 
 
 @pytest.mark.asyncio
-async def test_room_create_payload_keys_unchanged() -> None:
-    """(HB3-9 test 11) D8: the room_created payload stays exactly {room_id, invite_code}; no
-    role key is added."""
+async def test_room_create_payload_keys_d3_grammar() -> None:
+    """(HB3-9 test 11, migrated SU-2) D8 -> D3 (GAP-2 SU-2): the room_created payload
+    is exactly the D3 grammar keys (bridge-local composition); no role key is added,
+    no token_hash, no engine_config."""
     bridge, registry, _ = _bridge()
     conn = registry.register("c-creator")
     event = (await bridge._on_room_create(RoomCreate(name="DM"), registry, conn))[0]
     assert event.kind == "room_created"
-    assert set(event.payload.keys()) == {"room_id", "invite_code"}
+    assert set(event.payload.keys()) == ROOM_CREATE_RESPONSE_KEYS
+    assert "token_hash" not in event.payload
+    assert "token_hash" not in event.payload["owner"]
+    assert "engine_config" not in event.payload
 
 
 # --------------------------------------------------------------------------- #
@@ -1619,7 +1883,7 @@ async def test_room_create_with_engine_binds_world_and_persists_events(tmp_path)
     event = events[0]
     assert isinstance(event, Event)
     assert event.kind == "room_created"
-    assert set(event.payload.keys()) == {"room_id", "invite_code"}
+    assert set(event.payload.keys()) == ROOM_CREATE_RESPONSE_KEYS
     room_id = event.payload["room_id"]
     room = manager.get_room(room_id)
     assert room.phase == Phase.OPEN
@@ -1745,6 +2009,280 @@ async def test_bridge_does_not_write_event_store_directly(tmp_path) -> None:
     assert kinds == ["room_created", "world_bound"]
     rebuilt = RoomSessionManager(store)
     assert rebuilt.get_room(room_id).world_id == "world-x3"
+
+
+# --------------------------------------------------------------------------- #
+# GAP-2 SU-2: create-handler completion -- D1 seeding (_seed_engine_config),
+# D3 response grammar, the already-authenticated gate check, and the B-I-1 /
+# B-I-2 / B-I-8 / B-I-9 postures.
+# --------------------------------------------------------------------------- #
+
+
+class _CreateStub:
+    """room.create stub carrying the T-4 engine_config wire field.
+
+    The real RoomCreate carries only `name` until unit 5 lands the wire field;
+    the handler reads it via getattr(msg, "engine_config", None), so this stub
+    exercises the D1 path today."""
+
+    def __init__(self, name: str, engine_config: object) -> None:
+        self.name = name
+        self.engine_config = engine_config
+
+
+def _set_env_a(monkeypatch) -> None:
+    monkeypatch.setenv("OPENROUTER_BASE_URL", "https://env-a")
+    monkeypatch.setenv("LLM_MODEL", "model-a")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "key-a")
+
+
+def _clear_env(monkeypatch) -> None:
+    for name in ("OPENROUTER_BASE_URL", "LLM_MODEL", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_seed_engine_config_no_client_complete_env(monkeypatch) -> None:
+    """D1 merge rule, no client config: complete env -> env-seeded dict."""
+    _set_env_a(monkeypatch)
+    assert _seed_engine_config(None) == {
+        "llm": {
+            "base_url": "https://env-a",
+            "model_id": "model-a",
+            "api_token": "key-a",
+            "headers": {},
+        },
+        "system_prompt": None,
+        "tool_schema": None,
+    }
+
+
+def test_seed_engine_config_no_client_incomplete_env(monkeypatch) -> None:
+    """D1: no client config + incomplete env (missing OR empty) -> None; the room
+    is created anyway (never raises)."""
+    _set_env_a(monkeypatch)
+    monkeypatch.delenv("LLM_MODEL")
+    assert _seed_engine_config(None) is None
+    monkeypatch.setenv("LLM_MODEL", "")  # empty counts as missing (default_adapter parity)
+    assert _seed_engine_config(None) is None
+
+
+def test_seed_engine_config_client_wins_over_env(monkeypatch) -> None:
+    """D1 merge rule: client-supplied fields win; absent fields seed from env."""
+    _set_env_a(monkeypatch)
+    client = {
+        "llm": {
+            "base_url": "https://client",
+            "model_id": "model-client",
+            "api_token": "key-client",
+            "headers": {"x-test": "1"},
+        },
+        "system_prompt": "sp",
+        "tool_schema": ["t1"],
+    }
+    cfg = _seed_engine_config(client)
+    assert cfg["llm"]["base_url"] == "https://client"
+    assert cfg["llm"]["model_id"] == "model-client"
+    assert cfg["llm"]["api_token"] == "key-client"
+    assert cfg["llm"]["headers"] == {"x-test": "1"}
+    assert cfg["system_prompt"] == "sp"
+    assert cfg["tool_schema"] == ["t1"]
+
+
+def test_seed_engine_config_client_partial_env_fills(monkeypatch) -> None:
+    """D1 merge rule: a partial client config completes from the env seed."""
+    _set_env_a(monkeypatch)
+    cfg = _seed_engine_config({"llm": {"base_url": "https://client"}})
+    assert cfg["llm"]["base_url"] == "https://client"
+    assert cfg["llm"]["model_id"] == "model-a"
+    assert cfg["llm"]["api_token"] == "key-a"
+
+
+def test_seed_engine_config_client_incomplete_post_merge(monkeypatch) -> None:
+    """D1: a SUPPLIED client config incomplete post-merge raises the missing-key
+    detail (the handler maps it to "invalid engine_config: {detail}")."""
+    _clear_env(monkeypatch)
+    with pytest.raises(ValueError) as excinfo:
+        _seed_engine_config({"llm": {"base_url": "https://client"}})
+    detail = str(excinfo.value)
+    assert "llm.model_id" in detail
+    assert "llm.api_token" in detail
+
+
+def test_seed_engine_config_client_empty_value_falls_to_env(monkeypatch) -> None:
+    """An empty client value is not a usable field: it falls through to the env
+    seed (empty env value + empty client value -> missing)."""
+    _set_env_a(monkeypatch)
+    cfg = _seed_engine_config({"llm": {"base_url": ""}})
+    assert cfg["llm"]["base_url"] == "https://env-a"
+    _clear_env(monkeypatch)
+    with pytest.raises(ValueError) as excinfo:
+        _seed_engine_config({"llm": {"base_url": ""}})
+    assert "llm.base_url" in str(excinfo.value)
+
+
+def test_seed_engine_config_client_shape_errors(monkeypatch) -> None:
+    """Non-dict config / missing llm block fail loudly (manager-parity messages)."""
+    _set_env_a(monkeypatch)
+    with pytest.raises(ValueError, match="engine_config must be a dict"):
+        _seed_engine_config(["llm"])
+    with pytest.raises(ValueError, match=r"engine_config\.llm is required and must be a dict"):
+        _seed_engine_config({})
+
+
+@pytest.mark.asyncio
+async def test_room_create_refuses_already_authenticated_conn(tmp_path) -> None:
+    """Gate check (spec 6.1 step 5 / 6.2): an ALREADY-authenticated conn calling
+    room.create is refused with the EXACT string "connection already authenticated";
+    nothing is created and the conn binding is untouched (B-I-9 posture)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    conn = registry.register("c-authed")
+    assert registry.authenticate("c-authed", "room-x", OWNER_PLAYER_ID) is True
+    events = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert events[0].message == "connection already authenticated"
+    assert store.list_rooms() == []
+    assert manager._sessions == {}
+    assert conn.player_id == OWNER_PLAYER_ID
+
+
+@pytest.mark.asyncio
+async def test_room_create_response_no_token_hash_no_engine_config(tmp_path, monkeypatch) -> None:
+    """B-I-1: the create response carries NO token_hash and NO engine_config key
+    (top-level or owner block) even though the STORED room_created payload carries
+    both (env-seeded engine_config + hashed owner token)."""
+    _set_env_a(monkeypatch)
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, _manager = _bridge_with_store(store)
+    conn = registry.register("c-creator")
+    event = (await bridge._on_room_create(RoomCreate(name="DM"), registry, conn))[0]
+    assert isinstance(event, Event)
+    assert set(event.payload.keys()) == ROOM_CREATE_RESPONSE_KEYS
+    assert "engine_config" not in event.payload
+    assert "token_hash" not in event.payload
+    assert "token_hash" not in event.payload["owner"]
+    # Identity coherence per D3: player_id == owner.player_id == dm_player_id.
+    assert event.payload["player_id"] == event.payload["owner"]["player_id"]
+    assert event.payload["dm_player_id"] == event.payload["owner"]["player_id"]
+    # Contrast: the STORE payload does carry both (the wire response must not).
+    stored = next(iter(store.replay(event.payload["room_id"]))).payload
+    assert "engine_config" in stored
+    assert "token_hash" in stored["owner"]
+
+
+@pytest.mark.asyncio
+async def test_room_create_owner_token_exactly_once_sender_only(tmp_path, monkeypatch) -> None:
+    """B-I-2: the plaintext owner_token appears in EXACTLY ONE frame ever -- the
+    sender-only create response. No sink fan-out frame carries it, and the store
+    carries only the sha256 digest."""
+    import backend.host_bridge as hb
+
+    plaintext = "cd" * 16  # 32 lowercase hex: the patched owner token
+    orig_token_hex = secrets.token_hex
+    monkeypatch.setattr(
+        hb.secrets,
+        "token_hex",
+        lambda n: plaintext if n == 16 else orig_token_hex(n),
+    )
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, _manager = _bridge_with_store(store)
+    conn = registry.register("c-creator")
+    bridge._sink.subscribe("c-creator")
+    frames = await bridge._on_room_create(RoomCreate(name="DM"), registry, conn)
+    rid = frames[0].payload["room_id"]
+    # Every frame the sender can observe: handler return frames + sink pushes.
+    observed = [frame.to_json() for frame in frames] + list(bridge._sink.drain("c-creator"))
+    hits = [wire for wire in observed if plaintext in wire]
+    assert len(hits) == 1
+    assert hits[0] == frames[0].to_json()
+    assert frames[0].payload["owner_token"] == plaintext
+    # The store never carries the plaintext.
+    stored = next(iter(store.replay(rid))).payload
+    assert plaintext not in json.dumps(stored)
+
+
+@pytest.mark.asyncio
+async def test_room_created_under_env_a_keeps_config_under_env_b(tmp_path, monkeypatch) -> None:
+    """B-I-8: env is read at create only -- a room created under env-set-A keeps its
+    env-seeded engine_config after the env flips to env-set-B (the room record is
+    the only engine-config path after birth)."""
+    _set_env_a(monkeypatch)
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    conn_a = registry.register("c-a")
+    event_a = (await bridge._on_room_create(RoomCreate(name="DM"), registry, conn_a))[0]
+    rid_a = event_a.payload["room_id"]
+    # Env flips to set B between the two creates.
+    monkeypatch.setenv("OPENROUTER_BASE_URL", "https://env-b")
+    monkeypatch.setenv("LLM_MODEL", "model-b")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "key-b")
+    conn_b = registry.register("c-b")
+    event_b = (await bridge._on_room_create(RoomCreate(name="DM"), registry, conn_b))[0]
+    rid_b = event_b.payload["room_id"]
+    room_a = manager.get_room(rid_a)
+    assert room_a.engine_config is not None
+    assert room_a.engine_config.llm.base_url == "https://env-a"
+    assert room_a.engine_config.llm.model_id == "model-a"
+    assert room_a.engine_config.llm.api_token == "key-a"
+    room_b = manager.get_room(rid_b)
+    assert room_b.engine_config.llm.base_url == "https://env-b"
+    # The store payloads agree; the WIRE responses echo nothing (B-I-1).
+    stored_a = next(iter(store.replay(rid_a))).payload
+    assert stored_a["engine_config"]["llm"]["base_url"] == "https://env-a"
+    assert "engine_config" not in event_a.payload
+    assert "engine_config" not in event_b.payload
+
+
+@pytest.mark.asyncio
+async def test_room_create_client_config_wins_over_env(tmp_path, monkeypatch) -> None:
+    """D1 merge rule at the handler: a client-supplied config beats the env seed and
+    is persisted; the response still echoes nothing (B-I-1)."""
+    _set_env_a(monkeypatch)
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"world_id": "world-c1"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    conn = registry.register("c-creator")
+    msg = _CreateStub(
+        name="DM",
+        engine_config={
+            "llm": {
+                "base_url": "https://client",
+                "model_id": "model-client",
+                "api_token": "key-client",
+            }
+        },
+    )
+    event = (await bridge._on_room_create(msg, registry, conn))[0]
+    rid = event.payload["room_id"]
+    room = manager.get_room(rid)
+    assert room.engine_config.llm.base_url == "https://client"
+    assert room.engine_config.llm.model_id == "model-client"
+    assert room.engine_config.llm.api_token == "key-client"
+    assert "engine_config" not in event.payload
+
+
+@pytest.mark.asyncio
+async def test_room_create_invalid_client_config_creates_nothing(tmp_path, monkeypatch) -> None:
+    """B-I-9: a SUPPLIED client engine_config incomplete post-merge fails with
+    Error "invalid engine_config: ..." BEFORE world.create -- the engine is NEVER
+    called, no room exists, no event appended, the conn stays unauthenticated."""
+    _clear_env(monkeypatch)
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"world_id": "world-x9"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    conn = registry.register("c-creator")
+    msg = _CreateStub(name="DM", engine_config={"llm": {"base_url": "https://x"}})
+    events = await bridge._on_room_create(msg, registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert events[0].message.startswith("invalid engine_config: ")
+    assert "llm.model_id" in events[0].message
+    assert "llm.api_token" in events[0].message
+    assert engine.calls == []  # world.create NOT called (D1 ordering)
+    assert store.list_rooms() == []
+    assert manager._sessions == {}
+    assert conn.player_id is None  # conn stays unauthenticated
 
 
 # --------------------------------------------------------------------------- #
@@ -2488,13 +3026,15 @@ async def test_room_leave_closed_room_unbinds_without_room_left_event(tmp_path) 
 
 @pytest.mark.asyncio
 async def test_resume_replays_store_events_excluding_noise(tmp_path) -> None:
-    """B3-U3: resume(seq=0) replays every store event EXCEPT the excluded kinds
-    ("steer" log-only, "room_joined"/"room_left" connection-lifecycle) in store
-    order, with wire seqs exactly equal to the store seqs and payloads copied
-    verbatim. Exact numbers, not just lengths: with the sequence below the store
-    holds (1 room_created, 2 world_bound, 3 player_joined, 4 membership_changed,
-    5 room_joined, 6 chat_appended, 7 steer, 8 dm_tool_result) and the replay is
-    exactly [1, 2, 3, 4, 6, 8]."""
+    """B3-U3 + SU-4: resume(seq=0) replays every store event EXCEPT the excluded
+    kinds ("steer" log-only, "room_joined"/"room_left" connection-lifecycle,
+    "player_joined" durable-audit per spec 4(b)) in store order, with wire seqs
+    exactly equal to the store seqs; payloads are copied verbatim EXCEPT
+    room_created, which the SU-4 strip rewrites (engine_config + owner.token_hash
+    popped, spec 4(b)). Exact numbers, not just lengths: with the sequence below
+    the store holds (1 room_created, 2 world_bound, 3 player_joined,
+    4 membership_changed, 5 room_joined, 6 chat_appended, 7 steer,
+    8 dm_tool_result) and the replay is exactly [1, 2, 4, 6, 8]."""
     store = JsonlEventStore(tmp_path)
     engine = FakeEngine(result={"world_id": "world-x"})
     bridge, registry, manager = _bridge_with_store(store, engine)
@@ -2534,24 +3074,30 @@ async def test_resume_replays_store_events_excluding_noise(tmp_path) -> None:
     ]
     replayed = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
     assert all(isinstance(e, Event) for e in replayed)
+    # player_joined is durable (seq 3 in the store) but NOT replayed (SU-4
+    # exclusion set); the remainder is the full log minus the excluded kinds.
     assert [(e.seq, e.kind) for e in replayed] == [
         (1, "room_created"),
         (2, "world_bound"),
-        (3, "player_joined"),
         (4, "membership_changed"),
         (6, "chat_appended"),
         (8, "dm_tool_result"),
     ]
-    # Payloads are copied verbatim from the store records.
+    # Payloads: verbatim store copies EXCEPT room_created, which the SU-4 strip
+    # rewrites (engine_config + owner.token_hash popped; the STORE record keeps
+    # both -- replay is read-only, B-I-5).
     by_seq = {e.seq: e.payload for e in store.replay(rid)}
-    assert [e.payload for e in replayed] == [
-        by_seq[1],
-        by_seq[2],
-        by_seq[3],
-        by_seq[4],
-        by_seq[6],
-        by_seq[8],
-    ]
+    for e in replayed:
+        expected = dict(by_seq[e.seq])
+        if e.kind == "room_created":
+            expected.pop("engine_config", None)
+            owner = dict(expected.get("owner") or {})
+            owner.pop("token_hash", None)
+            if owner:
+                expected["owner"] = owner
+        assert e.payload == expected
+    # Contrast (B-I-5): the store record still carries the owner hash.
+    assert "token_hash" in by_seq[1]["owner"]
 
 
 @pytest.mark.asyncio
@@ -2613,12 +3159,12 @@ async def test_resume_dm_tool_result_replays_only_for_dm(tmp_path) -> None:
     # Player resume: everything except dm_tool_result, in store order.
     player_replay = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, player_conn)
     assert all(isinstance(e, Event) for e in player_replay)
-    # room_joined is a connection-lifecycle exclusion (B3-U3); the remainder is
-    # the full log minus dm_tool_result.
+    # room_joined (B3-U3) and player_joined (SU-4 / spec 4(b)) are
+    # connection-lifecycle exclusions; the remainder is the full log minus
+    # dm_tool_result.
     assert [e.kind for e in player_replay] == [
         "room_created",
         "world_bound",
-        "player_joined",
         "membership_changed",
     ]
     assert all(e.seq not in tool_seqs for e in player_replay)
@@ -2628,7 +3174,6 @@ async def test_resume_dm_tool_result_replays_only_for_dm(tmp_path) -> None:
     assert [e.kind for e in dm_replay] == [
         "room_created",
         "world_bound",
-        "player_joined",
         "membership_changed",
         "dm_tool_result",
     ]
@@ -2679,9 +3224,11 @@ async def test_resume_empty_room_replays_room_created(tmp_path) -> None:
     assert isinstance(events[0], Event)
     assert events[0].seq == 1
     assert events[0].kind == "room_created"
-    # The replayed room_created IS the full spec 5.2 store payload; this test creates
-    # the room via a DIRECT manager.create_room call, so the _birth() token hash is
-    # predictable (randomness guard applies to bridge-mediated tests only).
+    # The replayed room_created is the spec 5.2 store payload MINUS the SU-4
+    # strip: owner.token_hash popped (spec 4(b); B-I-5). This test creates the
+    # room via a DIRECT manager.create_room call, so the store hash IS
+    # predictable (randomness guard applies to bridge-mediated tests only) --
+    # the exact-match assert below pins that the hash is GONE from the replay.
     assert events[0].payload == {
         "room_id": rid,
         "invite_code": "code",
@@ -2691,10 +3238,56 @@ async def test_resume_empty_room_replays_room_created(tmp_path) -> None:
         "owner": {
             "player_id": OWNER_PLAYER_ID,
             "display_name": OWNER_DISPLAY_NAME,
-            "token_hash": hashlib.sha256(OWNER_TOKEN.encode()).hexdigest(),
         },
         "dm_player_id": OWNER_PLAYER_ID,
     }
+
+
+@pytest.mark.asyncio
+async def test_resume_replay_strips_engine_config_and_token_hash(tmp_path, monkeypatch) -> None:
+    """B-I-5 (SU-4 / spec 4(b)): a room created WITH an engine_config (env-seeded)
+    replays its room_created frame WITHOUT engine_config and WITHOUT
+    owner.token_hash -- while the STORE record keeps both. player_joined is
+    durable (in the log) but NEVER replays (the joiner's identity is
+    re-established via auth, not replay). Replay is READ-ONLY: the store file
+    is byte-identical before and after the replay."""
+    _set_env_a(monkeypatch)  # complete env -> create_room stores engine_config
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, _manager = _bridge_with_store(store)
+    creator = registry.register("c-creator")
+    created = (await bridge._on_room_create(RoomCreate(name="DM"), registry, creator))[0]
+    assert isinstance(created, Event)
+    rid = created.payload["room_id"]
+    # player_joined reaches the durable log via a real join.
+    joiner = registry.register("c-joiner")
+    await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code=created.payload["invite_code"], room_id=rid),
+        registry,
+        joiner,
+    )
+    # Ground truth: the STORE record carries both secrets + the player_joined line.
+    stored = next(iter(store.replay(rid))).payload
+    assert "engine_config" in stored
+    assert "token_hash" in stored["owner"]
+    assert any(e.kind == "player_joined" for e in store.replay(rid))
+    store_file = tmp_path / (rid + ".jsonl")
+    before = store_file.read_bytes()
+    replayed = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, creator)
+    assert all(isinstance(e, Event) for e in replayed)
+    kinds = [e.kind for e in replayed]
+    # player_joined: durable but ABSENT from the replay list (SU-4 exclusion).
+    assert "player_joined" not in kinds
+    # room_created replays stripped: no engine_config, no owner.token_hash; the
+    # rest of the payload survives the shallow-copy pop.
+    rc = next(e for e in replayed if e.kind == "room_created")
+    assert "engine_config" not in rc.payload
+    assert "token_hash" not in rc.payload["owner"]
+    assert rc.payload["room_id"] == rid
+    assert rc.payload["owner"]["player_id"] == created.payload["player_id"]
+    assert rc.payload["owner"]["display_name"] == "DM"
+    assert rc.payload["dm_player_id"] == created.payload["player_id"]
+    # READ-ONLY: the store file is untouched by replay (B-I-5).
+    assert store_file.read_bytes() == before
 
 
 @pytest.mark.asyncio
@@ -3398,8 +3991,9 @@ async def test_resume_replays_membership_changed_to_players(tmp_path) -> None:
     join_event = membership_events[-1]  # seq-ascending: the join's line is the latest
     assert join_event.payload == {"identity": "P1", "character_id": None}
     assert join_event.seq == manager.last_seq_for(rid, "membership_changed")
-    # The replay is seq-ascending and complete minus the KNOWN exclusions: only
-    # room_joined is filtered (resume exclusion set); membership_changed survives.
+    # The replay is seq-ascending and complete minus the KNOWN exclusions:
+    # player_joined + room_joined are filtered (resume exclusion set, SU-4);
+    # membership_changed survives.
     assert [e.kind for e in replayed] == [
         "room_created",
         "membership_changed",
@@ -3854,3 +4448,188 @@ async def test_snapshot_guard_dispatcher_without_h3_accessors_is_noop() -> None:
         assert [type(f) for f in result] == [History, Event, RoomStatus]
     finally:
         ROOM_MANAGER.close_room(rid)
+
+
+# ----------------------------------------------------------------------
+# GAP-2 SU-5: auth handler (spec 3; T-2 _AuthOk placeholder). The wire Auth
+# message class does not exist until unit 5, so these tests call
+# bridge._on_auth directly with a LOCAL stub (room_id, token).
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class _AuthStub:
+    """Local stand-in for the future wire auth message (unit 5 owns the
+    canonical class): the handler reads room_id and token ONLY."""
+
+    room_id: str
+    token: str
+
+
+@pytest.mark.asyncio
+async def test_auth_unknown_room_emits_error_conn_stays_unauthenticated(
+    tmp_path,
+) -> None:
+    """spec 3 step 2 / 6.2: unknown room_id -> the EXACT string
+    "unknown room: {room_id}"; sender-only; the conn stays unauthenticated
+    (B-I-9 posture) and nothing is mutated."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    conn = registry.register("c-auth-unknown")
+    rid = _room()
+    # The room genuinely does not exist: the Error fires on that fact.
+    assert manager.has_room(rid) is False
+    events = await bridge._on_auth(
+        _AuthStub(room_id=rid, token=OWNER_TOKEN), registry, conn
+    )
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert events[0].message == f"unknown room: {rid}"
+    assert conn.player_id is None and conn.room_id is None
+
+
+@pytest.mark.asyncio
+async def test_auth_bad_token_fails_indistinguishably(tmp_path) -> None:
+    """spec 3 step 3 / room-player.md 7.3: wrong, malformed, and empty tokens
+    all fold into the SAME generic "authentication failed" Error (deliberately
+    indistinguishable); the conn stays unauthenticated, no state changes."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    before = len(list(store.replay(rid)))
+    # Malformed / empty / well-shaped-but-unknown: one shared Error string.
+    for index, bad_token in enumerate(("not-a-token", "", "deadbeef" * 4)):
+        conn = registry.register(f"c-bad-{index}")
+        events = await bridge._on_auth(
+            _AuthStub(room_id=rid, token=bad_token), registry, conn
+        )
+        assert len(events) == 1
+        assert isinstance(events[0], Error)
+        assert events[0].message == "authentication failed"
+        assert conn.player_id is None and conn.room_id is None
+    assert len(list(store.replay(rid))) == before
+
+
+@pytest.mark.asyncio
+async def test_auth_wrong_room_token_fails_indistinguishably(tmp_path) -> None:
+    """spec 3 failure flow 5 / 6.2: a token VALID in ANOTHER room folds into
+    the same generic "authentication failed" (find_player_by_token scans the
+    target room only) -- byte-identical to the wrong-token Error; the conn
+    stays unauthenticated."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid_a = _room()
+    rid_b = _room()
+    manager.create_room(rid_a, "code-a", **_birth())
+    manager.create_room(rid_b, "code-b", **_birth())
+    foreign_token = "c1" * 16  # 32 lowercase hex, well-shaped
+    manager.add_player(
+        rid_b,
+        player_id="player-0000000000c1",
+        display_name="Foreign",
+        player_token=foreign_token,
+    )
+    conn = registry.register("c-foreign")
+    events = await bridge._on_auth(
+        _AuthStub(room_id=rid_a, token=foreign_token), registry, conn
+    )
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert events[0].message == "authentication failed"
+    assert conn.player_id is None and conn.room_id is None
+
+
+@pytest.mark.asyncio
+async def test_auth_reauth_refuses_already_authenticated_conn(tmp_path) -> None:
+    """spec 3 step 4 / failure flow 6: authenticate() is False iff the conn
+    is ALREADY authenticated -> the EXACT string "connection already
+    authenticated"; formal error, NO state change (the binding stays exactly
+    as it was; the log is untouched)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    conn = registry.register("c-twice")
+    assert registry.authenticate("c-twice", rid, OWNER_PLAYER_ID) is True
+    before = len(list(store.replay(rid)))
+    events = await bridge._on_auth(
+        _AuthStub(room_id=rid, token=OWNER_TOKEN), registry, conn
+    )
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert events[0].message == "connection already authenticated"
+    # No state change: binding untouched, log untouched.
+    assert conn.player_id == OWNER_PLAYER_ID and conn.room_id == rid
+    assert len(list(store.replay(rid))) == before
+
+
+@pytest.mark.asyncio
+async def test_auth_success_open_room_acks_auth_ok_frame(tmp_path) -> None:
+    """spec 3 step 5 / RULE D2: success on an OPEN room returns the auth_ok
+    ack carrying room_id / player_id / is_dm (the D2 shape; no secret). The
+    owner auths as is_dm True; a plain player (add_player mints is_dm False)
+    auths as is_dm False. The conn binds atomically (both fields together)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    conn = registry.register("c-dm")
+    frames = await bridge._on_auth(
+        _AuthStub(room_id=rid, token=OWNER_TOKEN), registry, conn
+    )
+    assert len(frames) == 1
+    frame = frames[0]
+    assert isinstance(frame, _AuthOk)
+    assert frame.room_id == rid
+    assert frame.player_id == OWNER_PLAYER_ID
+    assert frame.is_dm is True
+    # D2 wire shape: exact deterministic JSON envelope (messages.py framing).
+    assert json.loads(frame.to_json()) == {
+        "type": "auth_ok",
+        "room_id": rid,
+        "player_id": OWNER_PLAYER_ID,
+        "is_dm": True,
+    }
+    # The conn bound atomically (both fields together).
+    assert conn.player_id == OWNER_PLAYER_ID and conn.room_id == rid
+    # is_dm False for a plain player.
+    player_token = "e1" * 16
+    manager.add_player(
+        rid,
+        player_id="player-0000000000e1",
+        display_name="PC",
+        player_token=player_token,
+    )
+    conn2 = registry.register("c-player")
+    frames2 = await bridge._on_auth(
+        _AuthStub(room_id=rid, token=player_token), registry, conn2
+    )
+    assert len(frames2) == 1
+    assert isinstance(frames2[0], _AuthOk)
+    assert frames2[0].room_id == rid
+    assert frames2[0].player_id == "player-0000000000e1"
+    assert frames2[0].is_dm is False
+    assert conn2.player_id == "player-0000000000e1" and conn2.room_id == rid
+
+
+@pytest.mark.asyncio
+async def test_auth_success_closed_room_phase_independent(tmp_path) -> None:
+    """spec 3 / RULE D2 precondition: auth SUCCEEDS on a CLOSED room
+    (phase-independent identity, room-player.md I-6) -- required for
+    closed-room resume. Same ack shape; the conn binds."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    manager.close_room(rid)
+    conn = registry.register("c-closed-auth")
+    frames = await bridge._on_auth(
+        _AuthStub(room_id=rid, token=OWNER_TOKEN), registry, conn
+    )
+    assert len(frames) == 1
+    assert isinstance(frames[0], _AuthOk)
+    assert frames[0].room_id == rid
+    assert frames[0].player_id == OWNER_PLAYER_ID
+    assert frames[0].is_dm is True
+    assert conn.player_id == OWNER_PLAYER_ID and conn.room_id == rid
