@@ -36,7 +36,7 @@ State flows through every node. Fields are either scalars (overwritten) or colle
 | roster | list | replace | compact PC summaries (HP/status/level) |
 | encounter | Optional[dict] | overwrite | active encounter state |
 | recent_chat | list | replace | sliding window of {role, text, ts} (inert unless a node begins writing it) |
-| recent_events | list | replace | recent event-log entries (inert unless a node begins writing it) |
+| recent_events | list | replace | recent event-log entries; seeded at run start by the dispatcher from the event-log tail (DM-relevant kinds, last 20; degrades to [] on failure) - no longer inert |
 | dm_instruction | str | overwrite | DM steer folded into context (harness.md section 9) |
 | dm_decision | dict | overwrite | DM gate decision {action, approval_id, edits?} carried in State before resume; the host injects it via aupdate_state (section 7) |
 | done | bool | overwrite | loop finished |

@@ -136,8 +136,10 @@ Every turn the DM's LLM is fed:
 - Current session summary (the incremental summary flushed into the chronicle per the feed loop - data-model.md), giving a compact continuity anchor.
 
 At `run_turn`, the recent-chat window is the FLUSHED turn buffer (every buffered line of the
-round) ONLY; v1 seeds NO prior window (v1 limitation). Subsequent passes trim `recent_chat` to
-the last 10 entries (`recent_events` to the last 20).
+round) ONLY; v1 seeds NO prior window for `recent_chat` (v1 limitation). `recent_events` IS
+seeded at run start from the event-log tail (DM-relevant kinds, last 20; degrades to [] on
+failure). Subsequent passes trim `recent_chat` to the last 10 entries and `recent_events` to
+the last 20 in assemble_context (the seed mirrors this trim).
 
 Cancel rollback (scoped to gated state): a CANCEL during a turn rolls back every GATED state change
 the LLM attempted (held in interrupt, so never committed); notify-tier changes already committed by
