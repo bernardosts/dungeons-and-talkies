@@ -30,7 +30,7 @@ Design phase complete. The engine (MCP server) and the backend DoD (state machin
 
 The GAP-2 IMPLEMENTATION units 1-6 are ALL DONE and merged to `master`: (1) Room + Player, (2) Connection/Registry, (3) bridge handlers, (4) dispatch/reaper, (5) wire contract truth-up, (6) the richer CLI frontend (reconnect/resume/auth + steer + dm_tool_call + approval; single-client/single-room only). The richer CLI is the shipped frontend for v1. Out of its slice (still deferred): join/multi-client demos, `edit` approval decisions, full history rendering, token disk persistence.
 
-The next work surface is a STAKEHOLDER DECISION over the queued fragility gaps: gap 1 (live-LLM gate proof), gap 3 (single-room documentation), gap 4 (recent_events population). Current tip, per-unit history, test baseline, and push state live in `CONTINUATION_PROMPT.md`.
+The next work surface is a STAKEHOLDER DECISION over the queued fragility gaps: gap 1 (live-LLM gate proof), gap 3 (single-room documentation). Gap 4 (recent_events population) is IMPLEMENTED on branch `feature/gap-4-recent-events` (`c82891d`) and CLOSED once merged to `master`. Test baseline is now **890 passed** (888 -> 890). Current tip, per-unit history, test baseline, and push state live in `CONTINUATION_PROMPT.md`.
 
 ## Character Encoding
 

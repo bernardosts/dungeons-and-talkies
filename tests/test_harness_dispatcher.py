@@ -26,6 +26,7 @@ import logging
 import os
 import tempfile
 import uuid
+from types import SimpleNamespace
 from typing import Any
 
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -1466,3 +1467,73 @@ def test_h3_held_approvals_for_unknown_room_is_empty():
     no-op for the common case)."""
     disp = HarnessDispatcher(None, FakeAdapter(content="x"), FakeTiers(), None, ROOM_MANAGER)
     assert disp.held_approvals_for("room-never-run") == []
+
+
+# --------------------------------------------------------------------------- #
+# Gap 4: recent_events seed in _fresh_state (event-log tail -> DM-relevant
+# entries, mapped to {seq, kind, payload}, capped at the last 20; never crashes).
+# --------------------------------------------------------------------------- #
+
+
+def test_fresh_state_seeds_recent_events_from_event_log_tail(monkeypatch) -> None:
+    """(Gap 4) _fresh_state seeds recent_events from the event-log tail: only
+    DM-relevant kinds survive (an irrelevant room_closed entry is dropped),
+    entries map to plain {seq, kind, payload} dicts, and the result is capped
+    at the LAST 20 entries (mirrors the assemble_context [-20:] trim)."""
+    room_id = "room-recent-events"
+    _active_room(room_id)
+    try:
+        # 22 relevant events (kinds drawn from the DM-relevant set) plus 3
+        # irrelevant room_closed entries: the filter must drop the irrelevant
+        # ones and the [-20:] cap must trim 22 relevant entries down to 20.
+        relevant_kinds = sorted(HarnessDispatcher._RECENT_EVENT_KINDS)
+        events: list[Any] = []
+        for i in range(1, 23):
+            events.append(
+                SimpleNamespace(
+                    seq=i, ts="", room_id=room_id,
+                    kind=relevant_kinds[i % len(relevant_kinds)], payload={"i": i},
+                )
+            )
+        for j, seq in enumerate((100, 101, 102), start=1):
+            events.append(
+                SimpleNamespace(seq=seq, ts="", room_id=room_id, kind="room_closed", payload={"j": j})
+            )
+        monkeypatch.setattr(ROOM_MANAGER, "replay_events", lambda _rid: list(events))
+
+        disp = HarnessDispatcher(None, FakeAdapter(content="x"), FakeTiers(), None, ROOM_MANAGER)
+        seeded = disp._fresh_state(room_id)["recent_events"]
+
+        # Only DM-relevant kinds survive; the room_closed entries are dropped.
+        assert all(e["kind"] in HarnessDispatcher._RECENT_EVENT_KINDS for e in seeded)
+        assert all(e["kind"] != "room_closed" for e in seeded)
+        # Capped at the LAST 20 relevant entries (seqs 3..22 of the 22 relevant).
+        assert len(seeded) == 20
+        assert [e["seq"] for e in seeded] == list(range(3, 23))
+        # Plain dicts with exactly {seq, kind, payload}; payload mapped verbatim.
+        assert all(set(e) == {"seq", "kind", "payload"} for e in seeded)
+        assert all(e["payload"] == {"i": e["seq"]} for e in seeded)
+    finally:
+        ROOM_MANAGER.close_room(room_id)
+
+
+def test_fresh_state_recent_events_seed_degrades_to_empty(monkeypatch) -> None:
+    """(Gap 4) The seed never crashes the run: a storeless replay ([]) and a
+    raising replay both degrade to an empty recent_events seed."""
+    room_id = "room-recent-events-degrade"
+    _active_room(room_id)
+    try:
+        disp = HarnessDispatcher(None, FakeAdapter(content="x"), FakeTiers(), None, ROOM_MANAGER)
+
+        # Storeless manager: replay_events returns [] -> the seed is [].
+        monkeypatch.setattr(ROOM_MANAGER, "replay_events", lambda _rid: [])
+        assert disp._fresh_state(room_id)["recent_events"] == []
+
+        # Raising replay: the exception is swallowed and the seed degrades to [].
+        def _boom(_rid: str) -> list[Any]:
+            raise RuntimeError("event store exploded")
+
+        monkeypatch.setattr(ROOM_MANAGER, "replay_events", _boom)
+        assert disp._fresh_state(room_id)["recent_events"] == []
+    finally:
+        ROOM_MANAGER.close_room(room_id)

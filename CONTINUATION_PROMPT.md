@@ -101,7 +101,9 @@ The gap-2 **implementation units** via the localdev pipeline (`.pi/skills/locald
 5. **Wire contract truth-up** -- `docs/mvp/frontend-api.md` rides this unit per the frozen-contract rule (host-bridge.md section 8 lists the deltas).
 6. **Frontend** -- the frontend slice against the updated contract.
 
-## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. GAP-2 IMPLEMENTATION units 1-6 are also DONE and merged to `master` (unit 1 Room+Player tip `d60e176`; unit 2 Connection/Registry `fd7ab79`; unit 3 bridge handlers `da9d2e5`; unit 4 dispatch/reaper `dba31dd`; unit 5 wire contract truth-up tip `49c6234`; unit 6 richer CLI tip `e51a96d` -- see the Next Session Focus below). Master tip is `e51a96d`, test baseline **888 passed**. Master is 29 commits ahead of `origin/master` (`c6b43ae`) -- NOT pushed (push is a stakeholder decision). See the per-milestone sections below for details.
+## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. GAP-2 IMPLEMENTATION units 1-6 are also DONE and merged to `master` (unit 1 Room+Player tip `d60e176`; unit 2 Connection/Registry `fd7ab79`; unit 3 bridge handlers `da9d2e5`; unit 4 dispatch/reaper `dba31dd`; unit 5 wire contract truth-up tip `49c6234`; unit 6 richer CLI tip `e51a96d` -- see the Next Session Focus below). Master tip is `4dea58f`,
+in sync with `origin/master`; test baseline **890 passed** on branch `feature/gap-4-recent-events`
+(888 -> 890; gap 4 recent_events implemented on the branch, pending merge). See the per-milestone sections below for details.
 
 The engine (MCP server) is complete (see above). The backend has been built from
 scratch in ordered Units, all merged to `master`:
@@ -764,10 +766,12 @@ above) and the **gap-2 IMPLEMENTATION phase is COMPLETE** (units 1-6 all merged)
 **STAKEHOLDER DECISION; do NOT invent one.** GAP-2 implementation units 1-6 are ALL DONE and
 merged (1 Room+Player `d60e176`, 2 Connection/Registry `fd7ab79`, 3 bridge handlers `da9d2e5`,
 4 dispatch/reaper `dba31dd`, 5 wire contract truth-up `49c6234`, 6 richer CLI `e51a96d`). Test
-baseline: **888 passed**. `master` tip `e51a96d`, ahead of `origin/master` (`c6b43ae`) by 29
-commits (not pushed -- push is a stakeholder decision). The still-QUEUED fragility gaps waiting
-on that stakeholder call: gap 1 (live-LLM gate proof), gap 3 (single-room documentation), gap 4
-(recent_events population).
+baseline: **890 passed** (888 -> 890 on the gap-4 branch). Handoff tip: branch
+`feature/gap-4-recent-events` at `4ed24eb` (2 commits on top of `master` `4dea58f`: `c82891d`
+feat + `4ed24eb` docs truth-up), pending merge decision; `master` is in sync with
+`origin/master` (`4dea58f`). Gap 4 (recent_events population) is IMPLEMENTED on the branch --
+CLOSED once merged. The still-QUEUED fragility gaps waiting
+on that stakeholder call: gap 1 (live-LLM gate proof), gap 3 (single-room documentation).
 
 **Unit 5 DONE (merged `49c6234`, 8 commits SU-A..SU-F):** the ratified POST-400 for unknown
 X-Conn-Id, the `frontend-api.md` limitation-10 truth-up, and the CLI approval-test compatibility
@@ -813,15 +817,20 @@ sharp distinction, NOT a yes/no. Record it so the next session does not blur the
    serves exactly one room, no parallel requests. Fine for a CLI demo, a hard constraint for any
    multi-user frontend. CLOSE: document the single-room limitation (and revisit the concurrency
    guard / multi-room only when scaling demands it).
-4. **`recent_events` seeded empty and never populated (doc debt, OPEN, QUEUED AFTER gap-2 units).**
-   Context assembly trims it but never fills it, so the DM's event memory is effectively hollow
-   today. Not a wire-contract problem, but a "does the DM actually behave well" problem a frontend
-   will expose. CLOSE: populate `recent_events` in the event store path (or strike it from the
-   context assembly if it is dead).
+4. **`recent_events` seeded empty and never populated (doc debt, IMPLEMENTED ON BRANCH --
+   CLOSED once merged).** Context assembly trims it but never fills it, so the DM's event memory
+   is effectively hollow today. Not a wire-contract problem, but a "does the DM actually behave
+   well" problem a frontend will expose. IMPLEMENTED on branch `feature/gap-4-recent-events`
+   (`c82891d` feat + `4ed24eb` docs truth-up), pending merge decision: the dispatcher `_fresh_state`
+   seeds `recent_events` from the `replay_events` tail -- DM-relevant kinds only (dm_tool_result,
+   narration, chat_appended, phase_transition, turn_complete), capped at the last 20 to mirror the
+   assemble_context trim; the seed never crashes (any failure degrades to the previous empty
+   list). Suite 888 -> 890.
 
 **Ordering rationale:** gap 2 (R2 reconnect) IS the gap-2 unit sequence and it is now CLOSED
 (units 1-6 all merged). The remaining fragility gaps (gap 1 live-LLM gate proof, gap 3 single-room
-documentation, gap 4 recent_events) stay QUEUED pending a stakeholder decision.
+documentation) stay QUEUED pending a stakeholder decision; gap 4 (recent_events) is IMPLEMENTED
+on branch `feature/gap-4-recent-events` (`c82891d`), pending merge -- CLOSED once merged.
 
 **FRONTEND SLICE-2** (the richer CLI with steer/resume) WAS gap-2 unit 6 -- DONE and merged
 (`e51a96d`). Out of the slice (still deferred): join/multi-client demos, `edit` approval decisions,
@@ -1119,19 +1128,22 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `e51a96d` (feat(cli): wire REPL to dispatcher +
-  auto-reconnect + replay drain; GAP-2 unit 6 SU-5) on `master`. Recent chain:
-  `ba1e794`/`6f14c17`/`f462131`/`eb3ab0f`/`1842fd8`/`ec11734`/`e51a96d` (unit 6 SU-1..SU-5),
+- Latest commit at time of handoff: `4ed24eb` (docs(mvp): truth-up recent_events specs after the
+  seed change) on branch `feature/gap-4-recent-events`, on top of `c82891d` (feat(harness): seed
+  recent_events from the event-log tail in _fresh_state -- the gap-4 implementation); `master`
+  tip `4dea58f`. Recent chain:
+  `4ed24eb`/`c82891d` (gap 4), `ba1e794`/`6f14c17`/`f462131`/`eb3ab0f`/`1842fd8`/`ec11734`/`e51a96d` (unit 6 SU-1..SU-5),
   plus spec promotion `39258dc` and artifact refresh `a3f6f46`, prior: `4dc87b0`/`fd71e04`/`5dd97ae`/
   `bc8029b`/`1026cfe`/`a0a6d21`/`7ef744c`/`49c6234` (unit 5 SU-A..SU-F).
-  Test baseline: **888 passed**. `master` is AHEAD of `origin/master` (`c6b43ae`) by 29 commits
-  (not pushed; push is a stakeholder decision; repo is PUBLIC at
-github.com/bernardosts/dungeons-and-talkies). Working tree clean except this
-  CONTINUATION_PROMPT.md update.
+  Test baseline: **890 passed** (888 -> 890 on the gap-4 branch). `master` is IN SYNC with
+  `origin/master` (`4dea58f`); the branch is 2 commits ahead of `master`, pending merge decision
+  (repo is PUBLIC at
+github.com/bernardosts/dungeons-and-talkies). Working tree clean except the
+  AGENTS.md + CONTINUATION_PROMPT.md handoff updates.
 - Doc/code contradictions from the README review: FIXED by the docs truth-up arc
   (`a9d893c` + `bf46530` + `676028b`) -- the preserve-on-cancel falsehood is purged from
   `harness.md`, `request-lifecycle.md`, and `cancel-flow.md`; redrive/reconciliation claims
   struck as v1 limitations. Remaining doc debt (later units): `cancel-flow.md` section 7
   pseudocode diverges from shipped `handle_cancel`; `recent_events` seeded empty and never
-  populated; harness.md "Cold start" first bullet frame list incomplete (omits sender-only
+  populated (FIXED on branch `feature/gap-4-recent-events`, `c82891d`); harness.md "Cold start" first bullet frame list incomplete (omits sender-only
   RoomStatus on join + join/resume snapshot).
