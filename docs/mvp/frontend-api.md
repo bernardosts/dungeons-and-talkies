@@ -116,7 +116,7 @@ the room receives it.
 | `name` | string | yes (the owner's display name) |
 | `title` | string | yes (the room title) |
 | `world_background` | string | no |
-| `rpg_system` | string | no |
+| `rpg_system` | string | no (optional; a value outside the {"dnd"} whitelist is rejected bridge-side with `invalid rpg_system: ...` and nothing is created) |
 | `engine_config` | object | no (optional engine-seeding config; a malformed shape is rejected bridge-side with `invalid engine_config: ...` and nothing is created) |
 
 ```json
@@ -136,7 +136,8 @@ The `invite_code` and the `owner_token` in that payload are issued exactly once 
 (the token re-proves your DM identity on reconnect, section 2.3).
 
 Errors: `error` "invalid engine_config: ..." (malformed client config; nothing is created),
-"world.create failed: ..." (engine failure; nothing is created), or
+"invalid rpg_system: 'pbta' not in ['dnd']" (rpg_system outside the {"dnd"} whitelist; nothing
+is created), "world.create failed: ..." (engine failure; nothing is created), or
 "world.create returned no usable world_id".
 
 ### 3.2 `room.join` -- join a room by invite code
@@ -558,7 +559,8 @@ Live-only, no seq. Scope varies by path:
   "run_turn requires no open gate", "approval requires an open gate", "authentication required"),
   auth failures ("authentication failed", "connection already authenticated", "unknown room:
   {room_id}", "connection bound to a different room"), handler errors (unknown room, room
-  closed/busy, engine failures, "invalid engine_config: {detail}"), join rejections ("room is
+  closed/busy, engine failures, "invalid engine_config: {detail}", "invalid rpg_system:
+  {value!r} not in {sorted(RPG_SYSTEMS)}"), join rejections ("room is
   full: {room_id}", "name already taken: {display_name}"), the idle-cancel ack ("no active
   turn: ..."), unknown-type rejections ("unknown message type: ...").
 - Room-wide: the turn-failure companion -- exactly ONE per failed run, immediately after that

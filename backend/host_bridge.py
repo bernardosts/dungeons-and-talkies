@@ -58,7 +58,7 @@ from backend.room_session import (
     RoomNotFoundError,
     RoomSessionManager,
 )
-from backend.session_state import Phase
+from backend.session_state import RPG_SYSTEMS, Phase
 from backend.wire.dispatch import DispatchAction
 from backend.wire.messages import (
     AuthOk,
@@ -530,6 +530,8 @@ class HostBridge:
         # HERE, before anything else. Exact string per 6.2.
         if conn.player_id is not None:
             return [Error(message="connection already authenticated")]
+        if msg.rpg_system is not None and msg.rpg_system not in RPG_SYSTEMS:
+            return [Error(message=f"invalid rpg_system: {msg.rpg_system!r} not in {sorted(RPG_SYSTEMS)}")]
         # RULE D1 (spec 1.2): seed + validate engine_config at the wire boundary, BEFORE the
         # world.create block below (failure flow 1: a config shape error never orphans an
         # engine world). T-4: engine_config is a live 8.1 RoomCreate field (optional);

@@ -482,6 +482,7 @@ pattern). Exact strings are the contract:
 | join: closed room | Error | room is closed: {room_id} | EXISTING (:480), unchanged |
 | any DM-gated action, non-DM player | Error | only the DM may ... (5 existing strings) | EXISTING vocabulary (dispatch.py:155,163,171,177,183), new role source |
 | malformed token | folds into "authentication failed" | (indistinguishable by design) | room-player.md 7.3 |
+| create: rpg_system outside {"dnd"} whitelist | Error (sender-only) | invalid rpg_system: {value!r} not in {sorted(RPG_SYSTEMS)} | NEW; create-path only (wire-input boundary, before any side effect) |
 
 RULE: the create response engine_config validation failure uses
 "invalid engine_config: {detail}" (D1) -- new, create-path only.

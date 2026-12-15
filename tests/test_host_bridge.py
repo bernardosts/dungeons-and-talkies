@@ -2385,6 +2385,27 @@ async def test_room_create_invalid_client_config_creates_nothing(tmp_path, monke
     assert conn.player_id is None  # conn stays unauthenticated
 
 
+@pytest.mark.asyncio
+async def test_room_create_invalid_rpg_system_creates_nothing(tmp_path, monkeypatch) -> None:
+    """Wire-boundary validation (room-player.md 3.3): rpg_system outside the
+    whitelist fails with Error "invalid rpg_system: ..." BEFORE world.create --
+    the engine is NEVER called, no room exists, no event appended."""
+    _clear_env(monkeypatch)
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"world_id": "world-x9"})
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    conn = registry.register("c-creator")
+    msg = RoomCreate(name="X", rpg_system="pbta")
+    events = await bridge._on_room_create(msg, registry, conn)
+    assert len(events) == 1
+    assert isinstance(events[0], Error)
+    assert events[0].message == "invalid rpg_system: 'pbta' not in ['dnd']"
+    assert engine.calls == []  # world.create NOT called (wire-boundary ordering)
+    assert store.list_rooms() == []
+    assert manager._sessions == {}
+    assert conn.player_id is None  # conn stays unauthenticated
+
+
 # --------------------------------------------------------------------------- #
 # SESSION_START handler (U7): D2 response contract, D5 idempotency, the
 # per-room lock, the engine session.create failure taxonomy (identical to
