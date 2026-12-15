@@ -707,3 +707,11 @@ join frame order from section 3.2.
     on the stream. `POST /inbound` answers `200` except for the HTTP-level exceptions: a missing
     `X-Conn-Id` header is a 400, an UNKNOWN `X-Conn-Id` is also a 400 (no record is created --
     records are born ONLY by `GET /sse/{conn_id}`), and a second concurrent stream is a 409.
+10. **Single room, single client, no parallel requests (v1).** v1 serves exactly one room and
+    one client connection at a time (a controlled test setting; the v1 CLI demo is single-client).
+    Parallel requests and multi-room are OUT of scope -- revisit the concurrency guard /
+    multi-room only when scaling demands it. Guards in code: one concurrent SSE stream per
+    conn_id, HTTP 409 (section 2.2; `backend/host_server.py`); per-room single-flight -- a
+    `run_turn` while a turn runs is QUEUED (`harness_state(queued)`, 4.4), never parallel
+    (`backend/room_lock.py`, `backend/harness/dispatcher.py`); one conn binds to one room -- a
+    `resume` against a different room is an `error` frame (4.6; `backend/wire/dispatch.py`).

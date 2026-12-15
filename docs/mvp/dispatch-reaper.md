@@ -125,10 +125,11 @@ whether the DM is connected.
 - docs/mvp/frontend-api.md:647-648 -- limitation 6 "Decline-blindness": a declined gate
   (steer / cancel / reaper) leaves NO durable event; `pending_approval` and `gate_resolved`
   are live-only.
-- docs/mvp/frontend-api.md limitation 10 (:650 region) -- "POST /inbound always answers 200
-  (only a missing X-Conn-Id header is a 400, and a second concurrent stream a 409)". NOTE:
-  this sentence becomes incomplete once unknown conn_id also 400s (section A.2.1) --
-  wire-unit doc debt.
+- docs/mvp/frontend-api.md limitation 9 (:706 region) -- "POST /inbound answers 200 except
+  for the HTTP-level exceptions: a missing X-Conn-Id header is a 400, an UNKNOWN X-Conn-Id is
+  also a 400 (no record is created -- records are born ONLY by GET /sse/{conn_id}), and a
+  second concurrent stream is a 409". NOTE: the unknown-conn_id 400 (section A.2.1) is now
+  covered above -- wire-unit doc debt CLOSED.
 
 ### 0.6 Registry facts (connection-registry.md, re-confirmed against backend/wire/session_registry.py)
 
@@ -495,7 +496,7 @@ Deltas this decision DOES require (small; Part A already carries the bulk):
   constant (e.g. REAPER_TIMEOUT_SECONDS = 30.0) in the same change that touches the
   dispatcher, so the spec figure (frontend-api.md, harness.md) and the code share one
   source. Value stays 30.0. Not a behavior change.
-- D-2: documentation accuracy: frontend-api.md limitation 10 must be amended when the
+- D-2: documentation accuracy: frontend-api.md limitation 9 must be amended when the
   unknown-conn_id 400 lands (wire unit); the UX line in 2.2 must reach the frontend unit.
 
 ### 2.5 Scoped design option D1 -- persist gate outcomes (OPTION, DEFERRED)
@@ -652,9 +653,10 @@ FF-9  room.close repeat by DM after first close:
   * registry.register(conn_id) plain form + atomic authenticate per
     connection-registry.md (dispatch consumes conn.player_id/room_id fields only; no other
     registry API change reaches dispatch.py);
-  * inbound 400 vocabulary: this unit REUSES the :200 string; the wire unit must update
-    frontend-api.md limitation 10 (currently says "only ... a 400 for missing header and a
-    409") to cover unknown conn_id;
+  * inbound 400 vocabulary: this unit REUSES the :200 string; the wire unit updated
+    frontend-api.md limitation 9 (currently says "a 400 for missing header, an UNKNOWN
+    X-Conn-Id also a 400, and a 409 for a second concurrent stream") to cover unknown
+    conn_id;
   * ratification of the OQ-R1 resume-mismatch string before docs freeze (DONE -- ratified).
 - FRONTEND UNIT assumes:
   * the verbatim UX line in 2.2 (auto-decline at 30 s; no durable declined event;
