@@ -101,9 +101,10 @@ The gap-2 **implementation units** via the localdev pipeline (`.pi/skills/locald
 5. **Wire contract truth-up** -- `docs/mvp/frontend-api.md` rides this unit per the frozen-contract rule (host-bridge.md section 8 lists the deltas).
 6. **Frontend** -- the frontend slice against the updated contract.
 
-## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. GAP-2 IMPLEMENTATION units 1-6 are also DONE and merged to `master` (unit 1 Room+Player tip `d60e176`; unit 2 Connection/Registry `fd7ab79`; unit 3 bridge handlers `da9d2e5`; unit 4 dispatch/reaper `dba31dd`; unit 5 wire contract truth-up tip `49c6234`; unit 6 richer CLI tip `e51a96d` -- see the Next Session Focus below). Master tip is `17f0745`
-(7 commits ahead of `origin/master` `4dea58f`, not pushed); test baseline **890 passed**. Handoff branch
-`feature/gap-1-live-proof-record` sits at `master` tip (gap-1 closure record). See the per-milestone sections below for details.
+## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. GAP-2 IMPLEMENTATION units 1-6 are also DONE and merged to `master` (unit 1 Room+Player tip `d60e176`; unit 2 Connection/Registry `fd7ab79`; unit 3 bridge handlers `da9d2e5`; unit 4 dispatch/reaper `dba31dd`; unit 5 wire contract truth-up tip `49c6234`; unit 6 richer CLI tip `e51a96d` -- see the Next Session Focus below).
+Master tip: the push-state housekeeping merge, on top of `c9a8292` (gap-1 closure
+record); in sync with `origin/master` -- pushed 2026-12-15; test baseline **890 passed**.
+Working tree: clean. See the per-milestone sections below for details.
 
 The engine (MCP server) is complete (see above). The backend has been built from
 scratch in ordered Units, all merged to `master`:
@@ -774,8 +775,9 @@ the harness is throwaway and never enters the repo. Gap 3 (single-room documenta
 unit sequence (units 1-6 all merged). GAP-2 implementation units 1-6 are ALL DONE and merged
 (1 Room+Player `d60e176`, 2 Connection/Registry `fd7ab79`, 3 bridge handlers `da9d2e5`,
 4 dispatch/reaper `dba31dd`, 5 wire contract truth-up `49c6234`, 6 richer CLI `e51a96d`). Test
-baseline: **890 passed** (888 -> 890). Handoff tip: branch `feature/gap-1-live-proof-record` at
-`master` tip `17f0745`; `master` is 7 commits ahead of `origin/master` (`4dea58f`), not pushed.
+baseline: **890 passed** (888 -> 890). Handoff tip: `master` at the push-state housekeeping
+merge, on top of `c9a8292` (gap-1 record merged); in sync with `origin/master` -- pushed
+2026-12-15.
 
 **Unit 5 DONE (merged `49c6234`, 8 commits SU-A..SU-F):** the ratified POST-400 for unknown
 X-Conn-Id, the `frontend-api.md` limitation-10 truth-up, and the CLI approval-test compatibility
@@ -1139,18 +1141,22 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: the gap-1 closure record (docs: record gap-1 live proof,
-  verdict PASS 2026-12-14) on `feature/gap-1-live-proof-record`, at `master` tip `17f0745`.
+- Latest commit at time of handoff: the push-state housekeeping (docs: sync handoff
+  push-state claims) on `master`, on top of `c9a8292` (Merge gap-1: record the live
+  approval-gate proof (PASS)) and `679dd1d` (docs: record gap-1 live proof (verdict PASS
+  2026-12-14)).
   Recent chain:
-  `17f0745`/`604d424`/`038ede9` (gap 3), `79dc105`/`8316832`/`4ed24eb`/`c82891d` (gap 4),
-  `ba1e794`/`6f14c17`/`f462131`/`eb3ab0f`/`1842fd8`/`ec11734`/`e51a96d` (unit 6 SU-1..SU-5),
-  plus spec promotion `39258dc` and artifact refresh `a3f6f46`, prior: `4dc87b0`/`fd71e04`/`5dd97ae`/
-  `bc8029b`/`1026cfe`/`a0a6d21`/`7ef744c`/`49c6234` (unit 5 SU-A..SU-F).
-  Test baseline: **890 passed** (888 -> 890). `master` is 7 commits ahead of
-  `origin/master` (`4dea58f`), not pushed; the record branch is 1 commit ahead of `master`,
-  pending merge (repo is PUBLIC at
-github.com/bernardosts/dungeons-and-talkies). Working tree: the AGENTS.md +
-  CONTINUATION_PROMPT.md handoff updates only.
+  housekeeping + `c9a8292`/`679dd1d` (gap 1), `17f0745`/`604d424`/`038ede9` (gap 3), `79dc105`/`8316832`/
+  `4ed24eb`/`c82891d` (gap 4), `ba1e794`/`6f14c17`/`f462131`/`eb3ab0f`/`1842fd8`/`ec11734`/
+  `e51a96d` (unit 6 SU-1..SU-5), plus spec promotion `39258dc` and artifact refresh
+  `a3f6f46`, prior: `4dc87b0`/`fd71e04`/`5dd97ae`/`bc8029b`/`1026cfe`/`a0a6d21`/
+  `7ef744c`/`49c6234` (unit 5 SU-A..SU-F).
+  Test baseline: **890 passed** (888 -> 890). `master` is in sync with `origin/master` --
+  pushed 2026-12-15 (repo is PUBLIC at
+  github.com/bernardosts/dungeons-and-talkies). The gap-1/3/4 handoff branches were deleted
+  after merge; two pre-existing unmerged local branches remain (`feature/harness-doc-fixes`
+  -- 1 commit; `feature/u4-3-checkpoint-store` -- 3 commits) -- outside the gap arc;
+  disposition is a stakeholder call. Working tree: clean.
 - Doc/code contradictions from the README review: FIXED by the docs truth-up arc
   (`a9d893c` + `bf46530` + `676028b`) -- the preserve-on-cancel falsehood is purged from
   `harness.md`, `request-lifecycle.md`, and `cancel-flow.md`; redrive/reconciliation claims
