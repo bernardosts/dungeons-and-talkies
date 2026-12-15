@@ -41,10 +41,10 @@ judge the unit against the spec.
 
 ## Status
 
-- Master tip: the handoff housekeeping commit (this record, CONTINUATION_PROMPT.md compacted
-  from ~1180 lines to a handoff artifact), on top of `fec4da9`, `2fbfb26` and `69458aa`.
-  Test baseline: **891 passed**. `master` is 4 commits ahead of `origin/master` (NOT pushed;
-  repo is PUBLIC at github.com/bernardosts/dungeons-and-talkies). Working tree: clean.
+- Master tip: the push-state sync commit (this record), on top of `14195cd` (AGENTS.md
+  pointer fix) and `51a538a` (handoff housekeeping). Test baseline: **891 passed**.
+  `master` is in sync with `origin/master` -- pushed 2026-12-15 (repo is PUBLIC at
+  github.com/bernardosts/dungeons-and-talkies). Working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS).
 - Single immediate next action: **NONE** -- pick an item from the TODO below.
@@ -122,7 +122,7 @@ judge the unit against the spec.
 - B3 note: `last_seq_for` in store mode replays the room log per call (O(n) + file re-read);
   fine for MVP, revisit if history grows.
 
-## Last task (post-handoff cleanup session, 2026-12-16)
+## Last task (post-handoff cleanup session, 2026-12-15)
 
 Concise record of the three commits at the tip; nothing else happened in this session.
 
