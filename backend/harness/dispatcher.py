@@ -413,6 +413,26 @@ class HarnessDispatcher:
                 )
                 self._run_state[room_id] = RunState.IDLE
 
+    # DM-relevant event kinds for the recent_events seed (grounded in the
+    # record_event/_append_event call sites of room_session.py and host_bridge.py).
+    _RECENT_EVENT_KINDS = frozenset(
+        {"dm_tool_result", "narration", "chat_appended", "phase_transition", "turn_complete"}
+    )
+
+    def _recent_events_seed(self, room_id: str) -> list[dict[str, object]]:
+        """Seed recent_events from the event-log tail (last 20 DM-relevant entries).
+        Mirrors the assemble_context trim. Never crash: degrades to [].
+        """
+        try:
+            events = self._manager.replay_events(room_id)
+            return [
+                {"seq": ev.seq, "kind": ev.kind, "payload": ev.payload}
+                for ev in events
+                if ev.kind in self._RECENT_EVENT_KINDS
+            ][-20:]
+        except Exception:  # noqa: BLE001, S110  # seed must never crash the run
+            return []
+
     def _fresh_state(self, room_id: str) -> dict[str, object]:
         """Seed one turn's initial graph state from the room machine + flushed round lines."""
         session = self._manager.get_room(room_id)
@@ -436,7 +456,7 @@ class HarnessDispatcher:
             "roster": [],
             "encounter": None,
             "recent_chat": self._manager.flush_buffer(room_id),
-            "recent_events": [],
+            "recent_events": self._recent_events_seed(room_id),
             "dm_instruction": pending_steer if pending_steer is not None else "",
             "dm_decision": None,
             "done": False,
