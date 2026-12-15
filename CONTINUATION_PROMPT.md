@@ -102,8 +102,9 @@ The gap-2 **implementation units** via the localdev pipeline (`.pi/skills/locald
 6. **Frontend** -- the frontend slice against the updated contract.
 
 ## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. GAP-2 IMPLEMENTATION units 1-6 are also DONE and merged to `master` (unit 1 Room+Player tip `d60e176`; unit 2 Connection/Registry `fd7ab79`; unit 3 bridge handlers `da9d2e5`; unit 4 dispatch/reaper `dba31dd`; unit 5 wire contract truth-up tip `49c6234`; unit 6 richer CLI tip `e51a96d` -- see the Next Session Focus below).
-Master tip: the push-state housekeeping merge, on top of `c9a8292` (gap-1 closure
-record); in sync with `origin/master` -- pushed 2026-12-15; test baseline **890 passed**.
+Master tip: the post-handoff cleanup record (this commit), on top of `2fbfb26` (docs: strike
+stale encounter claims) and `69458aa` (fix: rpg_system whitelist at the bridge wire-input
+boundary); 3 commits ahead of `origin/master` (not pushed); test baseline **891 passed**.
 Working tree: clean. See the per-milestone sections below for details.
 
 The engine (MCP server) is complete (see above). The backend has been built from
@@ -246,6 +247,16 @@ scratch in ordered Units, all merged to `master`:
   The defect was worse than registered: every prod RUN_TURN hard-crashed with `RoomNotFoundError`.
 
 ## What Was Done in Recent Sessions (historical record)
+
+Post-handoff cleanup (2026-12-16): `69458aa` fixed the rpg_system wire gap (bridge-side
+whitelist check in `_on_room_create` BEFORE world.create, formal sender-only Error, frozen
+string ratified in host-bridge.md 6.2 + frontend-api.md same unit -- D1 precedent; review
+BLOCK on doc ratification -> fixed -> re-review PASS; suite 890 -> 891). `2fbfb26` struck the
+adjacent stale encounter claims (prompt-strategy.md:18/:29, host-design.md:167; review BLOCK
+on the :18 placeholder-list contradiction -> fixed -> re-review PASS). NB-2 verified ALREADY
+DONE by `a9d893c`/`f774e22`. Still open, all needing stakeholder input: R-4 (needs spec
+ratification), R-6 (wire-contract decision), `scope.md:76` encounter claim (owner call),
+stale branches `feature/harness-doc-fixes` / `feature/u4-3-checkpoint-store` (disposition call).
 
 The docs truth-up arc and FRONTEND SLICE-1 were completed via the full loop
 (brief -> implement -> independent adversarial review -> coordinator re-verify -> commit -> merge):
@@ -556,8 +567,8 @@ Follow-up debt (recorded, NOT done in unit 5):
   of unit 5; its spec home in `docs/mvp/dispatch-reaper.md` must be ratified first.
 - **R-6**: RoomCreate `title` required-enforcement DEFERRED (optional with name-fallback per
   SU-D2); the CLI `/room <name>` title/name semantics are deferred with it.
-- Pre-existing `rpg_system` whitelist gap in wire validation (observed during SU-D2 review;
-  out of unit-5 scope).
+- ~~Pre-existing `rpg_system` whitelist gap~~ FIXED `69458aa` (bridge-side whitelist check in
+  `_on_room_create` BEFORE world.create; frozen error string ratified same-unit).
 
 ### GAP-2 unit 6 (richer CLI) -- DONE (merged e51a96d)
 
@@ -619,7 +630,7 @@ Carried from earlier units (still open, detailed in their sections above):
   in `docs/mvp/dispatch-reaper.md` must be ratified first.
 - **R-6**: RoomCreate `title` required-enforcement DEFERRED; CLI `/room <name>` title/name
   semantics deferred with it.
-- Pre-existing `rpg_system` whitelist gap in wire validation.
+- ~~Pre-existing `rpg_system` whitelist gap~~ FIXED `69458aa`.
 
 ### Delegation lessons (updated, IMPORTANT for continuity)
 - The 4B model (`Spark-X2.6-4B-GGUF-cuda-local`) on this local backend is SLOW and thrash-prone
@@ -775,9 +786,9 @@ the harness is throwaway and never enters the repo. Gap 3 (single-room documenta
 unit sequence (units 1-6 all merged). GAP-2 implementation units 1-6 are ALL DONE and merged
 (1 Room+Player `d60e176`, 2 Connection/Registry `fd7ab79`, 3 bridge handlers `da9d2e5`,
 4 dispatch/reaper `dba31dd`, 5 wire contract truth-up `49c6234`, 6 richer CLI `e51a96d`). Test
-baseline: **890 passed** (888 -> 890). Handoff tip: `master` at the push-state housekeeping
-merge, on top of `c9a8292` (gap-1 record merged); in sync with `origin/master` -- pushed
-2026-12-15.
+baseline: **891 passed** (890 -> 891). Handoff tip: `master` at the post-handoff cleanup
+record, on top of `2fbfb26` (stale encounter claims struck) and `69458aa` (rpg_system
+whitelist fix); 3 commits ahead of `origin/master` (not pushed).
 
 **Unit 5 DONE (merged `49c6234`, 8 commits SU-A..SU-F):** the ratified POST-400 for unknown
 X-Conn-Id, the `frontend-api.md` limitation-10 truth-up, and the CLI approval-test compatibility
@@ -792,8 +803,8 @@ so the ratified 400 and the CLI gate test coexist. See the "GAP-2 unit 5" record
   implementing.
 - **R-6**: RoomCreate `title` required-enforcement was DEFERRED (the wire class is optional with
   a name-fallback per SU-D2); the CLI `/room <name>` title/name semantics are deferred with it.
-- Pre-existing `rpg_system` whitelist gap in wire validation (observed during SU-D2 review;
-  out of unit-5 scope).
+- ~~Pre-existing `rpg_system` whitelist gap~~ FIXED `69458aa` (bridge-side check before any
+  side effect; review BLOCK on doc ratification -> fixed -> re-review PASS).
 
 ### "Ready for a frontend" -- the honest distinction (settled 2026-07-30)
 
@@ -1106,8 +1117,10 @@ dead `backend/wire/seq.py` `EventSequence` (`2fabda2`); unregistered-action sile
 (`7ff026b`); NEW-4 `approval_id` reuse (`bc87d63`).
 
 OPEN:
-- NB-2: stale "refresh roster/encounter" claims -- request-lifecycle.md:380/:441/:518,
-  system-overview.md:59 (encounter is NOT in the LLM context in V1 since S3+S4).
+- ~~NB-2: stale "refresh roster/encounter" claims~~ ALREADY FIXED by `a9d893c`/`f774e22`
+  (verified 2026-12-16: all four cited sites correct in current docs; the carry list was
+  stale). The two ADJACENT stale claims found while verifying (prompt-strategy.md:18/:29,
+  host-design.md:167) were fixed in `2fbfb26`.
 - Triage item 6: deferred `character.sheet` frame + player sheet-EDIT path (frontend slice;
   frozen contract recorded in harness.md).
 - Triage item 16: DEF-6 error capture unproven against a live provider 400 (unit-tested only).
@@ -1121,9 +1134,10 @@ OPEN:
 - S1 review flags; U3 `_DEPS` last-build-wins; U5 cap-pre-escape + build_wire_map collision
   ValueError crashes the node (not an error record).
 - harness.md:36 `world.create` reconciliation.
-- NEW reviewer note: harness.md "Cold start" first bullet (~:265) frame list is incomplete --
-  omits the sender-only `RoomStatus` on join and the join/resume snapshot. Follow-up doc unit
-  candidate.
+- ~~NEW reviewer note: harness.md "Cold start" first bullet frame list incomplete~~ RESOLVED
+  (verified 2026-12-16: the sender-only `RoomStatus` IS in the frame list at harness.md:272
+  via `a9d893c`; the join/resume snapshot is the fourth bullet at :275 via `f774e22`). No
+  follow-up unit needed.
 
 Carried flags (post-sweep): the full state is in the carry-list section above. HB3-1 / OBS-3 /
 dead replay.py / seq.py / unregistered-action skips / session_start registry are DONE. Still
@@ -1141,18 +1155,18 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: the push-state housekeeping (docs: sync handoff
-  push-state claims) on `master`, on top of `c9a8292` (Merge gap-1: record the live
-  approval-gate proof (PASS)) and `679dd1d` (docs: record gap-1 live proof (verdict PASS
-  2026-12-14)).
+- Latest commit at time of handoff: the post-handoff cleanup record (this commit), on top
+  of `2fbfb26` (docs: strike stale encounter claims from prompt-strategy and host-design)
+  and `69458aa` (fix: enforce the rpg_system whitelist at the bridge wire-input boundary).
   Recent chain:
-  housekeeping + `c9a8292`/`679dd1d` (gap 1), `17f0745`/`604d424`/`038ede9` (gap 3), `79dc105`/`8316832`/
+  `2fbfb26` (encounter truth-up) + `69458aa` (rpg_system fix), housekeeping +
+  `c9a8292`/`679dd1d` (gap 1), `17f0745`/`604d424`/`038ede9` (gap 3), `79dc105`/`8316832`/
   `4ed24eb`/`c82891d` (gap 4), `ba1e794`/`6f14c17`/`f462131`/`eb3ab0f`/`1842fd8`/`ec11734`/
   `e51a96d` (unit 6 SU-1..SU-5), plus spec promotion `39258dc` and artifact refresh
   `a3f6f46`, prior: `4dc87b0`/`fd71e04`/`5dd97ae`/`bc8029b`/`1026cfe`/`a0a6d21`/
   `7ef744c`/`49c6234` (unit 5 SU-A..SU-F).
-  Test baseline: **890 passed** (888 -> 890). `master` is in sync with `origin/master` --
-  pushed 2026-12-15 (repo is PUBLIC at
+  Test baseline: **891 passed** (890 -> 891). `master` is 3 commits ahead of `origin/master`
+  (not pushed; repo is PUBLIC at
   github.com/bernardosts/dungeons-and-talkies). The gap-1/3/4 handoff branches were deleted
   after merge; two pre-existing unmerged local branches remain (`feature/harness-doc-fixes`
   -- 1 commit; `feature/u4-3-checkpoint-store` -- 3 commits) -- outside the gap arc;
@@ -1162,5 +1176,5 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
   `harness.md`, `request-lifecycle.md`, and `cancel-flow.md`; redrive/reconciliation claims
   struck as v1 limitations. Remaining doc debt (later units): `cancel-flow.md` section 7
   pseudocode diverges from shipped `handle_cancel`; `recent_events` seeded empty and never
-  populated (FIXED, merged `79dc105`, `c82891d`); harness.md "Cold start" first bullet frame list incomplete (omits sender-only
-  RoomStatus on join + join/resume snapshot).
+  populated (FIXED, merged `79dc105`, `c82891d`); harness.md "Cold start" first bullet frame list incomplete (FIXED -- verified `a9d893c` +
+  `f774e22` already cover both the sender-only RoomStatus and the join/resume snapshot).
