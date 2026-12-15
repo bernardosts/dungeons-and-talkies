@@ -164,8 +164,7 @@ Seeds a complete LangGraph State from the room machine + the flushed buffer:
   adjudicated in context - there is no single turn_actor).
 - dm_instruction: steer text, if this turn is a context steer.
 - error: {} (cleared at run start).
-All other State fields start empty; roster/encounter/objective/context are filled by
-assemble_context.
+All other State fields start empty; roster/objective/context are filled by assemble_context; the encounter field stays at its seeded None in V1 (no encounter seam; documented limitation).
 
 fresh_state is re-seeded from the last stable state each turn. The thread_id in config is
 UNIQUE per turn (f"room-{room_id}-turn-{seq}") so checkpoints never collide across turns and
