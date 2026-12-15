@@ -37,8 +37,8 @@ Frontend (chat app) -> Backend (room/session state machine + harness) -> MCP Ser
 - **Frontend was DEFERRED until the backend DoD was achieved -- NOW UNLOCKED.** The backend DoD is
   achieved (B1-B7 + integration pass + wire-freeze sweep merged), FRONTEND SLICE-1 (the CLI dumb
   pipe) is DONE, and the GAP-2 IMPLEMENTATION phase (units 1-6: DM reconnect/resume backend units +
-  the unit-6 richer CLI) is DONE and merged. The next work surface is a STAKEHOLDER DECISION on the
-  queued fragility gaps; see "Next Session Focus" below.
+  the unit-6 richer CLI) is DONE and merged. All four fragility gaps are CLOSED (gap 1 proven
+  live 2026-12-14); see "Next Session Focus" below for the next work surface.
 - **Consequence:** the wire contract must be FROZEN before more than one frontend is built, or every
   frontend breaks on every wire change. Per-frontend UX (approval as inline buttons in Telegram,
   DM-steer as a DM-only channel) is frontend adaptation, NOT backend work.
@@ -101,9 +101,9 @@ The gap-2 **implementation units** via the localdev pipeline (`.pi/skills/locald
 5. **Wire contract truth-up** -- `docs/mvp/frontend-api.md` rides this unit per the frozen-contract rule (host-bridge.md section 8 lists the deltas).
 6. **Frontend** -- the frontend slice against the updated contract.
 
-## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. GAP-2 IMPLEMENTATION units 1-6 are also DONE and merged to `master` (unit 1 Room+Player tip `d60e176`; unit 2 Connection/Registry `fd7ab79`; unit 3 bridge handlers `da9d2e5`; unit 4 dispatch/reaper `dba31dd`; unit 5 wire contract truth-up tip `49c6234`; unit 6 richer CLI tip `e51a96d` -- see the Next Session Focus below). Master tip is `79dc105`
-(4 commits ahead of `origin/master` `4dea58f`, not pushed); test baseline **890 passed** on branch
-`feature/gap-3-single-room-docs` (docs-only, pending merge). See the per-milestone sections below for details.
+## Status: engine, wire layer, harness, host/dispatcher, HB2/HB3, B1-B7, the integration pass, the wire-freeze sweep, the docs truth-up arc (a9d893c / bf46530 / 676028b), FRONTEND SLICE-1 U1 (CLI wire client, bf67376), U2 (CLI session lifecycle driver, caf053f), U3 (CLI approval gate, 8996987), U4 (CLI REPL, 9ad2db9), and the GAP-2 design phase (specs promoted `74be93d` + governance fixes `b798579`) are DONE and merged. GAP-2 IMPLEMENTATION units 1-6 are also DONE and merged to `master` (unit 1 Room+Player tip `d60e176`; unit 2 Connection/Registry `fd7ab79`; unit 3 bridge handlers `da9d2e5`; unit 4 dispatch/reaper `dba31dd`; unit 5 wire contract truth-up tip `49c6234`; unit 6 richer CLI tip `e51a96d` -- see the Next Session Focus below). Master tip is `17f0745`
+(7 commits ahead of `origin/master` `4dea58f`, not pushed); test baseline **890 passed**. Handoff branch
+`feature/gap-1-live-proof-record` sits at `master` tip (gap-1 closure record). See the per-milestone sections below for details.
 
 The engine (MCP server) is complete (see above). The backend has been built from
 scratch in ordered Units, all merged to `master`:
@@ -762,15 +762,20 @@ wire-freeze sweep all merged). FRONTEND SLICE-1 is COMPLETE (U1 `bf67376`, U2 `c
 DESIGN PHASE IS CLOSED: the four target-state specs live in `docs/mvp/` (see the GAP-2 section
 above) and the **gap-2 IMPLEMENTATION phase is COMPLETE** (units 1-6 all merged).
 
-**THE SINGLE IMMEDIATE NEXT ACTION for a fresh session:** NONE -- the next work surface is a
-**STAKEHOLDER DECISION; do NOT invent one.** GAP-2 implementation units 1-6 are ALL DONE and
-merged (1 Room+Player `d60e176`, 2 Connection/Registry `fd7ab79`, 3 bridge handlers `da9d2e5`,
+**THE SINGLE IMMEDIATE NEXT ACTION for a fresh session:** NONE -- all four fragility gaps are
+CLOSED; no queued stakeholder decision remains. Gap 1 (live-LLM gate proof) was PROVEN LIVE on
+2026-12-14: a throwaway harness drove the real DM loop against model Swift-Qwen4-35B-A3B-Basalt
+at `http://localhost:8080/v1`; the gate fired on `character.create` (+6.00s), inline approve
+resolved it (`gate_resolved` +6.06s), a second gate on `character.update` (+13.86s) approved
+inline, terminal `harness_state=complete` at +15.52s -- verdict PASS. A companion run exercised
+the 30 s reaper auto-decline on an abandoned gate (terminal `reaped`). Evidence under /tmp;
+the harness is throwaway and never enters the repo. Gap 3 (single-room documentation) merged to
+`master` (`17f0745`); gap 4 (recent_events) merged to `master` (`79dc105`); gap 2 was the GAP-2
+unit sequence (units 1-6 all merged). GAP-2 implementation units 1-6 are ALL DONE and merged
+(1 Room+Player `d60e176`, 2 Connection/Registry `fd7ab79`, 3 bridge handlers `da9d2e5`,
 4 dispatch/reaper `dba31dd`, 5 wire contract truth-up `49c6234`, 6 richer CLI `e51a96d`). Test
-baseline: **890 passed** (888 -> 890). Handoff tip: branch
-`feature/gap-3-single-room-docs` based on `master` `79dc105`, pending merge; `master` is 4
-commits ahead of `origin/master` (`4dea58f`), not pushed. Gap 3 (single-room documentation) is
-IMPLEMENTED on the branch -- CLOSED once merged. The still-QUEUED fragility gap waiting on that
-stakeholder call: gap 1 (live-LLM gate proof).
+baseline: **890 passed** (888 -> 890). Handoff tip: branch `feature/gap-1-live-proof-record` at
+`master` tip `17f0745`; `master` is 7 commits ahead of `origin/master` (`4dea58f`), not pushed.
 
 **Unit 5 DONE (merged `49c6234`, 8 commits SU-A..SU-F):** the ratified POST-400 for unknown
 X-Conn-Id, the `frontend-api.md` limitation-10 truth-up, and the CLI approval-test compatibility
@@ -800,40 +805,43 @@ sharp distinction, NOT a yes/no. Record it so the next session does not blur the
 - **Ready to SERVE a real, resilient frontend:** NOT YET. Four fragility gaps separate "contract
   is frozen enough to start a frontend" from "backend can actually carry a production frontend".
 
-**The four fragility gaps -- the next session's mandated work list** (in priority order):
+**The four fragility gaps -- ALL CLOSED (gap 1 proven live 2026-12-14); kept as the record** (in original priority order):
 
-1. **No live-LLM gate proof (R3, OPEN).** The approval gate flow was proven only against a scripted
-   fake-adapter seam (R1 resolved). Nobody has watched a real DM loop trigger a gate and resolve it.
-   A frontend built against this is building on a contract that has never met a real LLM. CLOSE:
-   an ops-mode run with live LLM credentials proving the real DM loop end-to-end through a gate.
+1. **No live-LLM gate proof (R3, CLOSED -- proven live 2026-12-14).** The approval gate flow was
+   proven only against a scripted fake-adapter seam (R1 resolved). CLOSED: a throwaway harness ran
+   the real DM loop end-to-end against model Swift-Qwen4-35B-A3B-Basalt at
+   `http://localhost:8080/v1` -- gate fired on `character.create` (+6.00s), inline approve resolved
+   it (`gate_resolved` +6.06s), second gate on `character.update` (+13.86s) approved inline,
+   terminal `harness_state=complete` at +15.52s; verdict PASS. A companion run exercised the 30 s
+   reaper auto-decline on an abandoned gate. Evidence under /tmp; harness throwaway, never enters
+   the repo.
 2. **DM reconnect / resume / replay (R2 fragility, CLOSED -- implementation units 1-6 DONE).
    The stakeholder ruled to build a PROPER DM reconnect/resume mechanism ("design this right, no
    matter the cost") over the cheap "new room on drop" policy. The DESIGN was CLOSED and promoted
    to the four specs in `docs/mvp/` (room-player, connection-registry, host-bridge, dispatch-reaper).
    CLOSED: implementation units 1-6 are DONE and merged (Room+Player, Connection/Registry, bridge
    handlers, dispatch/reaper, wire truth-up, richer CLI frontend).
-3. **Single room, single controlled test setting (v1 constraint, IMPLEMENTED ON BRANCH --
-   CLOSED once merged).** v1 serves exactly one room, no parallel requests. Fine for a CLI demo,
-   a hard constraint for any multi-user frontend. Approach on branch
-   `feature/gap-3-single-room-docs` (docs-only): limitation 10 in `docs/mvp/frontend-api.md`
+3. **Single room, single controlled test setting (v1 constraint, CLOSED -- merged `17f0745`).**
+   v1 serves exactly one room, no parallel requests. Fine for a CLI demo, a hard constraint for
+   any multi-user frontend. Approach (`feature/gap-3-single-room-docs`, docs-only): limitation 10
+   in `docs/mvp/frontend-api.md`
    (single room, single client, no parallel requests) + dangling "limitation 10" refs in
    `docs/mvp/dispatch-reaper.md` renumbered to 9, quotes corrected. Revisit the concurrency
    guard / multi-room only when scaling demands it.
-4. **`recent_events` seeded empty and never populated (doc debt, IMPLEMENTED ON BRANCH --
-   CLOSED once merged).** Context assembly trims it but never fills it, so the DM's event memory
-   is effectively hollow today. Not a wire-contract problem, but a "does the DM actually behave
-   well" problem a frontend will expose. IMPLEMENTED on branch `feature/gap-4-recent-events`
-   (`c82891d` feat + `4ed24eb` docs truth-up), pending merge decision: the dispatcher `_fresh_state`
+4. **`recent_events` seeded empty and never populated (doc debt, CLOSED -- merged `79dc105`).**
+   Context assembly trims it but never fills it, so the DM's event memory is effectively hollow
+   today. Not a wire-contract problem, but a "does the DM actually behave well" problem a frontend
+   will expose. IMPLEMENTED (`c82891d` feat + `4ed24eb` docs truth-up, merged `79dc105`): the
+   dispatcher `_fresh_state`
    seeds `recent_events` from the `replay_events` tail -- DM-relevant kinds only (dm_tool_result,
    narration, chat_appended, phase_transition, turn_complete), capped at the last 20 to mirror the
    assemble_context trim; the seed never crashes (any failure degrades to the previous empty
    list). Suite 888 -> 890.
 
-**Ordering rationale:** gap 2 (R2 reconnect) IS the gap-2 unit sequence and it is now CLOSED
-(units 1-6 all merged). Gap 3 (single-room documentation) is IMPLEMENTED on branch
-`feature/gap-3-single-room-docs` -- CLOSED once merged. The remaining fragility gap (gap 1
-live-LLM gate proof) stays QUEUED pending a stakeholder decision; gap 4 (recent_events) is
-IMPLEMENTED on branch `feature/gap-4-recent-events` (`c82891d`), pending merge -- CLOSED once merged.
+**Ordering rationale:** gap 2 (R2 reconnect) IS the gap-2 unit sequence and it is CLOSED
+(units 1-6 all merged). Gap 3 (single-room documentation) is CLOSED -- merged `17f0745`. Gap 1
+(live-LLM gate proof) is CLOSED -- proven live 2026-12-14, verdict PASS (item 1). Gap 4
+(recent_events) is CLOSED -- merged `79dc105` (`c82891d`). No fragility gap remains QUEUED.
 
 **FRONTEND SLICE-2** (the richer CLI with steer/resume) WAS gap-2 unit 6 -- DONE and merged
 (`e51a96d`). Out of the slice (still deferred): join/multi-client demos, `edit` approval decisions,
@@ -1131,22 +1139,22 @@ review against the harness/engine docs, never the author's tests) -> commit (Eng
 - Commit messages in English or Portuguese (infer from context). Focus on WHAT and WHY, not HOW.
 - Co-author trailer: `Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)`. DO NOT use `--trailer` (broken in this env -- it yields an empty `coauthor:` placeholder). Embed the line in the commit body with a final `-m`, and commit non-interactively: `git commit -m "subject" -m "body" -m "Co-authored-by: pi ($PI_PROVIDER/$PI_MODEL)" </dev/null`. Kill any lingering `vim` (`pkill -9 -f vim`) before retrying an edit.
 - Read environment variables `PI_PROVIDER` and `PI_MODEL` for the current provider/model.
-- Latest commit at time of handoff: `038ede9` (docs(mvp): document the v1 single-room
-  constraint (gap 3)) on `feature/gap-3-single-room-docs`, on top of `master` tip `79dc105`.
+- Latest commit at time of handoff: the gap-1 closure record (docs: record gap-1 live proof,
+  verdict PASS 2026-12-14) on `feature/gap-1-live-proof-record`, at `master` tip `17f0745`.
   Recent chain:
-  `4ed24eb`/`c82891d` (gap 4), `ba1e794`/`6f14c17`/`f462131`/`eb3ab0f`/`1842fd8`/`ec11734`/`e51a96d` (unit 6 SU-1..SU-5),
+  `17f0745`/`604d424`/`038ede9` (gap 3), `79dc105`/`8316832`/`4ed24eb`/`c82891d` (gap 4),
+  `ba1e794`/`6f14c17`/`f462131`/`eb3ab0f`/`1842fd8`/`ec11734`/`e51a96d` (unit 6 SU-1..SU-5),
   plus spec promotion `39258dc` and artifact refresh `a3f6f46`, prior: `4dc87b0`/`fd71e04`/`5dd97ae`/
   `bc8029b`/`1026cfe`/`a0a6d21`/`7ef744c`/`49c6234` (unit 5 SU-A..SU-F).
-  Test baseline: **890 passed** (888 -> 890). `master` is 4 commits ahead of
-  `origin/master` (`4dea58f`), not pushed; the branch is 1 commit ahead of `master`, pending
-  merge
-  (repo is PUBLIC at
-github.com/bernardosts/dungeons-and-talkies). Working tree: the gap-3 docs edits + the
-  AGENTS.md + CONTINUATION_PROMPT.md handoff updates (uncommitted).
+  Test baseline: **890 passed** (888 -> 890). `master` is 7 commits ahead of
+  `origin/master` (`4dea58f`), not pushed; the record branch is 1 commit ahead of `master`,
+  pending merge (repo is PUBLIC at
+github.com/bernardosts/dungeons-and-talkies). Working tree: the AGENTS.md +
+  CONTINUATION_PROMPT.md handoff updates only.
 - Doc/code contradictions from the README review: FIXED by the docs truth-up arc
   (`a9d893c` + `bf46530` + `676028b`) -- the preserve-on-cancel falsehood is purged from
   `harness.md`, `request-lifecycle.md`, and `cancel-flow.md`; redrive/reconciliation claims
   struck as v1 limitations. Remaining doc debt (later units): `cancel-flow.md` section 7
   pseudocode diverges from shipped `handle_cancel`; `recent_events` seeded empty and never
-  populated (FIXED on branch `feature/gap-4-recent-events`, `c82891d`); harness.md "Cold start" first bullet frame list incomplete (omits sender-only
+  populated (FIXED, merged `79dc105`, `c82891d`); harness.md "Cold start" first bullet frame list incomplete (omits sender-only
   RoomStatus on join + join/resume snapshot).
