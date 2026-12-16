@@ -131,7 +131,7 @@ between turns.
 Every turn the DM's LLM is fed:
 - Current objective.
 - Roster HP/status summary (all PCs), refreshed from the engine this turn via character.list.
-- Encounter: NOT in context in V1 -- the graph has no encounter seam (the engine's encounter.get needs an encounter_id the graph does not have), so the context carries the seeded (empty) encounter value. Documented v1 limitation.
+- Encounter: the active encounter state, refreshed from the engine each turn via the typed active_encounter seam (EngineClient.active_encounter resolves the session's current_encounter_id internally); null when no encounter is active (the seeded value is kept if the engine call fails).
 - Recent events and a recent-chat window (never raw full history - avoid context overflow and cost).
 - Current session summary (the incremental summary flushed into the chronicle per the feed loop - data-model.md), giving a compact continuity anchor.
 

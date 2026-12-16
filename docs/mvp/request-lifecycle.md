@@ -296,7 +296,7 @@ flushed lines are the round's input.
     error          = {} (cleared at run start)
 
 All other State fields start empty. roster/objective/context/etc. are filled by
-assemble_context; encounter is NOT filled in V1 (no encounter seam; it stays at its seeded None). State is a transient per-run cache (section 2). The flushed buffer is the
+assemble_context; encounter starts at its seeded None and is refreshed by assemble_context via the active_encounter seam (null when no encounter is active). State is a transient per-run cache (section 2). The flushed buffer is the
 whole round; the LLM adjudicates every buffered line together.
 
 Cancel rollback (gated-only): a CANCEL aborts the turn and rolls back every GATED state change
@@ -380,8 +380,8 @@ The DM sees the round resolve progressively across passes, which matters for a 3
 round with many actions. See section 11.
 
 Per-node responsibilities are as in langgraph-design.md section 4:
-- assemble_context: refresh the roster from the ENGINE (character.list); encounter is NOT
-  refreshed in V1 (no encounter seam -- documented limitation), trim windows, build context.
+- assemble_context: refresh the roster from the ENGINE (character.list) and the active
+  encounter via the active_encounter seam (null when none), trim windows, build context.
   Idempotent; runs before every LLM call.
 - llm_node: call the LLM adapter with system prompt + context + tool schema; normalize
   into last_response ({narration, tools}); set response_tools; append narration; set
@@ -418,10 +418,11 @@ Engine limitations the harness must handle (engine contract synthesis section 7)
 
 - current_encounter_id is never cleared by the engine (set on encounter.create/encounter.update,
   never on completion/abortion; no tool resets it). session.get still returns this stale field.
-  V1: the harness does NOT track the active encounter at all -- the graph has no encounter seam
-  (encounter.get needs an encounter_id the graph does not have), encounter is NOT in the LLM
-  context, and the State `encounter` field stays at its seeded None (documented V1 limitation, see
-  turn_graph.assemble_context).
+  The harness tracks the active encounter through the typed active_encounter seam
+  (EngineClient.active_encounter resolves current_encounter_id internally and returns None when
+  the encounter is absent or not active), so the stale pointer never leaks a finished encounter
+  into context; the State `encounter` field falls back to its seeded None when no encounter is
+  active (see turn_graph.assemble_context).
 - dice.roll is stateless (no session arg, no event). Rolls cannot be reconstructed from
   the event log; the harness keeps its own roll ledger if it needs continuity.
 - No item model. Item findings flow through character.update(equipment=[...]). The harness
@@ -441,7 +442,7 @@ assemble_context builds the context fed to the LLM (harness.md section 7):
 
 - Current objective (from prior narration / DM steer).
 - Roster Hp/status summary (all PCs), refreshed from the engine this turn.
-- Encounter: NOT in the context in V1 (no encounter seam; the seeded value stays). Documented v1 limitation.
+- Encounter: the active encounter state (null when none is active), refreshed from the engine via the active_encounter seam.
 - Recent events (event-log tail) and a recent-chat window - BOTH trimmed to fixed window
   bounds (recent_chat, recent_events). Never raw full history.
 - Current session summary (the incremental summary flushed into the chronicle), for a
@@ -520,7 +521,7 @@ run_turn: DM triggers.
 2. intake_run_turn: buffer has 2 lines. Backend flushes both into recent_chat and clears
    the buffer. dispatcher acquires the lock; "DM is thinking" set.
 3. fresh_state: recent_chat = the 2 flushed lines. phase = ACTIVE.
-4. assemble_context: roster refreshed from engine (character.list); encounter not in context (V1 limitation); context built (both actions).
+4. assemble_context: roster refreshed from engine (character.list); active encounter refreshed via active_encounter seam (null when none); context built (both actions).
 5. llm_node: LLM returns narration ("Kaelen hurls a ball of flame") + tools
    [{dice.roll {2d6, label:"fireball damage"}, character.update {Kaelen: hp_current down}}].
 6. should_continue: response_tools non-empty -> execute_tools.

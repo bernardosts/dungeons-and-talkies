@@ -15,7 +15,7 @@ The harness is a thin loop; the system prompt carries most of the model-discipli
 ## 3. Prompt-as-data design
 
 - Prompts are template files on disk, loaded at startup and selected by config `harness.prompt.approach`.
-- Templates use placeholders for dynamic context: world, session objective, roster HP/status, recent events. Encounter is NOT part of the injected context in V1 (no encounter seam; documented limitation).
+- Templates use placeholders for dynamic context: world, session objective, roster HP/status, recent events, active encounter. The Encounter slot is live (fed from EngineClient.active_encounter; null when none is active).
 - Selecting an approach = choosing which template file is active. No code change.
 - Templates are rendered with Jinja2 (already in the stack) using a context object built each turn by the `assemble_context` node.
 - **Hot-reload**: watch the templates directory and re-render on change so strategy tests apply without restart. This honors "test approaches without reload." Default to enabled for v1. **Version pin:** each run loads and pins one template (by version/filename) at run start; hot-reload re-renders only for subsequent runs, so a mid-run template change does not silently affect in-flight turns (m12).
@@ -26,7 +26,7 @@ The harness is a thin loop; the system prompt carries most of the model-discipli
 Every approach prompt follows this skeleton:
 
 1. **Role** - You are the game's RULES ENGINE, not the Dungeon Master. You implement the RPG system rules (the "universe laws"). Given the players' stated actions, you adjudicate what happens in CONSEQUENCE per the rules - rolls, damage, success/fail, and the mechanical outcome. You NARRATE THOSE CONSEQUENCES. You do NOT narrate the scene, set the atmosphere, or pace the story - that is the DM's job. The DM narrates the scene; you adjudicate the consequences of the players' actions (harness.md section 6, section 1).
-2. **Context** (injected) - current objective, roster HP/status, recent events, and the tool list with when-to-use hints (see tool-contract.md). Encounter is NOT in the context in V1 (no encounter seam; documented limitation).
+2. **Context** (injected) - current objective, roster HP/status, recent events, the active encounter (null when none), and the tool list with when-to-use hints (see tool-contract.md).
 3. **Core rule** - Observe the players' stated actions. If a discrete game action happens (a check, attack, damage, NPC/item creation, rest, etc.), express it with a tool and adjudicate the consequence per the rules. Narrate the consequence; do NOT narrate the scene.
 4. **Tool discipline** - Use tools for anything that changes or queries durable state. Do not narrate a mechanical result you did not actually produce with a tool. When intent is ambiguous, resolve it (per approach) before acting.
 5. **Execution path** - Produce tool calls via the model's native tool-calling (the harness binds the tool list to the model). The harness parses them natively; no JSON text envelope is required. Narration is returned as normal text. See section 5.
