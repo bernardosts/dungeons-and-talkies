@@ -104,7 +104,7 @@ def test_connect_send_room_create_receives_room_created(
     client = WireClient(base_url, "conn-u1")
     client.start()
     try:
-        client.send({"type": "room.create", "room_id": None, "name": "DM"})
+        client.send({"type": "room.create", "room_id": None, "name": "DM", "title": "DM"})
         for _ in range(50):
             try:
                 frame = client.next_frame(timeout=5)
@@ -125,7 +125,7 @@ def test_send_always_sets_x_conn_id_header() -> None:
     the client's conn_id and a body equal to the frame's JSON (no server needed; pure unit test)."""
     base_url = "http://127.0.0.1:8000"
     client = WireClient(base_url, "conn-u1")
-    frame = {"type": "room.create", "room_id": None, "name": "DM"}
+    frame = {"type": "room.create", "room_id": None, "name": "DM", "title": "DM"}
     captured = {}
 
     def fake_urlopen(request, timeout=None):

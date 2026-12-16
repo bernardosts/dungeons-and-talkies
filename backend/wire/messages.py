@@ -89,13 +89,11 @@ class RoomCreate(_WireMessageBase):
 
     _TYPE = "room.create"
     name: str
-    # R-6: ``title`` is intentionally optional-for-now. The ratified 8.1 marks
-    # it required, but enforcing required ripples into call sites this unit
-    # does not own (the CLI sends room.create with only ``name``); the backend
-    # manager already requires a title and the bridge feeds it a msg.name
-    # fallback, so a wire title is not manager-necessary. Required-enforcement
-    # + CLI title provision are deferred follow-up debt, once CLI
-    # title/name semantics are ratified.
+    # R-6 ENFORCED: title is REQUIRED on the wire (8.1 / frontend-api.md 3.1);
+    # from_json rejects a room.create frame whose title is missing or null. The
+    # field stays ``str | None`` only as a direct-construction convenience (tests
+    # build RoomCreate without parse); the CLI sends title=name (R6a) and the
+    # bridge still falls back title->name for those direct constructions.
     title: str | None = None
     world_background: str | None = None
     rpg_system: str | None = None
@@ -489,8 +487,10 @@ def from_json(raw: str) -> WireMessage:
     # fixed by the contract, the type as well.
     if cls is RoomCreate and (parsed.get("name") is None):
         raise WireValidationError("room.create requires a non-null 'name'")
-    # RoomCreate 8.1 optional fields: type-check when present (title is NOT
-    # required here -- R-6 deferral; see the RoomCreate class comment).
+    if cls is RoomCreate and (parsed.get("title") is None):
+        raise WireValidationError("room.create requires a non-null 'title'")
+    # RoomCreate 8.1 optional fields: type-check when present (title is now
+    # REQUIRED at parse -- R-6 enforced; world_background/rpg_system stay optional).
     if cls is RoomCreate:
         for _field in ("title", "world_background", "rpg_system"):
             if parsed.get(_field) is not None and not isinstance(parsed.get(_field), str):

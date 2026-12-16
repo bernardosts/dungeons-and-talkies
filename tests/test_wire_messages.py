@@ -67,7 +67,7 @@ TYPES = [
 # Representative per-type payload fields (room_id is always supplied by the
 # callers below via the raw dicts).
 TYPE_FIELDS = {
-    "room.create": {"name": "r1"},
+    "room.create": {"name": "r1", "title": "r1"},
     "room.join": {"name": "r1", "invite_code": "inv", "room_id": "r1"},
     "auth": {"room_id": "r1", "token": "tok"},
     "chat": {"text": "hi", "room_id": "r1"},
@@ -171,7 +171,7 @@ def test_from_json_empty_room_id_raises():
 
 
 def test_from_json_room_create_with_null_room_id_succeeds():
-    msg = from_json('{"type":"room.create","room_id":null,"name":"X"}')
+    msg = from_json('{"type":"room.create","room_id":null,"name":"X","title":"T"}')
     assert isinstance(msg, RoomCreate)
 
 
@@ -443,9 +443,9 @@ def test_session_start_null_title_parses_to_none():
     assert msg.title is None
 
 
-# GAP-2 unit 5 (8.1): RoomCreate room-definition fields, ALL optional per R-6
-# (title-required enforcement is deferred follow-up debt -- do NOT assert a
-# required-title rejection here).
+# GAP-2 unit 5 (8.1): RoomCreate room-definition fields; world_background,
+# rpg_system and engine_config are optional, but title is REQUIRED on the wire
+# (R-6 enforced: from_json rejects a missing/null title -- asserted below).
 
 
 def test_room_create_with_8_1_fields_round_trips():
@@ -472,23 +472,24 @@ def test_room_create_with_8_1_fields_round_trips():
 
 
 def test_room_create_without_8_1_fields_omits_them():
-    """Absent (or null) optional fields are omitted from to_json; the minimal
-    name-only frame still parses (title is OPTIONAL, not required -- R-6)."""
+    """Absent (or null) optional fields are omitted from to_json; a null/absent
+    wire title is now REJECTED at parse (R-6 enforced), while the 8.1 fields
+    are still omitted when None on direct construction."""
     msg = RoomCreate(name="X")
     data = json.loads(msg.to_json())
     assert data == {"name": "X", "room_id": None, "type": "room.create"}
     for field in ("title", "world_background", "rpg_system", "engine_config"):
         assert field not in data
-    # Explicit nulls are treated as absent (optional-field convention).
-    msg2 = from_json('{"type":"room.create","name":"X","title":null}')
-    assert isinstance(msg2, RoomCreate)
-    assert msg2.title is None
-    assert msg2 == msg
+    # A null (or absent) wire title is rejected -- R-6 parse-time enforcement.
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"room.create","name":"X","title":null}')
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"room.create","name":"X"}')
 
 
 def test_room_create_8_1_field_type_mismatches_raise():
-    """Optional fields are type-checked when present (SessionStart.title
-    convention); presence is NOT enforced (R-6)."""
+    """Optional fields are type-checked when present; title presence IS
+    enforced at parse (R-6), the rest stay optional."""
     for raw in (
         '{"type":"room.create","name":"X","title":123}',
         '{"type":"room.create","name":"X","world_background":[]}',

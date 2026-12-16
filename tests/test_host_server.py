@@ -183,7 +183,7 @@ def test_sse_round_trip_room_create() -> None:
         post_resp = client.post(
             "/inbound",
             headers={"X-Conn-Id": conn_id},
-            content=b'{"type":"room.create","name":"DM"}',
+            content=b'{"type":"room.create","name":"DM","title":"DM"}',
         )
         assert post_resp.status_code == 200
         # Read frames until the room_created event shows up (compact JSON, no spaces in the payload).
@@ -233,7 +233,7 @@ def test_u8_built_path_room_create_and_session_start_round_trip() -> None:
         post_resp = client.post(
             "/inbound",
             headers={"X-Conn-Id": conn_id},
-            content=b'{"type":"room.create","name":"DM"}',
+            content=b'{"type":"room.create","name":"DM","title":"DM"}',
         )
         assert post_resp.status_code == 200
         # One iterator for BOTH phases: the response body can only be streamed once (a second
@@ -307,7 +307,7 @@ def test_sse_round_trip_room_join() -> None:
             post_resp = client.post(
                 "/inbound",
                 headers={"X-Conn-Id": "conn-A"},
-                content=b'{"type":"room.create","name":"DM"}',
+                content=b'{"type":"room.create","name":"DM","title":"DM"}',
             )
             assert post_resp.status_code == 200
             frame_a = None
@@ -506,7 +506,7 @@ def test_per_frame_inbound_does_not_demote_creator_dm() -> None:
             resp = client.post(
                 "/inbound",
                 headers={"X-Conn-Id": conn_id},
-                content=b'{"type":"room.create","name":"DM"}',
+                content=b'{"type":"room.create","name":"DM","title":"DM"}',
             )
             assert resp.status_code == 200
             conn = client.app.state.registry.get(conn_id)
@@ -577,7 +577,7 @@ def test_b3u1_injected_event_store_receives_room_created() -> None:
         post_resp = client.post(
             "/inbound",
             headers={"X-Conn-Id": conn_id},
-            content=b'{"type":"room.create","name":"DM"}',
+            content=b'{"type":"room.create","name":"DM","title":"DM"}',
         )
         assert post_resp.status_code == 200
         stream = sse.iter_text()
