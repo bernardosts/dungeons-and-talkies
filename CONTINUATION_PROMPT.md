@@ -4,8 +4,9 @@ Purpose: compact session-continuation artifact for D&T, a Python MCP server that
 for an AI Dungeon Master during RPG sessions. Architecture is LOCKED: frontend (dumb pipe) ->
 backend (room/session state machine + LangGraph harness) -> MCP engine (atomic tools,
 persistence, event log) -> persistence. Backend-first strategy: the backend DoD is achieved,
-the wire contract is frozen, FRONTEND SLICE-1 (CLI v1) and GAP-2 units 1-6 are shipped. This
-file is a handoff artifact only: current state, TODO, last-task tail, compressed Done archive.
+the wire contract is frozen, FRONTEND SLICE-1 (CLI v1) and GAP-2 units 1-6 are shipped; the encounter seam (Seam-A/B/C) is
+merged and scope.md:76 is true. This file is a handoff artifact only: current state, TODO,
+last-task tail, compressed Done archive.
 It is deliberately NOT a log; per-milestone history lives in git and in docs.
 
 ## Reading order
@@ -41,28 +42,31 @@ judge the unit against the spec.
 
 ## Status
 
-- Master tip: the push-state sync commit (this record), on top of `14195cd` (AGENTS.md
-  pointer fix) and `51a538a` (handoff housekeeping). Test baseline: **891 passed**.
-  `master` is in sync with `origin/master` -- pushed 2026-12-15 (repo is PUBLIC at
-  github.com/bernardosts/dungeons-and-talkies). Working tree: clean.
+- Master tip: `a63d041` (docs: describe live encounter context seam), on top of `3a6a771`
+  (Seam-B encounter feed), `d9b8a55` (Seam-A active_encounter), `7cd08de` (R-6b title
+  enforcement), `06d22d9` (R-6a CLI title), `a28cea3` (R-4 OQ-R3 ruling). Test baseline:
+  **897 passed**. `master` is 6 commits AHEAD of `origin/master` -- NOT pushed (repo is
+  PUBLIC at github.com/bernardosts/dungeons-and-talkies; push needs a go-ahead). Working
+  tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
-  live 2026-12-14, verdict PASS).
-- Single immediate next action: **NONE** -- pick an item from the TODO below.
+  live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
+- Single immediate next action: FRONTEND DESIGN (starting next session).
 
 ## TODO
 
 ### (a) Stakeholder decisions needed
 
-- **R-4**: the T-2 `owner_player_id` sub-clause (leg-2 resume room-match) is separate debt,
-  out of unit 5. Its spec home in `docs/mvp/dispatch-reaper.md` must be ratified FIRST before
-  implementing.
-- **R-6**: RoomCreate `title` required-enforcement was DEFERRED -- the wire class is optional
-  with a name-fallback (unit 5 SU-D2 effective values: title else name). The CLI
-  `/room <name>` title/name semantics ride with it.
-- **Stale unmerged branches**: `feature/harness-doc-fixes` (1 commit) and
-  `feature/u4-3-checkpoint-store` (3 commits) -- pre-existing, outside the gap arc;
-  disposition is a stakeholder call.
-- **`scope.md:76`** encounter claim: owner call (stale-claim reconciliation).
+- **R-4**: RESOLVED (`a28cea3`) -- OQ-R3 ruling: the resume owner_player_id sub-clause is
+  NOT NEEDED (docs only, no code). Identity requires holding a secret; only the player token
+  proves it; resume carries no token. The colliding label was renumbered to OQ-R3.
+- **R-6**: PARTIALLY RESOLVED -- R-6a (`06d22d9`, CLI sends title=name) + R-6b (`7cd08de`,
+  wire parse enforces non-null title) merged. R-6c (retire the host_bridge.py:572 title
+  fallback) DEFERRED: dead in production, alive only in 31+ test constructions -- test
+  cleanup, not correctness (Layer 2).
+- **Stale unmerged branches**: DELETED at session start (feature/harness-doc-fixes `95ef00f`,
+  feature/u4-3-checkpoint-store `f92aee9`/`6fed02a`/`4c69ade`); no remote counterparts.
+- **scope.md:76 encounter claim**: RESOLVED -- the encounter seam (Seam-A/B/C) is merged; the
+  DM context now carries the active encounter; scope.md:76 is TRUE and stays untouched (LOCKED).
 
 ### (b) Deferred frontend slice backlog (out of the shipped v1 CLI slice)
 
@@ -97,9 +101,10 @@ judge the unit against the spec.
   context).
 - Triage item 16: DEF-6 error capture (`LLMAdapter.describe_error`) is unit-tested only --
   unproven against a live provider 400.
-- B7 flags: `EngineClient` lacks `encounter_get` (encounter refresh write-only/absent); engine
-  `character.list` scan covers npcs/ only with world_id -- verify PC coverage when the frontend
-  needs it; mid-fanout sink failure = partial delivery.
+- B7 flags: `EngineClient.active_encounter` seam NOW EXISTS (Seam-A `d9b8a55`) -- the "lacks
+  encounter_get / encounter refresh write-only-absent" part is CLOSED; engine `character.list`
+  scan covers npcs/ only with world_id -- verify PC coverage when the frontend needs it;
+  mid-fanout sink failure = partial delivery.
 - S1 review flags: `gate_resolved` emits while run_state is still PAUSED_AT_GATE -- documented
   deliberate; keep listed until confirmed closed. (`_run_until_complete` abnormal-exit reset
   landed in A5 `64c0e19`.)
@@ -122,20 +127,34 @@ judge the unit against the spec.
 - B3 note: `last_seq_for` in store mode replays the room log per call (O(n) + file re-read);
   fine for MVP, revisit if history grows.
 
-## Last task (post-handoff cleanup session, 2026-12-15)
+## Last task (backlog-resolution + encounter-seam session, 2026-12-15)
 
-Concise record of the three commits at the tip; nothing else happened in this session.
+Resolved the active TODO/stakeholder backlog and implemented the encounter seam. Six commits
+on master (`a28cea3`..`a63d041`), each independently adversarially reviewed (PASS) with
+throwaway break-tests under /tmp; suite 891 -> 897.
 
-- `69458aa` (fix): rpg_system whitelist enforced bridge-side in `_on_room_create` BEFORE
-  world.create; formal sender-only Error
-  `"invalid rpg_system: {value!r} not in {sorted(RPG_SYSTEMS)}"`. The frozen string was
-  ratified same-unit in host-bridge.md 6.2 + frontend-api.md (D1 precedent). Review BLOCK on
-  the doc ratification -> fixed -> re-review PASS. Suite 890 -> 891.
-- `2fbfb26` (docs): struck adjacent stale encounter claims in prompt-strategy.md:18/:29 and
-  host-design.md:167. Review BLOCK on the :18 placeholder-list contradiction -> fixed ->
-  re-review PASS.
-- `fec4da9` (docs): handoff record sync. NB-2 (stale "refresh roster/encounter" claims)
-  verified ALREADY DONE by `a9d893c`/`f774e22` -- the carry list was stale; no unit needed.
+- `a28cea3` (docs, R-4): OQ-R3 ruling -- resume owner_player_id sub-clause NOT NEEDED. Cited
+  connection-registry.md 3.5/IA-C1/3.7, host-bridge.md 4(a)/4(d)/6.1, dispatch-reaper.md FF-3,
+  room-player.md 4.3. Renumbered the colliding label (dispatch-reaper.md:683, wire/dispatch.py:167).
+- `06d22d9` (feat, R-6a): frontend/cli/session.py create_room sends {"title": name} alongside
+  name; pinned test updated (test_cli_session.py:207).
+- `7cd08de` (feat, R-6b): backend/wire/messages.py from_json rejects room.create with a
+  missing/null title ("room.create requires a non-null 'title'"); stale R-6 class comment
+  replaced. Layer 1 (parse-time) chosen over Layer 2 (dataclass field required + fallback
+  retirement + 31+ test sweep, deferred). Blast radius: 7 incidental name-only integration
+  frames fixed (test_cli_client.py x2, test_host_server.py x5) by adding title. 891 -> 895.
+- `d9b8a55` (feat, Seam-A): backend/engine_client.py active_encounter(session_id) typed sync
+  seam (session.get -> current_encounter_id -> encounter.get; returns the view iff
+  status=="active" else None; EngineError on error envelopes/bad shapes). Mirrors
+  character_list. The 16-tool pin is unchanged. +4 tests.
+- `3a6a771` (feat, Seam-B): backend/harness/turn_graph.py assemble_context feeds
+  context["encounter"] = engine.active_encounter(session_id) inside the roster try block; on
+  engine error keeps the seeded roster+encounter and records context["error"]. Stale V1
+  docstring fixed. +2 tests. 895 -> 897. The prompt Encounter slot is now live.
+- `a63d041` (docs, Seam-C): struck 13 stale "no encounter seam / V1 limitation" statements
+  across 6 docs/mvp files (harness, prompt-strategy, langgraph-design, host-design,
+  request-lifecycle, system-overview). scope.md:76 untouched (now TRUE); the B7 History-frame
+  encounter={} placeholder is left as-is (a separate deferred wire-contract item).
 
 ## Done (compressed archive -- one line per milestone; hashes are the record)
 
@@ -163,6 +182,8 @@ Concise record of the three commits at the tip; nothing else happened in this se
 - FRONTEND SLICE-1 U1-U4 (CLI dumb pipe over the frozen wire): U1 `bf67376`; U2 `caf053f`;
   U3 `8996987`; U4 `9ad2db9`.
 - Push-state housekeeping: `a3b2851`.
+- Backlog-resolution + encounter-seam session: R-4 `a28cea3`; R-6a `06d22d9`; R-6b `7cd08de`;
+  Seam-A `d9b8a55`; Seam-B `3a6a771`; Seam-C `a63d041`. Suite 891 -> 897. scope.md:76 TRUE.
 
 Workflow per unit (AGENTS.md): branch -> small unit -> independent adversarial review (small
 focused brief; review against the harness/engine docs, never the author's tests) -> commit on
