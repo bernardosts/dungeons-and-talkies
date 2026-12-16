@@ -204,7 +204,7 @@ def test_create_room_captures_owner_token_and_player_id() -> None:
     assert session.invite_code == "ab12cd34ef567890"
     assert session.owner_token == "f3a9c2e1b8d7465a9c0e1f2a3b4c5d6e"
     assert session.player_id == "player-7c3e9a1f5b2d"
-    assert client.sent[0] == {"type": "room.create", "room_id": None, "name": "DM"}
+    assert client.sent[0] == {"type": "room.create", "room_id": None, "name": "DM", "title": "DM"}
 
 
 def test_create_room_stores_room_phase() -> None:

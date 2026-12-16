@@ -65,7 +65,7 @@ class CliSession:
         ``error`` frame while waiting is terminal (raises SessionError). Stream end propagates.
         """
         self._client.send(
-            {"type": "room.create", "room_id": None, "name": name}
+            {"type": "room.create", "room_id": None, "name": name, "title": name}
         )
         while True:
             status = self._await_frame(self._room_created_predicate, "create_room")
