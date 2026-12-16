@@ -146,22 +146,37 @@ class _FakeResult:
 
 
 class _FakeSession:
-    """Minimal stand-in for mcp.ClientSession: records calls, returns canned text."""
+    """Minimal stand-in for mcp.ClientSession: records calls, returns canned text.
 
-    def __init__(self, payload: str, *, is_error: bool = False) -> None:
+    ``payload`` is either a single canned text string (every tool gets it) or
+    a per-tool-name dict ``{tool_name: text}`` for seams that chain calls.
+    """
+
+    def __init__(self, payload: str | dict[str, str], *, is_error: bool = False) -> None:
         self._payload = payload
         self._is_error = is_error
         self.calls: list[tuple[str, dict | None]] = []
 
     async def call_tool(self, name: str, arguments: dict | None):
         self.calls.append((name, arguments))
-        return _FakeResult(self._payload, is_error=self._is_error)
+        if isinstance(self._payload, dict):
+            text = self._payload[name]
+        else:
+            text = self._payload
+        return _FakeResult(text, is_error=self._is_error)
 
 
 def _fake_client(payload: str, *, is_error: bool = False) -> EngineClient:
     """EngineClient wired to a fake MCP session (not started; loop set per test)."""
     client = EngineClient(data_dir="unused")
     client._session = _FakeSession(payload, is_error=is_error)
+    return client
+
+
+def _fake_client_multi(payloads: dict[str, str]) -> EngineClient:
+    """EngineClient whose fake MCP session answers one payload per tool name."""
+    client = EngineClient(data_dir="unused")
+    client._session = _FakeSession(payloads)
     return client
 
 
@@ -317,6 +332,75 @@ def test_assemble_context_roster_refresh_is_not_inert():
     result = asyncio.run(_amain())
     assert result["roster"] == [ROSTER_ITEM]
     assert result["context"]["roster"] == [ROSTER_ITEM]
+
+
+# --------------------------------------------------------------------------- #
+# Seam-A: typed active_encounter seam (session.get -> encounter.get)
+# --------------------------------------------------------------------------- #
+
+
+def _run_active_encounter(client: EngineClient, session_id: str):
+    """Call the sync seam from a worker thread, the way langgraph runs nodes."""
+
+    async def _amain():
+        loop = asyncio.get_running_loop()
+        client._loop = loop
+        return await loop.run_in_executor(None, client.active_encounter, session_id)
+
+    return asyncio.run(_amain())
+
+
+def test_active_encounter_no_pointer_returns_none_without_encounter_call():
+    """current_encounter_id is None: return None and never call encounter.get."""
+    client = _fake_client_multi(
+        {"session.get": json.dumps({"session": {"current_encounter_id": None}})}
+    )
+    assert _run_active_encounter(client, "session-1") is None
+    assert client._session.calls == [("session.get", {"session_id": "session-1"})]
+
+
+def test_active_encounter_returns_active_encounter_view():
+    """Pointer set + encounter status 'active': return the encounter view dict;
+    both tools are called with the correct argument keys."""
+    encounter = {"id": "enc-1", "name": "Ambush", "status": "active"}
+    client = _fake_client_multi(
+        {
+            "session.get": json.dumps(
+                {"session": {"current_encounter_id": "enc-1"}}
+            ),
+            "encounter.get": json.dumps({"encounter": encounter}),
+        }
+    )
+    assert _run_active_encounter(client, "session-1") == encounter
+    assert client._session.calls == [
+        ("session.get", {"session_id": "session-1"}),
+        ("encounter.get", {"encounter_id": "enc-1"}),
+    ]
+
+
+def test_active_encounter_completed_returns_none():
+    """Pointer set but the encounter is not active (completed): return None."""
+    client = _fake_client_multi(
+        {
+            "session.get": json.dumps(
+                {"session": {"current_encounter_id": "enc-1"}}
+            ),
+            "encounter.get": json.dumps(
+                {"encounter": {"id": "enc-1", "status": "completed"}}
+            ),
+        }
+    )
+    assert _run_active_encounter(client, "session-1") is None
+
+
+def test_active_encounter_session_error_envelope_raises_engine_error():
+    """An engine error envelope from session.get propagates as EngineError."""
+    payload = json.dumps(
+        {"error": {"code": "SESSION_NOT_FOUND", "message": "nope", "details": {}}}
+    )
+    client = _fake_client(payload)
+    with pytest.raises(EngineError, match="SESSION_NOT_FOUND"):
+        _run_active_encounter(client, "session-1")
 
 
 def test_list_tool_schemas_returns_bind_ready_schemas(tmp_path):

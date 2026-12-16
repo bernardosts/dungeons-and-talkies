@@ -196,6 +196,74 @@ class EngineClient:
             )
         return characters
 
+    def active_encounter(self, session_id: str) -> dict | None:
+        """Resolve the session's active encounter view (sync seam).
+
+        Typed adapter over ``session.get`` -> ``encounter.get``: the session
+        record carries a ``current_encounter_id`` pointer; when it is set, the
+        encounter view is fetched and returned as-is. Returns ``None`` when
+        the pointer is absent or the encounter is not active. Engine error
+        envelopes and unexpected result shapes raise :class:`EngineError`
+        (callers such as the graph node guard and keep their seeded data).
+
+        Sync by design: the graph node (``assemble_context``) is a synchronous
+        function that langgraph runs on a worker thread, so the coroutine is
+        bridged onto the engine event loop captured in :meth:`start`. Calling
+        this from the engine loop's own thread would deadlock, so it raises
+        :class:`EngineError` instead of blocking forever.
+        """
+        self._require_session()
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            raise EngineError("engine client is not started; call start() first")
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            raise EngineError(
+                "active_encounter must not be called from the engine event loop "
+                "thread; it blocks on the engine loop"
+            )
+
+        async def _resolve() -> dict | None:
+            sess = await self.call_tool("session.get", {"session_id": session_id})
+            if isinstance(sess, dict) and "error" in sess:
+                raise EngineError(
+                    f"engine tool 'session.get' failed: {sess['error']}"
+                )
+            session = sess.get("session") if isinstance(sess, dict) else None
+            if not isinstance(session, dict):
+                raise EngineError(
+                    "engine tool 'session.get' returned unexpected result shape: "
+                    f"{str(sess)[:200]}"
+                )
+            enc_id = session.get("current_encounter_id")
+            if not enc_id:
+                return None
+            enc = await self.call_tool("encounter.get", {"encounter_id": enc_id})
+            if isinstance(enc, dict) and "error" in enc:
+                raise EngineError(
+                    f"engine tool 'encounter.get' failed: {enc['error']}"
+                )
+            encounter = enc.get("encounter") if isinstance(enc, dict) else None
+            if not isinstance(encounter, dict):
+                raise EngineError(
+                    "engine tool 'encounter.get' returned unexpected result shape: "
+                    f"{str(enc)[:200]}"
+                )
+            if encounter.get("status") == "active":
+                return encounter
+            return None
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(_resolve(), loop)
+        except RuntimeError as exc:
+            raise EngineError(
+                f"engine tool 'session.get' could not be dispatched: {exc}"
+            ) from exc
+        return future.result()
+
     async def __aenter__(self) -> Self:
         await self.start()
         return self
