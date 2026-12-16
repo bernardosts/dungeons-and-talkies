@@ -5,8 +5,9 @@ for an AI Dungeon Master during RPG sessions. Architecture is LOCKED: frontend (
 backend (room/session state machine + LangGraph harness) -> MCP engine (atomic tools,
 persistence, event log) -> persistence. Backend-first strategy: the backend DoD is achieved,
 the wire contract is frozen, FRONTEND SLICE-1 (CLI v1) and GAP-2 units 1-6 are shipped; the encounter seam (Seam-A/B/C) is
-merged and scope.md:76 is true. This file is a handoff artifact only: current state, TODO,
-last-task tail, compressed Done archive.
+merged and scope.md:76 is true. The web frontend design spec (`docs/mvp/frontend-web.md`) is
+merged; implementation Units 1-5 are approved and not yet started. This file is a handoff
+artifact only: current state, TODO, last-task tail, compressed Done archive.
 It is deliberately NOT a log; per-milestone history lives in git and in docs.
 
 ## Reading order
@@ -15,7 +16,8 @@ Start from `docs/INDEX.md` for the full map, then read the relevant doc. All doc
 English. GAP-2 target-state specs live in `docs/mvp/` (room-player.md, connection-registry.md,
 host-bridge.md, dispatch-reaper.md) and are registered UNCONDITIONALLY in AGENTS.md as
 harness/wire source-of-truth; where a spec describes target state not yet in code, reviewers
-judge the unit against the spec.
+judge the unit against the spec. The web frontend design spec is `docs/mvp/frontend-web.md`
+(approved stack + Units 1-5 plan); it governs the frontend implementation units.
 
 ## Hard constraints
 
@@ -42,15 +44,17 @@ judge the unit against the spec.
 
 ## Status
 
-- Master tip: `a63d041` (docs: describe live encounter context seam), on top of `3a6a771`
-  (Seam-B encounter feed), `d9b8a55` (Seam-A active_encounter), `7cd08de` (R-6b title
-  enforcement), `06d22d9` (R-6a CLI title), `a28cea3` (R-4 OQ-R3 ruling). Test baseline:
-  **897 passed**. `master` is 6 commits AHEAD of `origin/master` -- NOT pushed (repo is
-  PUBLIC at github.com/bernardosts/dungeons-and-talkies; push needs a go-ahead). Working
-  tree: clean.
+- Master tip: `4ea4fa1` (docs: add web frontend design spec), on top of `3f5270c`
+  (continuation refresh) and `a63d041` (docs: describe live encounter context seam). Both
+  newest commits are docs-only; no code touched. Test baseline **897 passed** (re-verified).
+  `master` is 8 commits AHEAD of `origin/master` -- NOT pushed (repo is PUBLIC at
+  github.com/bernardosts/dungeons-and-talkies; push needs a go-ahead). Working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
-- Single immediate next action: FRONTEND DESIGN (starting next session).
+- Web frontend direction DECIDED and design spec MERGED (`4ea4fa1`); implementation plan
+  (Units 1-5) APPROVED but NOT STARTED.
+- Single immediate next action: push master (needs go-ahead), then frontend Unit 1 (backend
+  DM-gate enforcement) per the localdev workflow.
 
 ## TODO
 
@@ -67,17 +71,60 @@ judge the unit against the spec.
   feature/u4-3-checkpoint-store `f92aee9`/`6fed02a`/`4c69ade`); no remote counterparts.
 - **scope.md:76 encounter claim**: RESOLVED -- the encounter seam (Seam-A/B/C) is merged; the
   DM context now carries the active encounter; scope.md:76 is TRUE and stays untouched (LOCKED).
+- **FRONTEND DIRECTION** (newest session): the next frontend is a NEW WEB APP, MULTI-PLAYER --
+  all players join by accessing the web app. One room, up to 5 players, join via invite code.
+  Multi-room/lobbies OUT OF SCOPE (future expansion).
+- **Backend multi-client recon** (read-only, 2026 newest session; report was at
+  /tmp/dnt_multiplayer_backend_recon.md): verdict = multi-client play in ONE room is
+  BACKEND-READY (no backend change needed for fan-out). Verified: fan-out to all conns in a
+  room (`backend/host_bridge.py:311-316` `_emit_to_room`); `room.join` mints a player +
+  broadcasts `membership_changed` to all incl. joiner (`host_bridge.py:633-709`); player cap =
+  5 (`backend/room_session.py:66-67` `_MAX_PLAYERS`, RoomFullError on 6th); the 409 guard is
+  per-conn_id only (`backend/host_server.py:203-209`) so different players stream concurrently;
+  multiple rooms structurally supported (the "one room" rule is docs-only v1 scope). KEY GAP
+  (GAP-1): `run_turn` and `approval` are NOT server-enforced DM-only -- `_DM_ONLY_VERBS`
+  (`backend/wire/dispatch.py:47-53`) = {steer, cancel, dm_tool_call, session_start, room.close}
+  ONLY. Also: backend serves NO static files (only /health, /sse/{conn_id}, /inbound) -> the
+  web app is a separate origin; CORS/proxy is a deployment concern.
+- **Stakeholder rulings** (authoritative, newest session): (a) DM-only routes MUST be enforced
+  AT THE BACKEND -- "code defensively, make the necessary arrangements no matter what" ->
+  GAP-1 fix = add `run_turn` + `approval` to `_DM_ONLY_VERBS` (a BACKEND unit, governed by
+  dispatch-reaper.md + connection-registry.md). (b) Use a PROPER FRAMEWORK with a RICH UX/UI.
+  (c) DESIGN FIRST, THEN CODE.
+- **Design spec**: `docs/mvp/frontend-web.md` (NEW, 876 lines) -- technical + UX/UI passes,
+  adversarially reviewed (PASS), citation nits fixed, committed `4ea4fa1`, MERGED. STACK
+  (approved): React 18 + Vite + TypeScript + Tailwind CSS, Radix headless primitives
+  (shadcn-style local layer), framer-motion (theatrical narration), TanStack Query + Zustand
+  (seq-keyed reducer over the SSE event log), native EventSource + fetch POST /inbound. Served
+  from a separate static origin with a dev proxy. Dumb-pipe boundary honored (no game logic
+  client-side). Token persisted in localStorage.
 
 ### (b) Deferred frontend slice backlog (out of the shipped v1 CLI slice)
 
-- Join / multi-client demos.
+- ~~Join / multi-client demos.~~ SUPERSEDED by the web-frontend plan (Units 1-5 below).
 - `edit` approval decisions (v1 approval verbs are approve/reject with an explicit id only).
 - Full history rendering (v1 history is roster-only for /status).
-- Token disk persistence (v1 is an in-memory TokenStore; spec section D).
+- Token DISK persistence server-side (v1 is an in-memory TokenStore; spec section D; the
+  frontend persists its token in localStorage per the approved spec).
 - Triage item 6: deferred `character.sheet` frame + player sheet-EDIT path (frozen contract
   recorded in harness.md; canonical allowlist at data-model.md:235).
-- Opening approval / `/go` to players: currently DM-gated client-side only (the server does
-  not DM-gate approval routing); a client-gate-only change when wanted.
+- Opening approval / `/go` to players: currently DM-gated client-side only (GAP-1: the server
+  does not DM-gate run_turn/approval). Now SCHEDULED as frontend Unit 1 (backend DM-gate
+  enforcement) per the stakeholder ruling.
+
+### (a2) Frontend implementation plan (order APPROVED, NOT started)
+
+- Unit 1: BACKEND GATE -- add `run_turn` + `approval` to `_DM_ONLY_VERBS`
+  (backend/wire/dispatch.py:47-53) + coupled tests/docs (dispatch-reaper.md gate ladder,
+  connection-registry.md role-gate vocab). Governing docs: dispatch-reaper.md,
+  connection-registry.md.
+- Unit 2: FRONTEND SCAFFOLD -- Vite+React+TS+Tailwind in `frontend/web/`, build/lint/test wired.
+- Unit 3: TRANSPORT + CONNECTION -- conn_id lifecycle, SSE (EventSource), POST /inbound
+  (X-Conn-Id), auth/resume, token persistence (localStorage).
+- Unit 4: JOIN/LOBBY + MULTI-PLAYER FLOW -- room.create (DM) -> invite code -> room.join
+  (players) -> membership_changed roster.
+- Unit 5: GAME TABLE + NARRATION + APPROVAL/DM CONTROLS -- rich UI (theatrical narration
+  streaming, approval cards, role-based controls, responsive).
 
 ### (c) Deferred by ruling
 
@@ -127,34 +174,26 @@ judge the unit against the spec.
 - B3 note: `last_seq_for` in store mode replays the room log per call (O(n) + file re-read);
   fine for MVP, revisit if history grows.
 
-## Last task (backlog-resolution + encounter-seam session, 2026-12-15)
+## Last task (frontend design session, after `3f5270c`)
 
-Resolved the active TODO/stakeholder backlog and implemented the encounter seam. Six commits
-on master (`a28cea3`..`a63d041`), each independently adversarially reviewed (PASS) with
-throwaway break-tests under /tmp; suite 891 -> 897.
+No code written. Design-only session: direction decided, backend recon done, spec written and
+merged. Two docs commits: `3f5270c` (continuation refresh) + `4ea4fa1` (frontend-web.md spec).
 
-- `a28cea3` (docs, R-4): OQ-R3 ruling -- resume owner_player_id sub-clause NOT NEEDED. Cited
-  connection-registry.md 3.5/IA-C1/3.7, host-bridge.md 4(a)/4(d)/6.1, dispatch-reaper.md FF-3,
-  room-player.md 4.3. Renumbered the colliding label (dispatch-reaper.md:683, wire/dispatch.py:167).
-- `06d22d9` (feat, R-6a): frontend/cli/session.py create_room sends {"title": name} alongside
-  name; pinned test updated (test_cli_session.py:207).
-- `7cd08de` (feat, R-6b): backend/wire/messages.py from_json rejects room.create with a
-  missing/null title ("room.create requires a non-null 'title'"); stale R-6 class comment
-  replaced. Layer 1 (parse-time) chosen over Layer 2 (dataclass field required + fallback
-  retirement + 31+ test sweep, deferred). Blast radius: 7 incidental name-only integration
-  frames fixed (test_cli_client.py x2, test_host_server.py x5) by adding title. 891 -> 895.
-- `d9b8a55` (feat, Seam-A): backend/engine_client.py active_encounter(session_id) typed sync
-  seam (session.get -> current_encounter_id -> encounter.get; returns the view iff
-  status=="active" else None; EngineError on error envelopes/bad shapes). Mirrors
-  character_list. The 16-tool pin is unchanged. +4 tests.
-- `3a6a771` (feat, Seam-B): backend/harness/turn_graph.py assemble_context feeds
-  context["encounter"] = engine.active_encounter(session_id) inside the roster try block; on
-  engine error keeps the seeded roster+encounter and records context["error"]. Stale V1
-  docstring fixed. +2 tests. 895 -> 897. The prompt Encounter slot is now live.
-- `a63d041` (docs, Seam-C): struck 13 stale "no encounter seam / V1 limitation" statements
-  across 6 docs/mvp files (harness, prompt-strategy, langgraph-design, host-design,
-  request-lifecycle, system-overview). scope.md:76 untouched (now TRUE); the B7 History-frame
-  encounter={} placeholder is left as-is (a separate deferred wire-contract item).
+- Stakeholder set FRONTEND DIRECTION: new web app, multi-player, one room (<=5 players),
+  invite-code join; multi-room out of scope. Also ruled: proper framework + rich UX; design
+  first, then code; DM-only routes enforced at the backend.
+- Read-only backend recon (report at /tmp/dnt_multiplayer_backend_recon.md): multi-client play
+  in one room is BACKEND-READY (room fan-out, join broadcast, cap=5, per-conn 409 guard all
+  verified in code). GAP-1 found: `run_turn` + `approval` absent from `_DM_ONLY_VERBS`
+  (wire/dispatch.py:47-53); backend serves no static files (separate origin for the web app).
+- `4ea4fa1` (docs): `docs/mvp/frontend-web.md` (NEW, 876 lines) merged -- the web frontend
+  design spec. Adversarially reviewed (PASS), citation nits fixed. Approved stack: React 18 +
+  Vite + TS + Tailwind, Radix primitives, framer-motion, TanStack Query + Zustand,
+  EventSource/fetch; dumb-pipe boundary honored; token in localStorage.
+- Implementation plan Units 1-5 written and order APPROVED (see TODO (a2)); NOT started.
+
+Next steps: (1) push master (8 commits ahead; needs go-ahead). (2) Begin frontend Unit 1
+(backend DM-gate enforcement) per the localdev workflow; then Units 2-5.
 
 ## Done (compressed archive -- one line per milestone; hashes are the record)
 
@@ -184,6 +223,8 @@ throwaway break-tests under /tmp; suite 891 -> 897.
 - Push-state housekeeping: `a3b2851`.
 - Backlog-resolution + encounter-seam session: R-4 `a28cea3`; R-6a `06d22d9`; R-6b `7cd08de`;
   Seam-A `d9b8a55`; Seam-B `3a6a771`; Seam-C `a63d041`. Suite 891 -> 897. scope.md:76 TRUE.
+- Frontend design session: continuation refresh `3f5270c`; web frontend design spec
+  `docs/mvp/frontend-web.md` `4ea4fa1` (merged, review PASS). Docs-only; suite 897 unchanged.
 
 Workflow per unit (AGENTS.md): branch -> small unit -> independent adversarial review (small
 focused brief; review against the harness/engine docs, never the author's tests) -> commit on

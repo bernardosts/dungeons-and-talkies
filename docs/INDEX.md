@@ -22,6 +22,7 @@ Folder `mvp/` holds the scoped deliverables for the first version. Each is a sel
 | [harness.md](mvp/harness.md) | LOCKED | Interface/harness MVP: the chat app contract (registration/identity, room model, session-kickoff states, event loop, context payload, approval tiers, DM steer channel, narration layer, character visibility) plus the frontend <-> backend wire contract. This is what drives the engine. |
 | [system-overview.md](mvp/system-overview.md) | LOCKED | High-level architecture of the whole MVP: the three pieces (engine, backend+harness, frontend), the harness/engine boundary, the bounded LLM loop, transport/process model, and safety constraints. Read this to see how all pieces fit together. |
 | [frontend-api.md](mvp/frontend-api.md) | IMPLEMENTED | Standalone, code-free API reference for the FRONTEND chat app: HTTP/SSE connection lifecycle, all 12 client messages and 7 server events with exact wire shapes, seq/anchoring rules, a verified happy-path frame sequence, and known limitations. Generated from the shipped code at `48b2aa7`; any wire/backend change must update this doc in the same unit. |
+| [frontend-web.md](mvp/frontend-web.md) | DESIGN | Web frontend design spec: multi-player browser app (DM + up to 4 players, one room, invite-code join). Stack React+Vite+TS+Tailwind+Radix+framer-motion; separate static origin over SSE+POST; dumb-pipe boundary; encodes the GAP-1 backend DM-gate ruling (run_turn/approval DM-only) as a separate backend unit. Design ratified; implementation Units 1-5 pending. |
 
 ### Harness Implementation Specs
 
@@ -50,7 +51,7 @@ Design specs that provide raw material for coding the harness. Status reflects i
 | Host / dispatcher (Unit 6 / H2) | COMPLETE | `backend/harness/dispatcher.py` plus `host_run_handle.py`. Merged at `cf8a7ca`. |
 | Host bridge control path (HB0) | COMPLETE | `backend/host_bridge.py` - registers a real handler per DispatchAction on each WebSocketSession (RUN_TURN, APPROVAL, CANCEL, CHAT_APPEND, UNKNOWN); sync handlers schedule async dispatcher primitives as tasks. Merged at `a68b0f6`. The graph-output emission seam (HB1) is implemented and merged at `0105dbf`. |
 | Host bridge output emitter (HB1) | COMPLETE | `backend/host_bridge.py` + `backend/harness/turn_graph.py` + `backend/harness/dispatcher.py`. Injects a wire-free emitter sink into the turn graph so graph-produced narration/events reach the transport. llm_node emits narration incrementally; dispatcher emits one pending_approval per held approval on gate-open before parking; publish emits turn_complete. HostBridge.emit() owns all event_type->WireMessage mapping and seq assignment; harness code never imports `backend.wire`. Merged at `0105dbf`. |
-| Frontend (chat app) | PENDING | per `docs/mvp/harness.md`; only a stub README exists under `frontend/`. |
+| Frontend (chat app) | CLI SHIPPED; WEB DESIGNED | CLI frontend shipped at `frontend/cli/` (Python REPL over SSE+POST); web frontend designed per `docs/mvp/frontend-web.md`, implementation pending. |
 
 ## Adversarial Review
 
@@ -64,5 +65,5 @@ Design specs that provide raw material for coding the harness. Status reflects i
 - Engine: implemented and merged (`0f57b3a`); 16 v1 tools, state machine + persistence + event log, stdio transport.
 - Harness: built from scratch in ordered Units (1-6), all merged to `master` at `cf8a7ca`. The LangGraph loop, mid-turn cancel flow, and host dispatcher are complete. The host bridge control path (HB0) is merged at `a68b0f6`; the graph-output emission seam (HB1) is next.
 - Wire layer (WebSocket/SSE): complete.
-- Frontend (chat app): pending -- comes last. See `docs/mvp/harness.md`.
+- Frontend (chat app): CLI frontend shipped at `frontend/cli/` (Python REPL over SSE+POST); web frontend designed (`docs/mvp/frontend-web.md`), implementation pending.
 - Full suite green (328 passed), ruff clean, ASCII clean. See `CONTINUATION_PROMPT.md` for per-unit history and the next immediate step.
