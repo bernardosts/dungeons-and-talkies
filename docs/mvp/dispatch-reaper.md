@@ -680,6 +680,22 @@ OQ-R1. Resume-room-mismatch error string. RULED: RATIFIED -- the string is
        and the ratified string HAS a 6.2 row (host-bridge.md 6.2 -- dispatch-layer
        source).
 
+OQ-R3 (owner_player_id sub-clause). RULED: NOT NEEDED -- close as redundant.
+Fundamentals: identity is proven by possession of a secret; the protocol's only
+secret is the player token, presented at auth time (the auth frame carries
+room_id + token; the server binds conn.player_id from the token-resolved
+player). The resume frame carries NO token -- it proves nothing about identity
+and can only verify the already-established binding (room-match, ratified in
+OQ-R1). An owner_player_id check at the resume gate would be an authorization
+policy ("owner-only resume"), contradicted by every ratified gate:
+connection-registry.md 3.5/IA-C1/3.7 (resume = auth + room-binding; role only
+shapes replay filtering), host-bridge.md 4(a)/4(d)/6.1 (resume is not among the
+five DM gates; fail-closed "treat as player" presupposes player connections),
+dispatch-reaper.md FF-3 (non-DM player reconnect succeeds in v1), room-player.md
+4.3 ("possession of the token is identity"). The room-match half IS the
+entirety of leg-2. No code change; the dispatch.py debt comment is retired by
+this ruling.
+
 OQ-R2. D1 disposition: DEFER -- v1 ships without gate-outcome persistence; D1 stays a
        scoped option for a post-v1 unit. Rationale: it amends two frozen contracts for a
        bounded, non-terminal weakness (the decline narration IS persisted; only the

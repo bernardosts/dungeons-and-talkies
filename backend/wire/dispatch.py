@@ -163,10 +163,10 @@ def route(input: RouteInput) -> RouteResult:
     # is refused for every type outside the exemption set.
     if (conn is None or conn.player_id is None) and mtype not in _AUTH_EXEMPT_TYPES:
         raise DispatchError("authentication required")
-    # Leg 2 (resume binding, room-match half only): the conn must be bound to
-    # the message's room. The owner_player_id sub-clause is follow-up debt
-    # (route() has no room access; it belongs in _on_resume or a contract
-    # extension).
+    # Leg 2 (resume binding): the conn must be bound to the message's room.
+    # (The owner_player_id sub-clause was ruled NOT NEEDED -- OQ-R3 in
+    # dispatch-reaper.md 5.3: identity is proven at auth by token possession;
+    # the resume frame carries no token; room-match is the entirety of leg-2.)
     if mtype == "resume" and conn is not None and conn.room_id != room_id:
         raise DispatchError("connection bound to a different room")
     # Leg 3 (DM gate): DM-only actions consult the resolver (fail-closed).
