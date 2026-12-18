@@ -6,7 +6,7 @@ backend (room/session state machine + LangGraph harness) -> MCP engine (atomic t
 persistence, event log) -> persistence. Backend-first strategy: the backend DoD is achieved,
 the wire contract is frozen, FRONTEND SLICE-1 (CLI v1) and GAP-2 units 1-6 are shipped; the encounter seam (Seam-A/B/C) is
 merged and scope.md:76 is true. The web frontend design spec (`docs/mvp/frontend-web.md`) is
-merged; implementation Units 1-5 are approved and not yet started. This file is a handoff
+merged; Unit 1 (backend DM gate) is DONE and merged; Units 2-5 are PENDING. This file is a handoff
 artifact only: current state, TODO, last-task tail, compressed Done archive.
 It is deliberately NOT a log; per-milestone history lives in git and in docs.
 
@@ -44,17 +44,19 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 
 ## Status
 
-- Master tip: `4ea4fa1` (docs: add web frontend design spec), on top of `3f5270c`
-  (continuation refresh) and `a63d041` (docs: describe live encounter context seam). Both
-  newest commits are docs-only; no code touched. Test baseline **897 passed** (re-verified).
-  `master` is 8 commits AHEAD of `origin/master` -- NOT pushed (repo is PUBLIC at
-  github.com/bernardosts/dungeons-and-talkies; push needs a go-ahead). Working tree: clean.
+- Master tip: `6961124` (feat: enforce DM-only routing for run_turn and approval (GAP-1)),
+  merged from feature/unit1-dm-gate (fast-forward; branch deleted). Test baseline **899
+  passed** (was 897; unit 1 added 2 tests: test_run_turn_raises_from_player_conn,
+  test_approval_raises_from_player_conn in tests/test_wire_dispatch.py). `master` is 10
+  commits AHEAD of `origin/master` -- push DEFERRED BY THE STAKEHOLDER ("we can push
+  later"). Working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
-- Web frontend direction DECIDED and design spec MERGED (`4ea4fa1`); implementation plan
-  (Units 1-5) APPROVED but NOT STARTED.
-- Single immediate next action: push master (needs go-ahead), then frontend Unit 1 (backend
-  DM-gate enforcement) per the localdev workflow.
+- Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): unit 1 DONE; units 2-5 PENDING.
+  Unit 2 = Vite+React+TS+Tailwind+Radix+framer-motion scaffold with build/lint/test wiring
+  (frontend-web.md section 3 / the unit plan).
+- Single immediate next action: push master (awaiting go-ahead), then frontend Unit 2 per
+  the localdev workflow.
 
 ## TODO
 
@@ -81,11 +83,12 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
   broadcasts `membership_changed` to all incl. joiner (`host_bridge.py:633-709`); player cap =
   5 (`backend/room_session.py:66-67` `_MAX_PLAYERS`, RoomFullError on 6th); the 409 guard is
   per-conn_id only (`backend/host_server.py:203-209`) so different players stream concurrently;
-  multiple rooms structurally supported (the "one room" rule is docs-only v1 scope). KEY GAP
-  (GAP-1): `run_turn` and `approval` are NOT server-enforced DM-only -- `_DM_ONLY_VERBS`
-  (`backend/wire/dispatch.py:47-53`) = {steer, cancel, dm_tool_call, session_start, room.close}
-  ONLY. Also: backend serves NO static files (only /health, /sse/{conn_id}, /inbound) -> the
-  web app is a separate origin; CORS/proxy is a deployment concern.
+  multiple rooms structurally supported (the "one room" rule is docs-only v1 scope). GAP-1
+  (key gap found in recon) is now CLOSED: `run_turn` + `approval` added to `_DM_ONLY_VERBS`
+  in unit 1 (`6961124`). Also: backend serves NO static files (only /health, /sse/{conn_id},
+  /inbound) -> the web app is a separate origin; CORS/proxy is a deployment concern.
+- **Frontend design session wrap-up**: COMPLETE (past tense) -- plan recorded and spec
+  registered in `efaeeb1` (docs: wrap up frontend design session).
 - **Stakeholder rulings** (authoritative, newest session): (a) DM-only routes MUST be enforced
   AT THE BACKEND -- "code defensively, make the necessary arrangements no matter what" ->
   GAP-1 fix = add `run_turn` + `approval` to `_DM_ONLY_VERBS` (a BACKEND unit, governed by
@@ -108,17 +111,15 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
   frontend persists its token in localStorage per the approved spec).
 - Triage item 6: deferred `character.sheet` frame + player sheet-EDIT path (frozen contract
   recorded in harness.md; canonical allowlist at data-model.md:235).
-- Opening approval / `/go` to players: currently DM-gated client-side only (GAP-1: the server
-  does not DM-gate run_turn/approval). Now SCHEDULED as frontend Unit 1 (backend DM-gate
-  enforcement) per the stakeholder ruling.
+- Opening approval / `/go` to players: GAP-1 CLOSED -- the server now DM-gates
+  run_turn/approval (unit 1, `6961124`).
 
-### (a2) Frontend implementation plan (order APPROVED, NOT started)
+### (a2) Frontend implementation plan (unit 1 DONE; units 2-5 PENDING)
 
-- Unit 1: BACKEND GATE -- add `run_turn` + `approval` to `_DM_ONLY_VERBS`
-  (backend/wire/dispatch.py:47-53) + coupled tests/docs (dispatch-reaper.md gate ladder,
-  connection-registry.md role-gate vocab). Governing docs: dispatch-reaper.md,
-  connection-registry.md.
-- Unit 2: FRONTEND SCAFFOLD -- Vite+React+TS+Tailwind in `frontend/web/`, build/lint/test wired.
+- Unit 1: BACKEND GATE -- DONE, merged `6961124` (`run_turn` + `approval` in
+  `_DM_ONLY_VERBS`, backend/wire/dispatch.py + coupled tests/docs).
+- Unit 2: FRONTEND SCAFFOLD -- Vite+React+TS+Tailwind+Radix+framer-motion scaffold,
+  build/lint/test wired.
 - Unit 3: TRANSPORT + CONNECTION -- conn_id lifecycle, SSE (EventSource), POST /inbound
   (X-Conn-Id), auth/resume, token persistence (localStorage).
 - Unit 4: JOIN/LOBBY + MULTI-PLAYER FLOW -- room.create (DM) -> invite code -> room.join
@@ -174,29 +175,34 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - B3 note: `last_seq_for` in store mode replays the room log per call (O(n) + file re-read);
   fine for MVP, revisit if history grows.
 
-## Last task (frontend design session, after `3f5270c`)
+## Last task (unit 1 DM-gate, merged `6961124`) -- record, don't re-run
 
-No code written. Design-only session: direction decided, backend recon done, spec written and
-merged. Two docs commits: `3f5270c` (continuation refresh) + `4ea4fa1` (frontend-web.md spec).
+- Pipeline: branch feature/unit1-dm-gate; `_DM_ONLY_VERBS` gained `run_turn`/`approval` with
+  verbatim "only the DM may run a turn" / "only the DM may approve" (stakeholder ruling,
+  frontend-web.md section 7); role error precedes gate-state errors. Coupled test fixes:
+  DM resolver flips in tests/test_host_bridge.py (~:1833/:1853), tests/test_wire_dispatch.py,
+  tests/test_wire_ws.py:180.
+- Same-unit doc ratification per D1 precedent: dispatch-reaper.md (ladder step 5, A.3
+  vocabulary, R-I-5 seven messages, R-I-11 amended, A3/FF-3/NG-R3);
+  connection-registry.md (5.2 seven-gate set, NG-C8 CLOSED); wire-endpoints.md (guard table);
+  frontend-api.md (3.7/3.10 error lists).
+- Independent adversarial review: PASS (14 throwaway break-tests under /tmp; full suite 899;
+  ruff + ASCII clean). Reviewer's accepted historical retentions: dispatch-reaper.md 0.1
+  pre-ladder line map (~:29) and connection-registry.md ~:425 planning bullets stay as
+  narrative; the OQ-R3 recorded ruling (~:707) cites the pre-amendment FF-3 outcome --
+  narrowly survives (reconnect/resume remains role-free); reviewer recommends a
+  parenthetical amendment as an optional follow-up only. Reviewer defects D1-D3 (docstring/
+  comment hygiene) were FIXED IN-UNIT before commit (6961124 includes them).
+- Suite/ruff/ASCII re-verified by the coordinator at the final tree before commit.
 
-- Stakeholder set FRONTEND DIRECTION: new web app, multi-player, one room (<=5 players),
-  invite-code join; multi-room out of scope. Also ruled: proper framework + rich UX; design
-  first, then code; DM-only routes enforced at the backend.
-- Read-only backend recon (report at /tmp/dnt_multiplayer_backend_recon.md): multi-client play
-  in one room is BACKEND-READY (room fan-out, join broadcast, cap=5, per-conn 409 guard all
-  verified in code). GAP-1 found: `run_turn` + `approval` absent from `_DM_ONLY_VERBS`
-  (wire/dispatch.py:47-53); backend serves no static files (separate origin for the web app).
-- `4ea4fa1` (docs): `docs/mvp/frontend-web.md` (NEW, 876 lines) merged -- the web frontend
-  design spec. Adversarially reviewed (PASS), citation nits fixed. Approved stack: React 18 +
-  Vite + TS + Tailwind, Radix primitives, framer-motion, TanStack Query + Zustand,
-  EventSource/fetch; dumb-pipe boundary honored; token in localStorage.
-- Implementation plan Units 1-5 written and order APPROVED (see TODO (a2)); NOT started.
-
-Next steps: (1) push master (8 commits ahead; needs go-ahead). (2) Begin frontend Unit 1
-(backend DM-gate enforcement) per the localdev workflow; then Units 2-5.
+Immediate next actions: (a) await stakeholder approval, then `git push` (10 commits, tip
+6961124). (b) Frontend Unit 2 per frontend-web.md -- recon first (read the spec's unit 2
+scope + frontend/ directory state), then localdev pipeline.
 
 ## Done (compressed archive -- one line per milestone; hashes are the record)
 
+- Web-frontend unit 1 (backend DM gate): GAP-1 closed, run_turn/approval DM-only at leg-3,
+  docs ratified same-unit -- merged 6961124; review PASS.
 - Engine complete: branch `feature/mcp-engine-v1` merged at `0f57b3a` (README ref `7d671b9`);
   16 v1 tools, state machine + persistence + event log, stdio transport, 80 tests.
 - Backend DoD core: state machine U1-U3; harness `77735ba`; cancel `cf8a7ca`; host dispatcher
