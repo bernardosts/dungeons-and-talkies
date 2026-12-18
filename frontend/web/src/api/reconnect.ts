@@ -17,6 +17,9 @@ export interface ReconnectOptions {
   retryDelays?: number[];
   maxAttempts?: number;
   onManual?: () => void;
+  // Called at the START of each attempt with the 1-based attempt number
+  // (unit-4c ruling: additive banner feed; everything else untouched).
+  onAttempt?: (attempt: number) => void;
 }
 
 export interface ReconnectResult {
@@ -94,7 +97,7 @@ export async function reconnect(opts: ReconnectOptions): Promise<ReconnectResult
     });
     try {
       // A lost token means a lost identity; there is no recovery path (api:93-96).
-      const token = loadToken();
+      const token = loadToken(opts.roomId);
       if (token === null) {
         throw new Error("reconnect: no persisted token");
       }
@@ -125,6 +128,9 @@ export async function reconnect(opts: ReconnectOptions): Promise<ReconnectResult
   }
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (opts.onAttempt) {
+      opts.onAttempt(attempt + 1);
+    }
     const result = await runAttempt();
     if (result !== null) {
       return result;

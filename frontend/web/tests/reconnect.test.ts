@@ -53,12 +53,13 @@ const AUTH_OK: ServerFrame = {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
-  clearTokens();
+  clearTokens("room-aabbccddeeff");
+  clearTokens("room-x");
 });
 
 describe("reconnect happy path", () => {
   it("runs open -> auth -> auth_ok -> resume and returns identity", async () => {
-    savePlayerToken("tok-123");
+    savePlayerToken("room-aabbccddeeff", "tok-123");
     const t = new FakeTransport();
     // Push auth_ok as soon as the auth frame is sent (stream already open).
     t.onSend = (_connId, frame) => {
@@ -95,7 +96,7 @@ describe("reconnect happy path", () => {
   });
 
   it("sends resume seq 0 when lastSeq is null (whole-log replay)", async () => {
-    savePlayerToken("tok-456");
+    savePlayerToken("room-x", "tok-456");
     const t = new FakeTransport();
     t.onSend = (_connId, frame) => {
       if (frame.type === "auth") {
@@ -114,7 +115,7 @@ describe("reconnect happy path", () => {
 
 describe("reconnect auth-failed error frame", () => {
   it("treats an authentication-failed error frame as attempt failure", async () => {
-    savePlayerToken("bad-tok");
+    savePlayerToken("room-x", "bad-tok");
     const t = new FakeTransport();
     t.onSend = (_connId, frame) => {
       if (frame.type === "auth") {
@@ -142,10 +143,46 @@ describe("reconnect auth-failed error frame", () => {
   });
 });
 
+describe("reconnect onAttempt callback", () => {
+  it("reports attempt numbers 1,2,3 across 3 failed attempts", async () => {
+    vi.useFakeTimers();
+    savePlayerToken("room-x", "tok-onattempt");
+    const t = new FakeTransport();
+    // No auth_ok is ever pushed: every attempt times out.
+    let seqCalls = 0;
+    const connIdFactory = (): string => {
+      seqCalls += 1;
+      return `conn-${seqCalls}`;
+    };
+    const attempts: number[] = [];
+    const pending = reconnect({
+      transport: t,
+      connIdFactory,
+      roomId: "room-x",
+      lastSeq: null,
+      timeoutMs: 5000,
+      retryDelays: [1000, 2000, 4000],
+      maxAttempts: 3,
+      onAttempt: (n: number) => {
+        attempts.push(n);
+      },
+    });
+    // Attempt 0 timeout, backoff, attempt 1, backoff, attempt 2, final backoff.
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await pending).toBeNull();
+    expect(attempts).toEqual([1, 2, 3]);
+  });
+});
+
 describe("reconnect retry policy", () => {
   it("retries on auth timeout, uses a fresh conn id per attempt, then hands off", async () => {
     vi.useFakeTimers();
-    savePlayerToken("tok-789");
+    savePlayerToken("room-x", "tok-789");
     const t = new FakeTransport();
     // No auth_ok is ever pushed: every attempt times out.
     let seqCalls = 0;
