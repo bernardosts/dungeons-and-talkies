@@ -1,32 +1,92 @@
-// GameTable shell (web:622-666 anatomy, unit-4 slice): header bar with title,
-// phase chip, seat count and roster toggle; body with the toggleable roster
-// panel, the DM invite card, and an honest stage placeholder (unit 5 renders
-// narration there). No local game state: components are folds over frames
-// (web:784-785), everything reads roomStore.
-import { useState } from "react";
+// GameTable composition (D4, web:649-684 zones): header bar (title, phase
+// chip, seats, roster toggle) / RunRibbon row + room-wide FailureBanner /
+// two-pane body (narration stage left/center; right rail = roster panel +
+// DM deck) / Chat composer bottom; ApprovalGate (DM) and ApprovalNotice
+// (player) overlay the gate state. Responsive per U9 + ruling R8: two-pane
+// at >= 1024px (lg:, NOT md:), tablet stage full width with the roster
+// drawer (unit-4 toggle behavior kept) and the DM deck as a bottom sheet,
+// mobile single column. CLOSED read-only per R1: neutral-gray phase chip +
+// "closed room: read-only replay" note, composer and DM controls disabled.
+// No local game state: components are folds over frames (web:784-785).
+import { useEffect, useState } from "react";
 import { useRoomStore, type RoomPhase } from "../../state/roomStore";
+import { useRunStore } from "../../state/runStore";
+import type { Transport } from "../../api/transport";
 import { RosterPanel } from "../roster";
 import { InviteCard } from "./inviteCard";
+import { RunRibbon, FailureBanner } from "../runLifecycle";
+import { NarrationStage } from "../narration";
+import { Chat } from "../chat";
+import { ApprovalGate, ApprovalNotice } from "../approvalGate";
+import { DmControls } from "../dmControls";
+import { SettingsDrawer } from "../settingsDrawer";
 
-// Phase chip colors (web:532 green=ACTIVE; OPEN/CLOSED per unit-4 ruling).
+export interface GameTableProps {
+  // App owns the transport (api/transport.ts) and the active conn id; the
+  // send paths (Chat, DmControls, ApprovalGate) receive them as props. Null
+  // in non-browser envs: the surface renders, sends are simply unavailable.
+  transport?: Transport | null;
+  connId?: string | null;
+}
+
+// Phase chip colors (web:532 green=ACTIVE). R1 (web:651-652): CLOSED turns
+// NEUTRAL-GRAY with the read-only note -- not red.
 const PHASE_CHIP_CLASS: Record<RoomPhase, string> = {
   OPEN: "border-parchment-dim text-parchment-dim",
   ACTIVE: "border-signal-green text-signal-green",
-  CLOSED: "border-signal-red text-signal-red",
+  CLOSED: "border-parchment-dim text-parchment-dim",
 };
 
 const PLAYER_CAP = 5; // api:273-275: room cap is 5 players.
 
-export function GameTable() {
+// U9 desktop breakpoint (web:860-861): two-pane >= 1024px (ruling R8).
+// Below it the DM deck collapses behind a labeled "DM" toggle (bottom
+// sheet); jsdom's matchMedia stub reports matches=false, so tests exercise
+// the collapsed path deterministically.
+const DESKTOP_QUERY = "(min-width: 1024px)";
+
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window.matchMedia === "function"
+      ? window.matchMedia(DESKTOP_QUERY).matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") {
+      return;
+    }
+    const query = window.matchMedia(DESKTOP_QUERY);
+    const onChange = (): void => setIsDesktop(query.matches);
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+  return isDesktop;
+}
+
+export function GameTable({ transport = null, connId = null }: GameTableProps) {
   const title = useRoomStore((s) => s.title);
   const phase = useRoomStore((s) => s.phase);
   const roster = useRoomStore((s) => s.roster);
   const isDm = useRoomStore((s) => s.isDm);
   const inviteCode = useRoomStore((s) => s.inviteCode);
   const [rosterOpen, setRosterOpen] = useState(false);
+  const [dmOpen, setDmOpen] = useState(false);
+  // web:651: the header carries a settings entry point (DM only, web:717):
+  // it opens the settings drawer holding the GateLedger + token honesty.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const isDesktop = useIsDesktop();
+  // R7: the ribbon "gate pending" chip is the reopen affordance for the
+  // visually-dismissed approval card (dismissed state lives in runStore).
+  const reopenGate = useRunStore((s) => s.reopenGate);
 
   const seats = Object.keys(roster).length;
   const chipClass = phase === null ? PHASE_CHIP_CLASS.OPEN : PHASE_CHIP_CLASS[phase];
+  const closed = phase === "CLOSED";
+  const dm = isDm === true;
+  // Send paths need both the transport and an open conn (stream-first,
+  // web:167-170); without them the interactive rails stay hidden.
+  const canSend = transport !== null && connId !== null;
+  const deckVisible = dm && (isDesktop || dmOpen) && canSend;
 
   return (
     <div className="flex min-h-screen flex-col bg-stage-bg">
@@ -40,34 +100,100 @@ export function GameTable() {
             {phase}
           </span>
         ) : null}
+        {closed ? (
+          <span
+            className="font-chrome text-xs text-parchment-dim"
+            data-testid="closed-note"
+          >
+            closed room: read-only replay
+          </span>
+        ) : null}
         <span className="font-chrome text-xs text-parchment-dim" data-testid="seats">
           {`seats ${seats}/${PLAYER_CAP}`}
         </span>
-        <button
-          type="button"
-          aria-expanded={rosterOpen}
-          aria-controls="roster-panel"
-          onClick={() => setRosterOpen((open) => !open)}
-          className="ml-auto min-h-11 min-w-11 border border-parchment-dim px-3 font-chrome text-sm text-stage-ink"
-        >
-          Roster
-        </button>
+        <div className="ml-auto flex items-center gap-2">
+          {dm && !isDesktop ? (
+            <button
+              type="button"
+              aria-expanded={dmOpen}
+              onClick={() => setDmOpen((open) => !open)}
+              className="min-h-11 min-w-11 border border-parchment-dim px-3 font-chrome text-sm text-stage-ink"
+              data-testid="dm-toggle"
+            >
+              DM
+            </button>
+          ) : null}
+          {!isDesktop ? (
+            <button
+              type="button"
+              aria-expanded={rosterOpen}
+              aria-controls="roster-panel"
+              onClick={() => setRosterOpen((open) => !open)}
+              className="min-h-11 min-w-11 border border-parchment-dim px-3 font-chrome text-sm text-stage-ink"
+            >
+              Roster
+            </button>
+          ) : null}
+          {dm ? (
+            <button
+              type="button"
+              aria-expanded={settingsOpen}
+              aria-controls="settings-drawer"
+              onClick={() => setSettingsOpen((open) => !open)}
+              className="min-h-11 min-w-11 border border-parchment-dim px-3 font-chrome text-sm text-stage-ink"
+              data-testid="settings-toggle"
+            >
+              Settings
+            </button>
+          ) : null}
+        </div>
       </header>
-      <div className="flex flex-1 flex-col gap-3 p-4 md:flex-row">
-        {rosterOpen ? (
+      <RunRibbon onReopenGate={reopenGate} />
+      <FailureBanner />
+      <div className="flex flex-1 flex-col gap-3 p-4 lg:flex-row">
+        {rosterOpen && !isDesktop ? (
           <div id="roster-panel">
             <RosterPanel />
           </div>
         ) : null}
         <main className="flex flex-1 flex-col gap-3">
-          {isDm && inviteCode !== null ? <InviteCard /> : null}
-          <section className="flex flex-1 items-center justify-center border border-parchment-dim p-6">
-            <p className="font-narration text-narration text-stage-ink">
-              the stage awaits the first turn -- unit 5 renders narration
-            </p>
-          </section>
+          <NarrationStage />
+          {/* Players are the audience: read-only gate notice, no actions
+              (web:711-714). The DM gets the interactive card instead. */}
+          {!dm ? <ApprovalNotice /> : null}
         </main>
+        <div className="flex flex-col gap-3 lg:w-96">
+          {/* web:860-861: at >= 1024px the roster is a PERSISTENT right-rail
+              panel (no header toggle); below lg it stays behind the drawer. */}
+          {isDesktop ? <RosterPanel /> : null}
+          {dm && inviteCode !== null ? <InviteCard /> : null}
+          {deckVisible ? (
+            <div
+              className={
+                isDesktop
+                  ? undefined
+                  : "fixed inset-x-0 bottom-0 z-40 max-h-[60vh] overflow-y-auto border-t border-parchment-dim bg-stage-bg p-3"
+              }
+            >
+              <DmControls
+                transport={transport}
+                connId={connId}
+                isDm={dm}
+                disabled={closed}
+              />
+            </div>
+          ) : null}
+        </div>
       </div>
+      {canSend ? <Chat transport={transport} connId={connId} disabled={closed} /> : null}
+      {/* R7: the card opens on arrival; Esc closes the visual card only and
+          the gate stays parked (ApprovalGate owns that state). */}
+      {dm && canSend ? <ApprovalGate transport={transport} connId={connId} /> : null}
+      {/* DM-only settings drawer (web:651, web:717): GateLedger + token
+          honesty. Players get no entry point at all. */}
+      {dm ? (
+        <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      ) : null}
     </div>
   );
 }

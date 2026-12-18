@@ -3,18 +3,24 @@
 // server frames folded through roomStore.applyFrame (components are folds over
 // frames, web:784-785).
 import { act, render, screen, fireEvent } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useRoomStore } from "../src/state/roomStore";
+import { useRunStore } from "../src/state/runStore";
 import { GameTable } from "../src/components/gameTable";
 import { RosterPanel } from "../src/components/roster";
 import { ReconnectBanner } from "../src/components/reconnectBanner";
 import { ErrorToast } from "../src/components/errorToast";
+import type { Transport } from "../src/api/transport";
 import type { ServerFrame } from "../src/wire/frames";
 
-// jsdom lacks matchMedia; MotionConfig reducedMotion="user" may query it.
-if (!window.matchMedia) {
-  window.matchMedia = ((query: string) => ({
-    matches: false,
+// jsdom 31 ships a native matchMedia that reports matches=true at its
+// default 1024px viewport; force matches=false so GameTable's collapsed
+// path (DM bottom sheet, roster drawer) is exercised deterministically, and
+// so MotionConfig reducedMotion="user" sees no preference. The desktop
+// describe block below pins matches=true for the >= 1024px path.
+function matchMediaStub(matches: boolean): typeof window.matchMedia {
+  return ((query: string) => ({
+    matches,
     media: query,
     onchange: null,
     addListener: () => {},
@@ -24,6 +30,8 @@ if (!window.matchMedia) {
     dispatchEvent: () => false,
   })) as unknown as typeof window.matchMedia;
 }
+
+window.matchMedia = matchMediaStub(false);
 
 function roomCreated(inviteCode: string): ServerFrame {
   return {
@@ -60,8 +68,18 @@ function state() {
   return useRoomStore.getState();
 }
 
+function fakeTransport(): Transport {
+  return {
+    open: () => {},
+    send: () => Promise.resolve(),
+    onFrame: () => () => {},
+    close: () => {},
+  };
+}
+
 beforeEach(() => {
   state().reset();
+  useRunStore.getState().reset();
   vi.restoreAllMocks();
 });
 
@@ -78,9 +96,10 @@ describe("GameTable shell", () => {
       const chip = screen.getByTestId("phase-chip");
       expect(chip.textContent).toBe(phase);
       expect(screen.getByTestId("seats").textContent).toBe("seats 0/5");
-      // Chip color ruling: OPEN parchment-dim, ACTIVE signal-green, CLOSED signal-red.
+      // Chip color ruling: OPEN parchment-dim, ACTIVE signal-green; R1
+      // (web:651-652): CLOSED turns NEUTRAL-GRAY (not red).
       const expectedColor =
-        phase === "ACTIVE" ? "text-signal-green" : phase === "CLOSED" ? "text-signal-red" : "text-parchment-dim";
+        phase === "ACTIVE" ? "text-signal-green" : "text-parchment-dim";
       expect(chip.className).toContain(expectedColor);
     },
   );
@@ -122,6 +141,128 @@ describe("GameTable shell", () => {
     });
     render(<GameTable />);
     expect(screen.queryByTestId("invite-code")).toBeNull();
+  });
+});
+
+describe("GameTable composition (D4 zones, web:649-684)", () => {
+  it("renders ribbon, stage and composer zones", () => {
+    act(() => {
+      state().applyFrame(roomCreated("IC-42"));
+    });
+    render(<GameTable transport={fakeTransport()} connId="conn-1" />);
+    expect(screen.getByTestId("ribbon-state").textContent).toBe("idle");
+    expect(screen.getByTestId("narration-stage")).toBeTruthy();
+    expect(screen.getByTestId("composer-input")).toBeTruthy();
+  });
+
+  it("CLOSED room renders the read-only note and disables composer + DM deck (R1)", () => {
+    act(() => {
+      state().applyFrame(roomCreated("IC-42"));
+      state().applyFrame(roomStatus("CLOSED"));
+    });
+    render(<GameTable transport={fakeTransport()} connId="conn-1" />);
+    expect(screen.getByTestId("closed-note").textContent).toBe(
+      "closed room: read-only replay",
+    );
+    expect((screen.getByTestId("composer-input") as HTMLInputElement).disabled).toBe(true);
+    // The deck sits behind the labeled DM toggle (collapsed path, jsdom).
+    fireEvent.click(screen.getByTestId("dm-toggle"));
+    expect((screen.getByTestId("run-turn") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("dm-tool-send") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("DM sees the deck behind the toggle; the player never does", () => {
+    act(() => {
+      state().applyFrame(roomCreated("IC-42"));
+    });
+    const { unmount } = render(<GameTable transport={fakeTransport()} connId="conn-1" />);
+    expect(screen.queryByTestId("dm-controls")).toBeNull();
+    fireEvent.click(screen.getByTestId("dm-toggle"));
+    expect(screen.getByTestId("dm-controls")).toBeTruthy();
+    unmount();
+    act(() => {
+      state().applyFrame({ type: "auth_ok", room_id: "room-1", player_id: "p-2", is_dm: false });
+    });
+    render(<GameTable transport={fakeTransport()} connId="conn-1" />);
+    expect(screen.queryByTestId("dm-toggle")).toBeNull();
+    expect(screen.queryByTestId("dm-controls")).toBeNull();
+  });
+
+  it("player sees the read-only gate notice; the DM sees the card instead", () => {
+    act(() => {
+      state().applyFrame(roomCreated("IC-42"));
+      state().applyFrame({
+        type: "auth_ok",
+        room_id: "room-1",
+        player_id: "p-2",
+        is_dm: false,
+      });
+      useRunStore.getState().applyFrame({
+        type: "pending_approval",
+        approval_id: "ap-1",
+        tool: "encounter.start",
+        summary: "Start a goblin encounter?",
+        room_id: null,
+      });
+    });
+    const { unmount } = render(<GameTable />);
+    expect(screen.getByTestId("approval-notice").textContent).toContain(
+      "the DM is deciding: encounter.start",
+    );
+    unmount();
+    act(() => {
+      state().applyFrame(roomCreated("IC-42"));
+    });
+    render(<GameTable transport={fakeTransport()} connId="conn-1" />);
+    expect(screen.queryByTestId("approval-notice")).toBeNull();
+    expect(screen.getByTestId("gate-tool").textContent).toBe("encounter.start");
+  });
+});
+
+describe("GameTable desktop path (web:860-861: persistent panels >= 1024px)", () => {
+  afterEach(() => {
+    // Restore the collapsed-path stub for the rest of the suite.
+    window.matchMedia = matchMediaStub(false);
+  });
+
+  it("DM room: roster is persistent in the right rail WITHOUT the header toggle", () => {
+    window.matchMedia = matchMediaStub(true);
+    act(() => {
+      state().applyFrame(roomCreated("IC-42"));
+      state().applyFrame(membership("dm-1", "char-9"));
+    });
+    render(<GameTable transport={fakeTransport()} connId="conn-1" />);
+    // No header toggles at >= 1024px: panels are persistent.
+    expect(screen.queryByRole("button", { name: "Roster" })).toBeNull();
+    expect(screen.queryByTestId("dm-toggle")).toBeNull();
+    // Roster visible without any toggle (right rail).
+    const roster = screen.getByRole("complementary", { name: "roster" });
+    expect(roster.textContent).toContain("dm-1");
+    // The DM deck is persistent on desktop too.
+    expect(screen.getByTestId("dm-controls")).toBeTruthy();
+  });
+
+  it("R7: the ribbon gate-pending chip reopens the dismissed approval card", () => {
+    window.matchMedia = matchMediaStub(true);
+    act(() => {
+      state().applyFrame(roomCreated("IC-42"));
+      useRunStore.getState().applyFrame({
+        type: "pending_approval",
+        approval_id: "ap-1",
+        tool: "encounter.start",
+        summary: "Start a goblin encounter?",
+        room_id: null,
+      });
+    });
+    render(<GameTable transport={fakeTransport()} connId="conn-1" />);
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // The gate stays parked: the ribbon chip is a button (reopen affordance).
+    const chip = screen.getByTestId("ribbon-state");
+    expect(chip.tagName).toBe("BUTTON");
+    fireEvent.click(chip);
+    expect(screen.getByRole("dialog")).toBeTruthy();
   });
 });
 

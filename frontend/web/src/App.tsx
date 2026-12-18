@@ -20,6 +20,7 @@ import {
 } from "./api/tokenStore";
 import { reconnect } from "./api/reconnect";
 import { useRoomStore } from "./state/roomStore";
+import { useRunStore } from "./state/runStore";
 import type { ServerFrame } from "./wire/frames";
 import { JoinScreen } from "./components/joinScreen";
 import { GameTable } from "./components/gameTable";
@@ -56,6 +57,15 @@ export function App() {
   const [toasts, setToasts] = useState<ErrorToastItem[]>([]);
   const [bannerAttempt, setBannerAttempt] = useState<number | null>(null);
   const [rejoinFailed, setRejoinFailed] = useState(false);
+  // Render mirrors of the App-owned stream (transport.ts) for the table-view
+  // send paths (Chat, DmControls, ApprovalGate receive transport + connId as
+  // props; D4 composition). transportRef stays the identity guard; these
+  // states are what the render reads.
+  const [transportState, setTransportState] = useState<Transport | null>(null);
+  // Active conn id: set on every path that opens a stream -- mount (no
+  // session), lazy submit open, rejoin success (reconnect() owns a fresh
+  // conn per attempt and reports its connId).
+  const [activeConnId, setActiveConnId] = useState<string | null>(null);
   const transportRef = useRef<Transport | null>(null);
   const openedConnIdRef = useRef<string | null>(null);
   const timersRef = useRef<number[]>([]);
@@ -78,6 +88,8 @@ export function App() {
         return null;
       }
     }
+    // Mirror the external system into render state (table-view send paths).
+    setTransportState(transportRef.current);
     return transportRef.current;
   }, []);
 
@@ -93,6 +105,7 @@ export function App() {
       const connId = newConnId();
       openedConnIdRef.current = connId;
       transport.open(connId);
+      setActiveConnId(connId);
     }
     return openedConnIdRef.current;
   }, [ensureTransport]);
@@ -107,8 +120,22 @@ export function App() {
     }
     const handleFrame = (frame: ServerFrame): void => {
       const store = useRoomStore.getState();
+      // R4: run-scoped frames (harness_state, pending_approval, narration,
+      // chat_appended events, the failed-run companion error) fold into
+      // runStore alongside roomStore.applyFrame; runStore ignores everything
+      // else (turn_complete included -- api L7).
+      const run = useRunStore.getState();
+      // The failed-run companion error (api:514-520) feeds the room-wide
+      // FailureBanner, NOT the sender-only toast stack (web:678-680). Capture
+      // the pairing BEFORE runStore consumes awaitingError.
+      const pairedFailure = frame.type === "error" && run.awaitingError;
+      run.applyFrame(frame);
       store.applyFrame(frame);
       if (frame.type === "error") {
+        if (pairedFailure) {
+          // Ribbon shows "failed", the banner shows this message verbatim.
+          return;
+        }
         const message = frame.message;
         const isJoinRefusal = JOIN_REFUSAL_PREFIXES.some((prefix) =>
           message.startsWith(prefix),
@@ -138,6 +165,13 @@ export function App() {
         return;
       }
       const record = payload as Record<string, unknown>;
+      if (frame.kind === "room_closed") {
+        // R1: payload-less signal (room_session.py:638 appends {}). The live
+        // carrier is the room_status CLOSED frame (folded by roomStore); the
+        // event confirms CLOSED on replay of a closed room (api:469, 695-696).
+        useRoomStore.setState({ phase: "CLOSED" });
+        return;
+      }
       if (frame.kind === "room_created") {
         const roomId = record.room_id;
         const title = record.title;
@@ -177,6 +211,10 @@ export function App() {
       const connId = newConnId();
       openedConnIdRef.current = connId;
       transport.open(connId);
+      // The stream is an external system; publishing its conn id to the
+      // table view is external-state sync (the rule's own subscribe case).
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setActiveConnId(connId);
     }
     // Session present: the stream is owned by reconnect() (fresh conn per
     // attempt); nothing to open here.
@@ -268,11 +306,15 @@ export function App() {
       },
     }).then((result) => {
       if (result !== null) {
+        // reconnect() owns the stream; adopt its fresh conn id for the
+        // table-view send paths (stream stays open, web:167-170).
+        openedConnIdRef.current = result.connId;
+        setActiveConnId(result.connId);
         setView("table");
         setBannerAttempt(null);
       }
     });
-  }, [session, ensureOpenStream]);
+  }, [session]);
 
   // "join again instead" link: the rejoinFailed=true path (forms return).
   const handleRejoinFallback = useCallback((): void => {
@@ -299,7 +341,7 @@ export function App() {
           <ReconnectBanner attempt={bannerAttempt} onManual={handleRejoin} />
         </div>
       ) : (
-        <GameTable />
+        <GameTable transport={transportState} connId={activeConnId} />
       )}
       {/* Review D2 fix: toasts render in BOTH views (table view has no status
           line surface; error frames must never be silently dropped). */}

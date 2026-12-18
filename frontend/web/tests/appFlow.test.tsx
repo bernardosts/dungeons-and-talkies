@@ -6,6 +6,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import { useRoomStore } from "../src/state/roomStore";
+import { useRunStore } from "../src/state/runStore";
 import { clearSession, clearTokens, savePlayerToken, saveSession } from "../src/api/tokenStore";
 
 // jsdom lacks matchMedia; MotionConfig reducedMotion="user" may query it.
@@ -85,6 +86,7 @@ function fillCreate(name: string, title: string, worldBackground = ""): void {
 
 beforeEach(() => {
   useRoomStore.getState().reset();
+  useRunStore.getState().reset();
   localStorage.clear();
   FakeEventSource.instances = [];
 });
@@ -262,6 +264,110 @@ describe("App frame routing", () => {
       vi.advanceTimersByTime(8000);
     });
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("App run-scoped routing (U5 D4)", () => {
+  function pushRoomCreated(): void {
+    act(() => {
+      FakeEventSource.instances[0]?.push(
+        JSON.stringify({
+          type: "event",
+          seq: 1,
+          kind: "room_created",
+          room_id: null,
+          payload: {
+            room_id: "room-1",
+            invite_code: "IC-42",
+            owner_token: "ot-1",
+            dm_player_id: "owner-1",
+            player_id: "owner-1",
+            title: "The tavern",
+          },
+        }),
+      );
+    });
+  }
+
+  it("a started -> complete harness_state sequence drives the ribbon", () => {
+    installFakes();
+    render(<App />);
+    pushRoomCreated();
+    expect(screen.getByTestId("ribbon-state").textContent).toBe("idle");
+    act(() => {
+      FakeEventSource.instances[0]?.push(
+        JSON.stringify({ type: "harness_state", state: "started", turn_seq: 1, room_id: null }),
+      );
+    });
+    expect(screen.getByTestId("ribbon-state").textContent).toBe("started");
+    act(() => {
+      FakeEventSource.instances[0]?.push(
+        JSON.stringify({ type: "harness_state", state: "complete", turn_seq: 1, room_id: null }),
+      );
+    });
+    expect(screen.getByTestId("ribbon-state").textContent).toBe("complete");
+  });
+
+  it("gate pending opens the ApprovalGate through App (DM)", () => {
+    installFakes();
+    render(<App />);
+    pushRoomCreated();
+    act(() => {
+      FakeEventSource.instances[0]?.push(
+        JSON.stringify({
+          type: "pending_approval",
+          approval_id: "ap-1",
+          tool: "encounter.start",
+          summary: "Start a goblin encounter?",
+          room_id: null,
+        }),
+      );
+    });
+    expect(screen.getByTestId("gate-tool").textContent).toBe("encounter.start");
+    expect(screen.getByTestId("gate-approve")).toBeTruthy();
+    // The ribbon reflects the gate state too (web:834): with onReopenGate
+    // wired (R7), the "gate pending" chip is the reopen button and carries
+    // the gated tool.
+    expect(screen.getByTestId("ribbon-state").textContent).toBe(
+      "gate pending -- encounter.start",
+    );
+  });
+
+  it("failed run + paired error shows the banner verbatim, not a toast", () => {
+    installFakes();
+    render(<App />);
+    pushRoomCreated();
+    const message = "recorded provider error: upstream closed the stream";
+    act(() => {
+      FakeEventSource.instances[0]?.push(
+        JSON.stringify({ type: "harness_state", state: "failed", turn_seq: 1, room_id: null }),
+      );
+      FakeEventSource.instances[0]?.push(
+        JSON.stringify({ type: "error", message, room_id: null }),
+      );
+    });
+    expect(screen.getByTestId("ribbon-state").textContent).toBe("failed");
+    expect(screen.getByTestId("failure-banner").textContent).toBe(message);
+    // The paired error never hits the sender-only toast stack (web:678-680):
+    // exactly one alert region (the banner) exists.
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
+
+  it("room_closed event switches the room to read-only replay (R1)", () => {
+    installFakes();
+    render(<App />);
+    pushRoomCreated();
+    expect(screen.queryByTestId("closed-note")).toBeNull();
+    act(() => {
+      // Payload-less signal (room_session.py:638 appends {}).
+      FakeEventSource.instances[0]?.push(
+        JSON.stringify({ type: "event", seq: 2, kind: "room_closed", room_id: null, payload: {} }),
+      );
+    });
+    expect(screen.getByTestId("closed-note").textContent).toBe(
+      "closed room: read-only replay",
+    );
+    expect(screen.getByTestId("phase-chip").textContent).toBe("CLOSED");
   });
 });
 
