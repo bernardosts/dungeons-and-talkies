@@ -52,11 +52,10 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 
 ## Status
 
-- Master tip: `6574376` (feat(web): unit 5 -- game table + narration + approval/DM
-  controls), merged from feature/unit5-game-table (fast-forward; branch deleted). Test
+- Master tip: `ccbabb0` (feat: docker compose deployment behind caddy edge). Test
   baseline: pytest **899 passing** (repo lane) + vitest **161 passing** (frontend/web lane,
-  `npm run test`). `master` is 17 commits AHEAD of `origin/master` -- push DEFERRED BY
-  THE STAKEHOLDER. Working tree: clean.
+  `npm run test`). `master` is PUSHED and in sync with `origin/master` (stakeholder
+  authorized the push 2026-02; range d591a33..ccbabb0). Working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
 - Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): ALL DONE. The web frontend
@@ -185,7 +184,27 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - B3 note: `last_seq_for` in store mode replays the room log per call (O(n) + file re-read);
   fine for MVP, revisit if history grows.
 
-## Last task (unit 5 game table + narration + approval/DM controls, merged `6574376`) -- record, don't re-run
+## Last task (docker deployment + DEPLOY.md, merged `ccbabb0`) -- record, don't re-run
+
+- Stakeholder asked for: docker/ folder, compose env, Makefile (start/stop/tear-down/
+  status), caddy reverse proxy, DEPLOY.md, review, live start + smoke + tear-down, commit
+  AND PUSH (push authorized this time -- all history pushed).
+- Topology per frontend-web.md sec 9.2 option A (recon: /tmp/dnt_docker_recon.md): caddy
+  serves built SPA (node:22-alpine build stage -> /srv) AND proxies /sse, /inbound, /health
+  to backend :8000 (python:3.11-slim, `python -m backend.main`, engine subprocess same
+  image). One-origin => relative URLs work, no CORS. Edge port 8090 (8080 occupied by the
+  LLM server). Volume dnt-data survives tear-down. Makefile targets: start/stop/tear-down/
+  status/smoke/logs; .env optional (ENV_FILE wildcard guard).
+- DEPLOY.md (116 lines) reviewed by independent agent: PASS, 42/42 mechanical checks
+  (/tmp/dnt_deploy_review.md).
+- LIVE RUN: start -> both containers healthy; smoke -> health PASS / index PASS / SSE PASS
+  (stream stayed open); tear-down -> clean, volume preserved. Logs: /tmp/dnt_docker_*.txt.
+
+Immediate next actions: none queued. Web frontend plan COMPLETE, docker deployment shipped
+and pushed. Remaining backlog is the deferred list in sections (b)/(c) below; nothing is
+queued unless the stakeholder picks one.
+
+## Unit 5 record (game table, merged `6574376`) -- compressed
 
 - Digest-first: /tmp/dnt_u5_digest.md (12 sections, 3 carried-over unknowns resolved with
   backend evidence, 8 rulings R1-R8, 4-way implementer split D1-D4). All digest anchors
@@ -205,13 +224,11 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - runStore gate-ledger now records all four "how" values (approve/reject after send resolves,
   steer-veto after steer send, reaped on watchdog frame while gate open).
 
-Immediate next actions: (a) await stakeholder approval, then `git push` (17 commits, tip
-6574376). (b) The web frontend plan is COMPLETE -- no further frontend units. Remaining
-backlog is the deferred list in sections (b)/(c) below; nothing is queued unless the
-stakeholder picks one.
-
 ## Done (compressed archive -- one line per milestone; hashes are the record)
 
+- Docker deployment + DEPLOY.md: caddy one-origin edge (SPA + /sse,/inbound,/health proxy),
+  backend image (uvicorn + engine subprocess), volume-backed data, Makefile start/stop/
+  tear-down/status/smoke/logs -- merged ccbabb0; doc review PASS 42/42; live smoke all PASS.
 - Web-frontend unit 5 (game table + narration + approval/DM controls): RunStore machine,
   ribbon/banner, stage, composer, approval gate, DM deck, settings drawer + GateLedger --
   merged 6574376; reviews A+B BLOCK -> all defects fixed + proven; 161 vitest tests.
