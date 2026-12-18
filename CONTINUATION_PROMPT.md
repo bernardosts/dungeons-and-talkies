@@ -6,7 +6,7 @@ backend (room/session state machine + LangGraph harness) -> MCP engine (atomic t
 persistence, event log) -> persistence. Backend-first strategy: the backend DoD is achieved,
 the wire contract is frozen, FRONTEND SLICE-1 (CLI v1) and GAP-2 units 1-6 are shipped; the encounter seam (Seam-A/B/C) is
 merged and scope.md:76 is true. The web frontend design spec (`docs/mvp/frontend-web.md`) is
-merged; Units 1-2 are DONE and merged; Units 3-5 are PENDING. This file is a handoff
+merged; Units 1-3 are DONE and merged; Units 4-5 are PENDING. This file is a handoff
 artifact only: current state, TODO, last-task tail, compressed Done archive.
 It is deliberately NOT a log; per-milestone history lives in git and in docs.
 
@@ -43,20 +43,24 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
   independently (re-runs tests, reproduces reviewer claims) before committing.
 - Operational note: frontend lane commands run inside frontend/web (`npm run build/lint/test`);
   node v26.14.0 via nvm.
+- Operational note: frontend review convention -- reviewer break-tests go in
+  `frontend/web/tests/__review_break.test.ts` temporarily, then deleted (git status verified
+  clean).
 
 ## Status
 
-- Master tip: `16cb427` (feat: scaffold web frontend (Vite+React+TS+Tailwind+Radix+motion)
-  -- unit 2), merged from feature/unit2-frontend-scaffold (fast-forward; branch deleted).
-  Test baseline: pytest **899 passing** (repo lane) + vitest **1 passing** (frontend/web
-  lane, `npm run test`). `master` is 12 commits AHEAD of `origin/master` -- push DEFERRED
-  BY THE STAKEHOLDER. Working tree: clean.
+- Master tip: `0590f1b` (feat: web transport + connection (SSE, inbound, auth/resume,
+  tokens) -- unit 3), merged from feature/unit3-transport-connection (fast-forward; branch
+  deleted). Test baseline: pytest **899 passing** (repo lane) + vitest **39 passing**
+  (frontend/web lane, `npm run test`). `master` is 13 commits AHEAD of `origin/master` --
+  push DEFERRED BY THE STAKEHOLDER. Working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
-- Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): units 1-2 DONE; units 3-5
-  PENDING. Unit 3 = TRANSPORT + CONNECTION (conn_id lifecycle, SSE EventSource,
-  POST /inbound X-Conn-Id, auth/resume, token persistence localStorage).
-- Single immediate next action: push master (awaiting go-ahead), then frontend Unit 3 per
+- Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): units 1-3 DONE; units 4-5
+  PENDING. Unit 4 = JOIN/LOBBY + MULTIPLAYER FLOW (room.create DM -> invite code ->
+  room.join -> membership_changed roster). Unit 5 = GAME TABLE + NARRATION +
+  APPROVAL/DM CONTROLS.
+- Single immediate next action: push master (awaiting go-ahead), then frontend Unit 4 per
   the localdev workflow.
 
 ## TODO
@@ -115,14 +119,15 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - Opening approval / `/go` to players: GAP-1 CLOSED -- the server now DM-gates
   run_turn/approval (unit 1, `6961124`).
 
-### (a2) Frontend implementation plan (units 1-2 DONE; units 3-5 PENDING)
+### (a2) Frontend implementation plan (units 1-3 DONE; units 4-5 PENDING)
 
 - Unit 1: BACKEND GATE -- DONE, merged `6961124` (`run_turn` + `approval` in
   `_DM_ONLY_VERBS`, backend/wire/dispatch.py + coupled tests/docs).
 - Unit 2: FRONTEND SCAFFOLD -- DONE, merged `16cb427` (Vite+React+TS+Tailwind+Radix+motion
   scaffold under frontend/web/, build/lint/test wired).
-- Unit 3: TRANSPORT + CONNECTION -- conn_id lifecycle, SSE (EventSource), POST /inbound
-  (X-Conn-Id), auth/resume, token persistence (localStorage).
+- Unit 3: TRANSPORT + CONNECTION -- DONE, merged `0590f1b` (conn_id lifecycle, SSE
+  (EventSource), POST /inbound (X-Conn-Id), auth/resume, token persistence localStorage;
+  vitest baseline 39).
 - Unit 4: JOIN/LOBBY + MULTI-PLAYER FLOW -- room.create (DM) -> invite code -> room.join
   (players) -> membership_changed roster.
 - Unit 5: GAME TABLE + NARRATION + APPROVAL/DM CONTROLS -- rich UI (theatrical narration
@@ -176,31 +181,35 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - B3 note: `last_seq_for` in store mode replays the room log per call (O(n) + file re-read);
   fine for MVP, revisit if history grows.
 
-## Last task (unit 2 frontend scaffold, merged `16cb427`) -- record, don't re-run
+## Last task (unit 3 web transport + connection, merged `0590f1b`) -- record, don't re-run
 
-- Pipeline: branch feature/unit2-frontend-scaffold; scaffold confined to frontend/web/
-  (guardrail frontend-web.md section 2.2) + .gitignore 2 lines. Stack: React 19.3 /
-  Vite 8.4 / Tailwind 4.3 (CSS-first @theme) / motion 15 / @radix-ui/react-dialog /
-  @tanstack/react-query / zustand / vitest 5 / eslint 10 + typescript-eslint 8.
-- U1 candlelit-stage tokens in @theme, six roles; WCAG AA contrast independently
-  recomputed at review (all >= 4.5:1, exact match to index.css claims). Placeholder tree
-  per spec 3.1 for units 3-5.
-- Independent adversarial review: PASS (zero defects; judgment calls J1-J4 accepted:
-  motion package name, dead room branch in placeholder, dialog-only Radix for now,
-  lockfile-in-commit verified).
-- Same session: 4 frontend agent skills installed at user level (~/.pi/agent/skills/:
-  shadcn, frontend-design, vercel-composition-patterns, web-design-guidelines) after an
-  independent security audit (43 files, zero flags; quarantine was /tmp/skill-quarantine).
+- Wire layer: 13 client / 8 server typed frames + strict parser (seq anchor last-wins).
+- api leaves: fresh conn_id per attempt; one-time token localStorage persistence,
+  storage-denial-safe.
+- Transport: EventSource + POST /inbound X-Conn-Id; stream-first; 400/409 TransportError;
+  malformed frames warn-skip.
+- Reconnect recipe: fresh conn -> sse -> auth -> auth_ok -> resume; 3 attempts at
+  1s/2s/4s, then manual.
+- Independent adversarial review: PASS -- 19/19 throwaway break-tests
+  (/tmp/dnt_unit3_review.md); frame types cross-checked vs backend/wire/messages.py;
+  8 non-blocking judgment calls recorded there (notably: reconnect fast-fails only on
+  "authentication failed" prefix; emit lacks per-subscriber try/catch; edit-requires-edits
+  client type stricter than backend).
+- Wire-contract digest for implementers at /tmp/dnt_u3_digest.md (13+8 types, 34 verbatim
+  fixture frames, 3 AMBIGUOUS: room_closed payload, edits shape, chat_appended keys -- all
+  unit-5 concerns).
 
-Immediate next actions: (a) await stakeholder approval, then `git push` (12 commits, tip
-16cb427). (b) Frontend Unit 3 (TRANSPORT + CONNECTION) -- implementer brief should anchor on
-docs/mvp/frontend-api.md (frames api:100-605, seq/anchoring api:609-624, lifecycle
-api:83-98, limitations api:685-720) and the recon brief /tmp/dnt_units25_brief.md if still
-present; headless Firefox 162 available for later UI units (spec silent on E2E driver;
-ms-playwright cache exists, nothing installed).
+Immediate next actions: (a) await stakeholder approval, then `git push` (13 commits, tip
+0590f1b). (b) Frontend Unit 4 (JOIN/LOBBY + MULTIPLAYER FLOW) -- recon the join/lobby +
+roster UX requirements in docs/mvp/frontend-web.md (views, flows, error states) into a
+digest BEFORE implementing; the unit 3 modules (transport/reconnect/tokenStore/frames/seq)
+are the foundation -- unit 4 wires them into the join/lobby views.
 
 ## Done (compressed archive -- one line per milestone; hashes are the record)
 
+- Web-frontend unit 3 (transport + connection): 13/8 typed frames + strict parser, SSE +
+  inbound, auth/resume + reconnect, token localStorage -- merged 0590f1b; review PASS
+  (19/19 break-tests).
 - Web-frontend unit 2 (scaffold): Vite+React+TS+Tailwind+Radix+motion wired, build/lint/test
   green, U1 tokens + AA contrast -- merged 16cb427; review PASS.
 - Web-frontend unit 1 (backend DM gate): GAP-1 closed, run_turn/approval DM-only at leg-3,
