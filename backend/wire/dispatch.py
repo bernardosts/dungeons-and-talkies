@@ -14,11 +14,14 @@ Wire-contract gate ladder enforced here, in order:
   ``{"room.create", "room.join", "auth"}``.
 * Resume binding: ``resume`` is refused unless the connection is bound to the
   message's room (``conn.room_id`` matches ``message.room_id``).
-* DM gate: ``steer``, ``cancel``, ``dm_tool_call``, ``session_start``, and
-  ``room.close`` are refused unless ``RouteInput.resolve_is_dm(conn)``
-  returns True (``"only the DM may ..."`` vocabulary).
-* ``run_turn`` requires the room's gate to be closed (``registry.has_gate``).
-* ``approval`` requires an open gate.
+* DM gate: ``steer``, ``cancel``, ``dm_tool_call``, ``session_start``,
+  ``room.close``, ``run_turn``, and ``approval`` are refused unless
+  ``RouteInput.resolve_is_dm(conn)`` returns True (``"only the DM may ..."``
+  vocabulary; ``run_turn``/``approval`` added per the GAP-1 ruling,
+  frontend-web.md section 7).
+* ``run_turn`` (DM-reachable) requires the room's gate to be closed
+  (``registry.has_gate``), checked after the DM gate.
+* ``approval`` (DM-reachable) requires an open gate, checked after the DM gate.
 
 ``route`` returns a :class:`RouteResult` for every message type, including
 unknown types (``UNKNOWN``), so the caller can decide how to handle an
@@ -42,14 +45,17 @@ from .session_registry import Connection, ConnectionRegistry
 # A.2.2): an unauthenticated conn sends the auth frame to become one.
 _AUTH_EXEMPT_TYPES = frozenset({"room.create", "room.join", "auth"})
 
-# Leg-3 DM-only message types and their refusal vocabulary (the strings are
-# unchanged from the pre-ladder role gates).
+# Leg-3 DM-only message types and their refusal vocabulary (the original five
+# strings are unchanged from the pre-ladder role gates; run_turn/approval were
+# added per the GAP-1 ruling, frontend-web.md section 7).
 _DM_ONLY_VERBS = {
     "steer": "only the DM may steer",
     "cancel": "only the DM may cancel",
     "dm_tool_call": "only the DM may call tools",
     "session_start": "only the DM may start a session",
     "room.close": "only the DM may close the room",
+    "run_turn": "only the DM may run a turn",
+    "approval": "only the DM may approve",
 }
 
 

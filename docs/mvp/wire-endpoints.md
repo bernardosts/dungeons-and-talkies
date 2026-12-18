@@ -57,13 +57,18 @@ These guards raise `DispatchError` (delivered to the client as an `error` event)
 
 | message | rule |
 |---|---|
-| `run_turn` | requires the room's gate to be **closed** (no open approval). |
-| `approval` | requires an **open** gate. |
+| `run_turn` | DM-only (`conn.role == Role.DM`); requires the room's gate to be **closed** (no open approval). |
+| `approval` | DM-only (`conn.role == Role.DM`); requires an **open** gate. |
 | `steer` | DM-only (`conn.role == Role.DM`). |
 | `cancel` | DM-only (`conn.role == Role.DM`). |
 | `dm_tool_call` | DM-only (`conn.role == Role.DM`). |
 | `session_start` | DM-only (`conn.role == Role.DM`). |
 | `room.close` | DM-only (`conn.role == Role.DM`). |
+
+The DM-only set is seven: `run_turn` and `approval` joined the five originals per the GAP-1
+ruling (frontend-web.md section 7). The DM-role check runs BEFORE the gate-state checks, so a
+non-DM sender receives the role error ("only the DM may run a turn" / "only the DM may approve")
+even when the gate-state check would also fail.
 
 Unknown wire `type` values never reach `dispatch.route()` on either deployed transport: inbound parsing (`from_json`, run first on both `POST /inbound` and the WS transport) raises `UnknownMessageType`, reported to the client as an `error` event ("unknown message type: ..."). The `UNKNOWN` route in `dispatch.route()` exists for programmatic callers but is unreachable from the wire.
 

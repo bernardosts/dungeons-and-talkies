@@ -415,16 +415,17 @@ inbound frame
 
 ### 5.2 What changes vs dispatch.py:154-182 (contract; dispatch implements)
 
-- The five DM gates today read `conn.role != Role.DM`
-  (dispatch.py:154, 162, 170, 176, 182). Each becomes:
+- The DM gate set is seven: the five originals read `conn.role != Role.DM`
+  (dispatch.py:154, 162, 170, 176, 182); `run_turn` and `approval` join the
+  DM-only set per the GAP-1 ruling (frontend-web.md section 7). Each becomes:
   authenticated? -> resolve Player via conn.player_id -> `player.is_dm`.
   Error messages keep today's vocabulary ("only the DM may ...").
 - A new AUTHENTICATION gate precedes ALL of them: unauthenticated conn +
   any handler outside {room.create, room.join, auth} -> DispatchError
   "authentication required". `run_turn` (not role-gated today,
   dispatch.py:157-159) and `approval` (:165-167) GAIN the authentication
-  requirement (they lose nothing else; whether `approval` also gains a
-  role gate stays as today, NG-C8).
+  requirement AND the DM role gate (GAP-1 ruling, frontend-web.md section 7;
+  NG-C8 CLOSED): "only the DM may run a turn" / "only the DM may approve".
 - `route()`'s `conn` parameter semantics change from "role carrier" to
   "authenticated binding carrier"; RouteInput needs the room
   (manager/RoomSession) or an injected identity-resolver callable so the
@@ -693,9 +694,9 @@ NG-C6. TOKEN ROTATION / REVOCATION / EXPIRY: room-player.md NG-1 (lost
        revocation path is added.
 NG-C7. ROOM SWITCHING on one conn (join/create/auth on an
        authenticated conn is a formal error, 6.1).
-NG-C8. `approval` ROLE-GATING (whether players may approve): stays as
-       today (not role-gated, dispatch.py:165-167); the dispatch unit
-       may revisit; only the authentication requirement is added here.
+NG-C8. `approval` ROLE-GATING (whether players may approve): CLOSED --
+       stakeholder ruling (frontend-web.md section 7, GAP-1): approval is
+       DM-only ("only the DM may approve").
 NG-C9. WIRE MESSAGE SCHEMAS (the auth frame's exact fields/validation)
        and docs/mvp/frontend-api.md updates: WIRE unit (IA-C5).
 NG-C10. Server-side stream takeover (the rejected OQ-C1 alternative (b)):

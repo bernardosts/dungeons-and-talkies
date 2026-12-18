@@ -177,7 +177,13 @@ def test_open_gate_then_run_turn_emits_error_event() -> None:
         errors.append(message)
         return [Error(message=message)]
 
-    session = WebSocketSession(conn, adapter, registry, sink=sink)
+    session = WebSocketSession(
+        conn,
+        adapter,
+        registry,
+        sink=sink,
+        resolve_is_dm=lambda c: True,  # DM conn: the gate-state check fires
+    )
     session.register_error_handler(err_handler)
 
     frames = asyncio.run(_serve(session, conn, sink))

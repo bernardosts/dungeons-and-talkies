@@ -281,8 +281,9 @@ The handler itself returns zero frames. What arrives (room-wide, in order) comes
 itself: `harness_state` `started` (or `queued` if the room is busy), then narration/events, and
 finally `complete` / `failed` / `canceled` (section 4.4).
 
-Errors: routing rejects while a gate is open ("run_turn requires no open gate"); non-ACTIVE room
--> `error` "session not started"; unknown room -> "unknown room_id: ...".
+Errors: routing rejects non-DM senders ("only the DM may run a turn"); routing rejects while a
+gate is open ("run_turn requires no open gate"); non-ACTIVE room -> `error` "session not
+started"; unknown room -> "unknown room_id: ...".
 
 ### 3.8 `cancel` -- abort the running turn (DM-only)
 
@@ -345,7 +346,8 @@ Returns: zero frames from the handler. The lifecycle follows: room-wide
 `harness_state` `gate_resolved`, then the run continues (`started` narration ... `complete`) or
 fails. A declined gate leaves no durable trace (section 7, L5).
 
-Errors: routing requires an open gate ("approval requires an open gate").
+Errors: routing rejects non-DM senders ("only the DM may approve"); routing requires an open
+gate ("approval requires an open gate").
 
 ### 3.11 `room.leave` -- leave the room
 

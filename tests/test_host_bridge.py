@@ -1833,7 +1833,7 @@ def test_pending_approval_makes_approval_route() -> None:
             message=Approval(approval_id="a1", decision="approve", room_id=rid),
             conn=dm,
             registry=registry,
-            resolve_is_dm=lambda c: False,  # never called (approval has no DM gate)
+            resolve_is_dm=lambda c: True,  # DM conn: leg-3 passes, approval routes
         )
     )
     assert result.action == DispatchAction.APPROVAL
@@ -1853,7 +1853,7 @@ def test_run_turn_route_raises_while_gate_open() -> None:
                 message=RunTurn(room_id=rid),
                 conn=conn,
                 registry=registry,
-                resolve_is_dm=lambda c: False,  # never called (run_turn has no DM gate)
+                resolve_is_dm=lambda c: True,  # DM conn: leg-3 passes, open-gate check reached
             )
         )
     assert str(excinfo.value) == "run_turn requires no open gate"

@@ -172,7 +172,8 @@ interface, to be consumed once that unit's implementation lands.
         resolve_is_dm: Callable[[Connection | None], bool]
 
     It is REQUIRED (no default). route() replaces the five `conn.role != Role.DM` checks with
-    `not input.resolve_is_dm(conn)`. The auth gate (A.2) guarantees conn is not None and
+    `not input.resolve_is_dm(conn)` (the gated set is now seven: run_turn/approval added per
+    the GAP-1 ruling, frontend-web.md section 7). The auth gate (A.2) guarantees conn is not None and
     conn.player_id is not None before any DM gate is reachable; the `Connection | None`
     parameter type exists only for defense in depth (the ws_transport call site).
 
@@ -267,9 +268,11 @@ interface, to be consumed once that unit's implementation lands.
        the string "connection bound to a different room" -- a RATIFIED 6.2 row
        (OQ-R1, section 5.3). The check lives in dispatch.py (it is a pure field comparison;
        the bridge handler never sees the mismatched frame).
-    4. the five DM gates, each now `not input.resolve_is_dm(conn)`, messages verbatim (A.1).
-    5. run_turn / approval open-gate gates (messages unchanged; the auth gate already
-       covered their identity requirement -- role-free by design, unchanged).
+    4. the five original DM gates, each now `not input.resolve_is_dm(conn)`, messages verbatim (A.1).
+    5. run_turn / approval: now ALSO carry the leg-3 DM gate (stakeholder ruling,
+       frontend-web.md section 7, GAP-1 closure: "only the DM may run a turn" /
+       "only the DM may approve"); their open-gate checks remain and are now
+       reachable only by the DM.
 
 PRECEDENCE RULING (order is normative for combined cases):
     (1) TRANSPORT-LEVEL PARSE ERRORS WIN -- from_json runs BEFORE route()
@@ -288,9 +291,10 @@ PRECEDENCE RULING (order is normative for combined cases):
     A truly unparsable frame from an unauthenticated conn still yields
     the transport parse error -- (1) precedes (3).
 
-Note on approval (dispatch.py:165-167): it remains NOT role-gated. Any AUTHENTICATED player
-may approve a gate inside the window. That is the current posture and out of scope here
-(connection-registry.md NG-C8 territory); reaper-relevant consequence noted in section 2.3.
+Note on approval (dispatch.py:175-176): approval IS role-gated -- DM-only ("only the DM
+may approve") per the stakeholder ruling (frontend-web.md section 7; GAP-1 closure).
+NG-C8 is CLOSED. The reaper-relevant consequence (section 2.2, A3) correspondingly no
+longer includes approval by non-DM players.
 
 #### A.2.3 What the 409 becomes under fresh-conn_id-per-stream (OQ-C1(a), RULED)
 
@@ -330,8 +334,12 @@ Dispatch layer OWNS (must be verbatim):
     "only the DM may call tools"         (unchanged)
     "only the DM may start a session"    (unchanged)
     "only the DM may close the room"     (unchanged)
-    "run_turn requires no open gate"     (unchanged)
-    "approval requires an open gate"     (unchanged)
+    "only the DM may run a turn"         (leg-3 DM gate, GAP-1 ruling,
+                                          frontend-web.md section 7)
+    "only the DM may approve"            (leg-3 DM gate, GAP-1 ruling,
+                                          frontend-web.md section 7)
+    "run_turn requires no open gate"     (unchanged; DM-reachable only)
+    "approval requires an open gate"     (unchanged; DM-reachable only)
 
 Transport layer OWNS:
 
@@ -408,11 +416,11 @@ Costs / consequences (all verified, none hypothetical):
 - A2. Decline is invisible in structured form on replay (limitation 6). A reconnecting DM
       reconstructs "what happened while I was gone" only from narration text and the absence
       of their own decision.
-- A3. Escape hatches while the DM is absent: approval by ANY authenticated player within
-      the window (approval is not role-gated, :165-167); cancel is DM-gated (:162-163) and
-      room.close is DM-gated (:182-183), so with the DM absent the reaper is the ONLY
-      guaranteed unblock. That is precisely harness.md:293's stated design intent ("so 3-4
-      async players are not blocked by one absent DM").
+- A3. Escape hatches while the DM is absent: none. Approval is DM-only (stakeholder
+      ruling, GAP-1 closure, frontend-web.md section 7), cancel is DM-gated (:162-163) and
+      room.close is DM-gated (:182-183), so with the DM absent the 30 s reaper auto-decline
+      is the ONLY guaranteed unblock. This matches harness.md:293's stated design intent
+      ("so 3-4 async players are not blocked by one absent DM").
 - A4. The Connection design makes "DM absent" recoverable, which shrinks the problem:
       token auth + fresh conn_id (C-I-5/C-I-8) means the DM can drop, reconnect, re-auth,
       and resume INSIDE the window; the resume snapshot re-emits the held pending_approval
@@ -556,9 +564,10 @@ R-I-4  (fail-closed resolver). For any of: conn is None, conn.player_id is None,
        conn.room_id is None, unknown room_id, missing player -- resolve_is_dm returns
        False, and the gated sender receives its verbatim "only the DM may ..." error.
        A closed room still resolves (rooms are never removed from the manager on close).
-R-I-5  (verbatim DM messages). The five gate messages ("only the DM may steer",
+R-I-5  (verbatim DM messages). The seven gate messages ("only the DM may steer",
        "only the DM may cancel", "only the DM may call tools", "only the DM may start a
-       session", "only the DM may close the room") are byte-identical pre- and post-change.
+       session", "only the DM may close the room", "only the DM may run a turn",
+       "only the DM may approve") are byte-identical pre- and post-change.
 R-I-6  (inbound 400). POST /inbound with a header value absent from the registry returns
        HTTP 400 with body {"error": "missing or unknown connection id (X-Conn-Id)"} and
        creates NO registry record; a valid conn_id that is unauthenticated still passes
@@ -575,8 +584,10 @@ R-I-9  (no new persisted kinds in v1). _EMIT_PERSISTABLE_KINDS is unchanged in v
        "gate outcome is persisted with a fold arm and is included in resume replay".)
 R-I-10 (late decision safety). A set_room_decision arriving after a reaper timeout or
        after run end is a no-op: never an exception, never a frame for the resolved gate.
-R-I-11 (approval stays auth-only). approval remains open to any AUTHENTICATED connection
-       (no role gate) in v1; the auth gate from R-I-1 is its only identity requirement.
+R-I-11 (approval role-gated). approval requires authentication AND the DM role: the auth
+       gate from R-I-1 plus the leg-3 DM gate ("only the DM may approve"). SUPERSEDES the
+       prior auth-only posture (stakeholder ruling, frontend-web.md section 7; GAP-1
+       closure; connection-registry.md NG-C8 CLOSED).
 R-I-12 (resume binding). resume with conn.room_id != msg.room_id raises DispatchError and
        no handler runs; the mismatch string is the ratified OQ-R1 string (verbatim).
 
@@ -595,9 +606,11 @@ FF-2  DM drops at gate open, reconnects within 30 s:
        re-emits held pending_approval -> DM approves/steers -> decision resolves the parked
        future -> normal post-decision path (:361-380). No reaper fire.
 
-FF-3  Non-DM player reconnects and approves inside the window:
-       SUCCEEDS today and stays succeeding in v1 (R-I-11). Flagged, not fixed: role-gating
-       approval is out of this unit's scope (see non-goals).
+FF-3  Non-DM player reconnects and sends approval inside the window:
+       REFUSED at the leg-3 DM gate -- verbatim "only the DM may approve" (R-I-11 as
+       amended; GAP-1 ruling, frontend-web.md section 7). The refusal touches no state:
+       the gate keeps its reaper deadline (cf. FF-4); the 30 s auto-decline remains the
+       only guaranteed unblock while the DM is absent (see A3).
 
 FF-4  Resolver cannot resolve a DM gate (stale player_id, room missing):
        fail-closed (R-I-4) -> verbatim "only the DM may ..." error to sender; run state
@@ -636,8 +649,8 @@ FF-9  room.close repeat by DM after first close:
 - NG-R1: Implementing OPTION B (reconnect-aware parking). Analyzed, rejected for v1.
 - NG-R2: Making the reaper timeout configurable (env/ctor). Named-constant lift only (D-1);
   value stays 30.0. Configurable knobs are a later, separately justified change.
-- NG-R3: Role-gating `approval` (FF-3 posture retained). Owner: Connection/security
-  follow-up unit; raising it here would reopen a ruled scope.
+- NG-R3: Role-gating `approval`: CLOSED by the stakeholder ruling (GAP-1,
+  frontend-web.md section 7) -- approval is DM-only (R-I-11 as amended); see FF-3.
 - NG-R4: Any keepalive/ping protocol to detect "DM absent" faster. Absence detection for
   the DM is a Room/Connection concern; the reaper does not consume it in v1.
 - NG-R5: Changing the live-vs-persisted split beyond what A already implies. D1 is scoped
@@ -690,7 +703,7 @@ OQ-R1). An owner_player_id check at the resume gate would be an authorization
 policy ("owner-only resume"), contradicted by every ratified gate:
 connection-registry.md 3.5/IA-C1/3.7 (resume = auth + room-binding; role only
 shapes replay filtering), host-bridge.md 4(a)/4(d)/6.1 (resume is not among the
-five DM gates; fail-closed "treat as player" presupposes player connections),
+seven DM gates; fail-closed "treat as player" presupposes player connections),
 dispatch-reaper.md FF-3 (non-DM player reconnect succeeds in v1), room-player.md
 4.3 ("possession of the token is identity"). The room-match half IS the
 entirety of leg-2. No code change; the dispatch.py debt comment is retired by

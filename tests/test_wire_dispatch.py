@@ -205,8 +205,15 @@ def test_steer_raises_when_conn_is_none() -> None:
 
 def test_run_turn_routes_when_gate_is_closed() -> None:
     registry = _registry()
-    conn = _auth(registry, "conn-1")
-    result = route(_input(RunTurn(room_id="room-1"), registry, conn=conn))
+    conn = _auth(registry, "conn-dm", player_id="p-dm")
+    result = route(
+        _input(
+            RunTurn(room_id="room-1"),
+            registry,
+            conn=conn,
+            resolve_is_dm=lambda c: True,
+        )
+    )
 
     assert result.action == DispatchAction.RUN_TURN
     assert result.room_id == "room-1"
@@ -216,22 +223,47 @@ def test_run_turn_routes_when_gate_is_closed() -> None:
 def test_run_turn_raises_when_gate_is_open() -> None:
     registry = _registry()
     registry.open_gate("room-1")
-    conn = _auth(registry, "conn-1")
+    conn = _auth(registry, "conn-dm", player_id="p-dm")
     with pytest.raises(DispatchError) as excinfo:
-        route(_input(RunTurn(room_id="room-1"), registry, conn=conn))
+        route(
+            _input(
+                RunTurn(room_id="room-1"),
+                registry,
+                conn=conn,
+                resolve_is_dm=lambda c: True,
+            )
+        )
 
     assert str(excinfo.value) == "run_turn requires no open gate"
+
+
+def test_run_turn_raises_from_player_conn() -> None:
+    """run_turn is DM-only; an authenticated PLAYER conn is refused at the
+    leg-3 DM gate, before the leg-4 gate-state check."""
+    registry = _registry()
+    conn = _auth(registry, "conn-2", player_id="p-player")
+    with pytest.raises(DispatchError) as excinfo:
+        route(
+            _input(
+                RunTurn(room_id="room-1"),
+                registry,
+                conn=conn,
+            )
+        )
+
+    assert str(excinfo.value) == "only the DM may run a turn"
 
 
 def test_approval_routes_when_gate_is_open() -> None:
     registry = _registry()
     registry.open_gate("room-1")
-    conn = _auth(registry, "conn-1")
+    conn = _auth(registry, "conn-dm", player_id="p-dm")
     result = route(
         _input(
             Approval(approval_id="a1", decision="accept", room_id="room-1"),
             registry,
             conn=conn,
+            resolve_is_dm=lambda c: True,
         )
     )
 
@@ -243,7 +275,27 @@ def test_approval_routes_when_gate_is_open() -> None:
 def test_approval_raises_when_gate_is_closed() -> None:
     registry = _registry()
     registry.close_gate("room-1")
-    conn = _auth(registry, "conn-1")
+    conn = _auth(registry, "conn-dm", player_id="p-dm")
+    with pytest.raises(DispatchError) as excinfo:
+        route(
+            _input(
+                Approval(approval_id="a1", decision="accept", room_id="room-1"),
+                registry,
+                conn=conn,
+                resolve_is_dm=lambda c: True,
+            )
+        )
+
+    assert str(excinfo.value) == "approval requires an open gate"
+
+
+def test_approval_raises_from_player_conn() -> None:
+    """approval is DM-only; a PLAYER conn is refused at the leg-3 DM gate with
+    the verbatim role error (gate OPEN here: proves the role refusal; error
+    precedence is discriminated by test_run_turn_raises_from_player_conn)."""
+    registry = _registry()
+    registry.open_gate("room-1")
+    conn = _auth(registry, "conn-2", player_id="p-player")
     with pytest.raises(DispatchError) as excinfo:
         route(
             _input(
@@ -253,7 +305,7 @@ def test_approval_raises_when_gate_is_closed() -> None:
             )
         )
 
-    assert str(excinfo.value) == "approval requires an open gate"
+    assert str(excinfo.value) == "only the DM may approve"
 
 
 def test_dm_tool_call_routes_when_conn_is_dm() -> None:
