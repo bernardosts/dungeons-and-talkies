@@ -6,7 +6,7 @@ backend (room/session state machine + LangGraph harness) -> MCP engine (atomic t
 persistence, event log) -> persistence. Backend-first strategy: the backend DoD is achieved,
 the wire contract is frozen, FRONTEND SLICE-1 (CLI v1) and GAP-2 units 1-6 are shipped; the encounter seam (Seam-A/B/C) is
 merged and scope.md:76 is true. The web frontend design spec (`docs/mvp/frontend-web.md`) is
-merged; Units 1-4 are DONE and merged; Unit 5 is PENDING. This file is a handoff
+merged; Units 1-5 are ALL DONE and merged -- the web frontend plan is COMPLETE. This file is a handoff
 artifact only: current state, TODO, last-task tail, compressed Done archive.
 It is deliberately NOT a log; per-milestone history lives in git and in docs.
 
@@ -46,21 +46,22 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - Operational note: frontend review convention -- reviewer break-tests go in
   `frontend/web/tests/__review_break.test.ts` temporarily, then deleted (git status verified
   clean).
+- Operational note: keep review delegations SLICE-SCOPED (2 reviewers on disjoint file sets,
+  serialized) with TARGETED reads (git diff -- <file>, spec line ranges) -- an omnivore
+  reviewer loading the whole diff + all specs at once died on context bloat (unit 5).
 
 ## Status
 
-- Master tip: `d295d32` (feat(web): unit 4 -- join/lobby + multiplayer flow), merged from
-  feature/unit4-join-lobby (fast-forward; branch deleted). Test baseline: pytest **899
-  passing** (repo lane) + vitest **93 passing** (frontend/web lane, `npm run test`).
-  `master` is 15 commits AHEAD of `origin/master` -- push DEFERRED BY THE STAKEHOLDER.
-  Working tree: clean.
+- Master tip: `6574376` (feat(web): unit 5 -- game table + narration + approval/DM
+  controls), merged from feature/unit5-game-table (fast-forward; branch deleted). Test
+  baseline: pytest **899 passing** (repo lane) + vitest **161 passing** (frontend/web lane,
+  `npm run test`). `master` is 17 commits AHEAD of `origin/master` -- push DEFERRED BY
+  THE STAKEHOLDER. Working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
-- Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): units 1-4 DONE; unit 5
-  PENDING. Unit 5 = GAME TABLE + NARRATION + APPROVAL/DM CONTROLS (theatrical narration
-  streaming, approval cards, role-based DM/player controls, responsive).
-- Single immediate next action: push master (awaiting go-ahead), then frontend Unit 5 per
-  the localdev workflow.
+- Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): ALL DONE. The web frontend
+  slice is complete end-to-end (scaffold -> transport -> join/lobby -> game table).
+- Single immediate next action: push master (awaiting stakeholder go-ahead; 17 commits).
 
 ## TODO
 
@@ -118,7 +119,7 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - Opening approval / `/go` to players: GAP-1 CLOSED -- the server now DM-gates
   run_turn/approval (unit 1, `6961124`).
 
-### (a2) Frontend implementation plan (units 1-4 DONE; unit 5 PENDING)
+### (a2) Frontend implementation plan (units 1-5 ALL DONE)
 
 - Unit 1: BACKEND GATE -- DONE, merged `6961124` (`run_turn` + `approval` in
   `_DM_ONLY_VERBS`, backend/wire/dispatch.py + coupled tests/docs).
@@ -130,9 +131,11 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - Unit 4: JOIN/LOBBY + MULTI-PLAYER FLOW -- DONE, merged `d295d32` (JoinScreen, GameTable
   shell/lobby, InviteCard, RosterPanel, ReconnectBanner, ErrorToast, roomStore fold, per-room
   token keying, reconnect-on-load; vitest baseline 93).
-- Unit 5: GAME TABLE + NARRATION + APPROVAL/DM CONTROLS -- rich UI (theatrical narration
-  streaming, approval cards, role-based controls, responsive). Digest source: unit-3 AMBIGUOUS
-  items (room_closed payload, edits shape, chat_appended keys) are unit-5 concerns.
+- Unit 5: GAME TABLE + NARRATION + APPROVAL/DM CONTROLS -- DONE, merged `6574376`
+  (RunStore machine + ribbon, narration stage, composer, approval gate, DM deck, settings
+  drawer + GateLedger; vitest baseline 161). All carried-over AMBIGUOUS items resolved
+  (room_closed empty payload; edits stays wire-typed but unsurfaced per R3; chat_appended
+  dual key shape).
 
 ### (c) Deferred by ruling
 
@@ -182,35 +185,36 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - B3 note: `last_seq_for` in store mode replays the room log per call (O(n) + file re-read);
   fine for MVP, revisit if history grows.
 
-## Last task (unit 4 join/lobby + multiplayer flow, merged `d295d32`) -- record, don't re-run
+## Last task (unit 5 game table + narration + approval/DM controls, merged `6574376`) -- record, don't re-run
 
-- Digest-first: /tmp/dnt_u4_digest.md (10 sections, anchored web:LINE/api:LINE) produced and
-  verified before implementing; 7 rulings R1-R7 made by the coordinator (no lobby screen;
-  no engine_config field; per-room token keying + dnt.session record; 8s toast auto-dismiss;
-  additive component dirs; deep-link prefill only; banner accent + error routing).
-- 3 sequential implementer delegations (4a state/api: roomStore fold + tokenStore migration;
-  4b surfaces: GameTable shell/InviteCard/RosterPanel/ReconnectBanner/ErrorToast; 4c
-  integration: JoinScreen + App wiring + reconnect-on-load). 93 vitest tests.
-- Independent adversarial review: BLOCK (/tmp/dnt_unit4_review.md) -- D1 HIGH (rejoin-failure
-  fallback forms silently dead: openedConnIdRef never set in the session branch; stale session
-  made the dead end permanent across reloads) + D2 MEDIUM (error frames dropped in table view:
-  toasts mounted join-view only). Both fixed by the coordinator and PROVEN by throwaway
-  reproductions (lazy stream open on submit; clearSession on onManual; view-aware error
-  routing; toasts in both views). Reviewer also noted LOWs: fire-and-forget resume (L2),
-  StrictMode double-mount (L3), table-view transport drop not banner-wired (L4, U5 candidate).
-- tokenStore migrated to spec keying dnt:<room_id>:owner_token|player_token (web:241) +
-  dnt.session {room_id,title,is_dm}; flat unit-3 keys abandoned. reconnect gained optional
-  onAttempt (banner attempt counter).
+- Digest-first: /tmp/dnt_u5_digest.md (12 sections, 3 carried-over unknowns resolved with
+  backend evidence, 8 rulings R1-R8, 4-way implementer split D1-D4). All digest anchors
+  spot-verified against spec/backend before delegating.
+- 4 sequential implementer delegations (D1 runStore+ribbon; D2 stage+composer; D3 approval
+  gate+DM deck; D4 composition+routing) -> 144 tests. Then TWO independent reviewers
+  (A: contract+lifecycle, B: composition+regressions) after the first omnivore reviewer died
+  on context bloat (lesson: keep review briefs slice-scoped with targeted reads).
+- Review A: BLOCK -- D1 BLOCKER (backend emits gate_resolved at park dispatcher.py:369 AND
+  at EVERY run exit ~250-256, same turn_seq; guard missed the exit close -> terminal states
+  flipped to "gate resolved"), D2 MAJOR (R7 reopen affordance dead: ApprovalGate dismissed
+  was internal state, no seam), M1 (ledger recorded before send confirmed). Review B:
+  BLOCK -- D1 MEDIUM (desktop roster not persistent, web:860-861), D2 LOW (lint dep), O1
+  (settings drawer + GateLedger absent -- in scope per web:651/717/775, NOT deferred).
+- Coordinator fix pass (5 defects) + settings-drawer delegation -> 161 tests. All fixes
+  PROVEN by coordinator throwaway repros (terminal-flip guard, reopen seam, desktop roster).
+- runStore gate-ledger now records all four "how" values (approve/reject after send resolves,
+  steer-veto after steer send, reaped on watchdog frame while gate open).
 
-Immediate next actions: (a) await stakeholder approval, then `git push` (15 commits, tip
-d295d32). (b) Frontend Unit 5 (GAME TABLE + NARRATION + APPROVAL/DM CONTROLS) -- digest the
-unit-3 AMBIGUOUS items (room_closed payload, edits shape, chat_appended keys) + the GameTable
-anatomy (web:622-666) + approval/DM-control contracts BEFORE implementing; unit-4 modules
-(roomStore/App shell/GameTable shell) are the foundation -- unit 5 fills the stage, composer,
-DM deck, and approval gate.
+Immediate next actions: (a) await stakeholder approval, then `git push` (17 commits, tip
+6574376). (b) The web frontend plan is COMPLETE -- no further frontend units. Remaining
+backlog is the deferred list in sections (b)/(c) below; nothing is queued unless the
+stakeholder picks one.
 
 ## Done (compressed archive -- one line per milestone; hashes are the record)
 
+- Web-frontend unit 5 (game table + narration + approval/DM controls): RunStore machine,
+  ribbon/banner, stage, composer, approval gate, DM deck, settings drawer + GateLedger --
+  merged 6574376; reviews A+B BLOCK -> all defects fixed + proven; 161 vitest tests.
 - Web-frontend unit 4 (join/lobby + multiplayer): JoinScreen, GameTable shell/lobby, roster,
   errors, reconnect-on-load, per-room token keying -- merged d295d32; review BLOCK -> D1/D2
   fixed + proven; 93 vitest tests.
