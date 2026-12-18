@@ -6,7 +6,7 @@ backend (room/session state machine + LangGraph harness) -> MCP engine (atomic t
 persistence, event log) -> persistence. Backend-first strategy: the backend DoD is achieved,
 the wire contract is frozen, FRONTEND SLICE-1 (CLI v1) and GAP-2 units 1-6 are shipped; the encounter seam (Seam-A/B/C) is
 merged and scope.md:76 is true. The web frontend design spec (`docs/mvp/frontend-web.md`) is
-merged; Units 1-3 are DONE and merged; Units 4-5 are PENDING. This file is a handoff
+merged; Units 1-4 are DONE and merged; Unit 5 is PENDING. This file is a handoff
 artifact only: current state, TODO, last-task tail, compressed Done archive.
 It is deliberately NOT a log; per-milestone history lives in git and in docs.
 
@@ -49,18 +49,17 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 
 ## Status
 
-- Master tip: `0590f1b` (feat: web transport + connection (SSE, inbound, auth/resume,
-  tokens) -- unit 3), merged from feature/unit3-transport-connection (fast-forward; branch
-  deleted). Test baseline: pytest **899 passing** (repo lane) + vitest **39 passing**
-  (frontend/web lane, `npm run test`). `master` is 13 commits AHEAD of `origin/master` --
-  push DEFERRED BY THE STAKEHOLDER. Working tree: clean.
+- Master tip: `d295d32` (feat(web): unit 4 -- join/lobby + multiplayer flow), merged from
+  feature/unit4-join-lobby (fast-forward; branch deleted). Test baseline: pytest **899
+  passing** (repo lane) + vitest **93 passing** (frontend/web lane, `npm run test`).
+  `master` is 15 commits AHEAD of `origin/master` -- push DEFERRED BY THE STAKEHOLDER.
+  Working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
-- Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): units 1-3 DONE; units 4-5
-  PENDING. Unit 4 = JOIN/LOBBY + MULTIPLAYER FLOW (room.create DM -> invite code ->
-  room.join -> membership_changed roster). Unit 5 = GAME TABLE + NARRATION +
-  APPROVAL/DM CONTROLS.
-- Single immediate next action: push master (awaiting go-ahead), then frontend Unit 4 per
+- Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): units 1-4 DONE; unit 5
+  PENDING. Unit 5 = GAME TABLE + NARRATION + APPROVAL/DM CONTROLS (theatrical narration
+  streaming, approval cards, role-based DM/player controls, responsive).
+- Single immediate next action: push master (awaiting go-ahead), then frontend Unit 5 per
   the localdev workflow.
 
 ## TODO
@@ -119,7 +118,7 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - Opening approval / `/go` to players: GAP-1 CLOSED -- the server now DM-gates
   run_turn/approval (unit 1, `6961124`).
 
-### (a2) Frontend implementation plan (units 1-3 DONE; units 4-5 PENDING)
+### (a2) Frontend implementation plan (units 1-4 DONE; unit 5 PENDING)
 
 - Unit 1: BACKEND GATE -- DONE, merged `6961124` (`run_turn` + `approval` in
   `_DM_ONLY_VERBS`, backend/wire/dispatch.py + coupled tests/docs).
@@ -128,10 +127,12 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - Unit 3: TRANSPORT + CONNECTION -- DONE, merged `0590f1b` (conn_id lifecycle, SSE
   (EventSource), POST /inbound (X-Conn-Id), auth/resume, token persistence localStorage;
   vitest baseline 39).
-- Unit 4: JOIN/LOBBY + MULTI-PLAYER FLOW -- room.create (DM) -> invite code -> room.join
-  (players) -> membership_changed roster.
+- Unit 4: JOIN/LOBBY + MULTI-PLAYER FLOW -- DONE, merged `d295d32` (JoinScreen, GameTable
+  shell/lobby, InviteCard, RosterPanel, ReconnectBanner, ErrorToast, roomStore fold, per-room
+  token keying, reconnect-on-load; vitest baseline 93).
 - Unit 5: GAME TABLE + NARRATION + APPROVAL/DM CONTROLS -- rich UI (theatrical narration
-  streaming, approval cards, role-based controls, responsive).
+  streaming, approval cards, role-based controls, responsive). Digest source: unit-3 AMBIGUOUS
+  items (room_closed payload, edits shape, chat_appended keys) are unit-5 concerns.
 
 ### (c) Deferred by ruling
 
@@ -181,32 +182,38 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - B3 note: `last_seq_for` in store mode replays the room log per call (O(n) + file re-read);
   fine for MVP, revisit if history grows.
 
-## Last task (unit 3 web transport + connection, merged `0590f1b`) -- record, don't re-run
+## Last task (unit 4 join/lobby + multiplayer flow, merged `d295d32`) -- record, don't re-run
 
-- Wire layer: 13 client / 8 server typed frames + strict parser (seq anchor last-wins).
-- api leaves: fresh conn_id per attempt; one-time token localStorage persistence,
-  storage-denial-safe.
-- Transport: EventSource + POST /inbound X-Conn-Id; stream-first; 400/409 TransportError;
-  malformed frames warn-skip.
-- Reconnect recipe: fresh conn -> sse -> auth -> auth_ok -> resume; 3 attempts at
-  1s/2s/4s, then manual.
-- Independent adversarial review: PASS -- 19/19 throwaway break-tests
-  (/tmp/dnt_unit3_review.md); frame types cross-checked vs backend/wire/messages.py;
-  8 non-blocking judgment calls recorded there (notably: reconnect fast-fails only on
-  "authentication failed" prefix; emit lacks per-subscriber try/catch; edit-requires-edits
-  client type stricter than backend).
-- Wire-contract digest for implementers at /tmp/dnt_u3_digest.md (13+8 types, 34 verbatim
-  fixture frames, 3 AMBIGUOUS: room_closed payload, edits shape, chat_appended keys -- all
-  unit-5 concerns).
+- Digest-first: /tmp/dnt_u4_digest.md (10 sections, anchored web:LINE/api:LINE) produced and
+  verified before implementing; 7 rulings R1-R7 made by the coordinator (no lobby screen;
+  no engine_config field; per-room token keying + dnt.session record; 8s toast auto-dismiss;
+  additive component dirs; deep-link prefill only; banner accent + error routing).
+- 3 sequential implementer delegations (4a state/api: roomStore fold + tokenStore migration;
+  4b surfaces: GameTable shell/InviteCard/RosterPanel/ReconnectBanner/ErrorToast; 4c
+  integration: JoinScreen + App wiring + reconnect-on-load). 93 vitest tests.
+- Independent adversarial review: BLOCK (/tmp/dnt_unit4_review.md) -- D1 HIGH (rejoin-failure
+  fallback forms silently dead: openedConnIdRef never set in the session branch; stale session
+  made the dead end permanent across reloads) + D2 MEDIUM (error frames dropped in table view:
+  toasts mounted join-view only). Both fixed by the coordinator and PROVEN by throwaway
+  reproductions (lazy stream open on submit; clearSession on onManual; view-aware error
+  routing; toasts in both views). Reviewer also noted LOWs: fire-and-forget resume (L2),
+  StrictMode double-mount (L3), table-view transport drop not banner-wired (L4, U5 candidate).
+- tokenStore migrated to spec keying dnt:<room_id>:owner_token|player_token (web:241) +
+  dnt.session {room_id,title,is_dm}; flat unit-3 keys abandoned. reconnect gained optional
+  onAttempt (banner attempt counter).
 
-Immediate next actions: (a) await stakeholder approval, then `git push` (13 commits, tip
-0590f1b). (b) Frontend Unit 4 (JOIN/LOBBY + MULTIPLAYER FLOW) -- recon the join/lobby +
-roster UX requirements in docs/mvp/frontend-web.md (views, flows, error states) into a
-digest BEFORE implementing; the unit 3 modules (transport/reconnect/tokenStore/frames/seq)
-are the foundation -- unit 4 wires them into the join/lobby views.
+Immediate next actions: (a) await stakeholder approval, then `git push` (15 commits, tip
+d295d32). (b) Frontend Unit 5 (GAME TABLE + NARRATION + APPROVAL/DM CONTROLS) -- digest the
+unit-3 AMBIGUOUS items (room_closed payload, edits shape, chat_appended keys) + the GameTable
+anatomy (web:622-666) + approval/DM-control contracts BEFORE implementing; unit-4 modules
+(roomStore/App shell/GameTable shell) are the foundation -- unit 5 fills the stage, composer,
+DM deck, and approval gate.
 
 ## Done (compressed archive -- one line per milestone; hashes are the record)
 
+- Web-frontend unit 4 (join/lobby + multiplayer): JoinScreen, GameTable shell/lobby, roster,
+  errors, reconnect-on-load, per-room token keying -- merged d295d32; review BLOCK -> D1/D2
+  fixed + proven; 93 vitest tests.
 - Web-frontend unit 3 (transport + connection): 13/8 typed frames + strict parser, SSE +
   inbound, auth/resume + reconnect, token localStorage -- merged 0590f1b; review PASS
   (19/19 break-tests).
