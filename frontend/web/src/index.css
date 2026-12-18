@@ -1,0 +1,58 @@
+/*
+ * Tailwind v4 entry + U1 "candlelit stage" tokens (docs/mvp/frontend-web.md sec U1).
+ *
+ * Color roles, dark theme default. Contrast computed against stage-bg #17120E
+ * with the WCAG 2.x relative-luminance formula (verified at scaffold time):
+ *   stage-ink      #F0E6D2 on #17120E  -> 15.01:1  (narration body text, AA body)
+ *   amber-accent   #E8A33D on #17120E  ->  8.62:1  (active-run highlights, DM emphasis)
+ *   parchment-dim  #B3A68D on #17120E  ->  7.75:1  (secondary text, chrome, AA body)
+ *   signal-green   #7BC98F on #17120E  ->  9.38:1  (approve action, room ACTIVE)
+ *   signal-red     #E87E70 on #17120E  ->  6.77:1  (reject/cancel/failed, error toasts)
+ *   muted-violet   #A99BD1 on #17120E  ->  7.35:1  (queued/reaped/auto-decline)
+ * Targets: 4.5:1 body, 3:1 large text; every pair clears 4.5:1.
+ */
+@import "tailwindcss";
+
+@theme {
+  --color-stage-bg: #17120e;
+  --color-stage-ink: #f0e6d2;
+  --color-amber-accent: #e8a33d;
+  --color-parchment-dim: #b3a68d;
+  --color-signal-green: #7bc98f;
+  --color-signal-red: #e87e70;
+  --color-muted-violet: #a99bd1;
+
+  /* Narration: readable serif stack, >= 17px (text-narration). Chrome: humanist sans. Code: mono. */
+  --font-narration: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
+  --font-chrome: Seravek, "Gill Sans Nova", Ubuntu, Calibri, "DejaVu Sans", system-ui, sans-serif;
+  --font-code: ui-monospace, "Cascadia Mono", "Segoe UI Mono", "Liberation Mono", Menlo, Consolas, monospace;
+
+  --text-narration: 1.0625rem; /* 17px floor for spoken lines */
+  --text-narration--line-height: 1.65;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    background-color: var(--color-stage-bg);
+  }
+
+  body {
+    background-color: var(--color-stage-bg);
+    color: var(--color-stage-ink);
+    font-family: var(--font-chrome);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Motion is enrichment; the wire is truth. Under reduced motion, frames appear instantly. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}

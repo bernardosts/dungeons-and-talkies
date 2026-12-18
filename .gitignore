@@ -10,3 +10,5 @@ dnt-checkpoints.db
 *.egg-info/
 build/
 dist/
+frontend/web/node_modules/
+frontend/web/dist/
