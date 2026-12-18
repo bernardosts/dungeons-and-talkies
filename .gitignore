@@ -12,3 +12,4 @@ build/
 dist/
 frontend/web/node_modules/
 frontend/web/dist/
+docker/.env

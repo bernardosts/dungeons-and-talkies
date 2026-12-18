@@ -1,0 +1,39 @@
+# Dungeons & Talkies deployment. Compose v2+ (no `version:` key).
+# Run from the docker/ directory: docker compose --env-file .env up -d --build
+# Build contexts are the REPO ROOT (..) so the Dockerfiles can COPY backend/,
+# engine/, and frontend/web/ source. ASCII only.
+
+services:
+  backend:
+    build:
+      context: ..
+      dockerfile: docker/backend.Dockerfile
+    environment:
+      DNT_HOST: "0.0.0.0"
+      DNT_DATA_DIR: /data/dnt-data
+      DNT_EVENT_ROOT: /data/dnt-data/rooms
+      DNT_CHECKPOINT_DB: /data/dnt-checkpoints.db
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+    volumes:
+      - dnt-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      start_period: 20s
+    restart: unless-stopped
+
+  caddy:
+    build:
+      context: ..
+      dockerfile: docker/frontend.Dockerfile
+    ports:
+      - "${DNT_EDGE_PORT:-8090}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  dnt-data:

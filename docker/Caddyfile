@@ -1,0 +1,32 @@
+# Dungeons & Talkies edge (Caddy) configuration.
+# Plain HTTP on :80 inside the compose network; TLS terminates on whatever
+# fronts this container (no ACME / no TLS configured here). ASCII only.
+#
+# The SPA uses same-origin relative URLs (/sse, /inbound), so static assets
+# and the backend API must share one origin. `handle` blocks are evaluated in
+# order; the API routes are matched first so static serving never swallows them.
+
+:80 {
+	root * /srv
+
+	# Server-Sent Events: disable response buffering so the stream is not held.
+	handle /sse/* {
+		reverse_proxy backend:8000 {
+			flush_interval -1
+		}
+	}
+
+	handle /inbound {
+		reverse_proxy backend:8000
+	}
+
+	handle /health {
+		reverse_proxy backend:8000
+	}
+
+	# Everything else: static SPA with fallback to index.html.
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
+}

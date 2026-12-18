@@ -1,0 +1,26 @@
+# Keep the Docker build context small and free of secrets, caches, and artifacts.
+# Needed in the image: pyproject.toml, README.md, backend/, engine/, frontend/web source.
+
+.git
+.gitignore
+.env
+.env.example
+secrets/
+.venv
+.venv/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pi/
+docs/
+tests/
+dnt-data/
+*.db
+**/*.egg-info/
+build/
+dist/
+node_modules/
+frontend/web/node_modules/
+frontend/web/dist/
