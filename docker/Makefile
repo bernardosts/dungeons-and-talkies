@@ -8,7 +8,7 @@ EDGE ?= 8090
 # and the EDGE default above.
 ENV_FILE := $(if $(wildcard .env),--env-file .env,)
 
-.PHONY: start stop tear-down status smoke logs
+.PHONY: start stop tear-down wipe status smoke logs
 
 start:
 	docker compose $(ENV_FILE) -f docker-compose.yml up -d --build --wait
@@ -17,9 +17,13 @@ stop:
 	docker compose $(ENV_FILE) -f docker-compose.yml stop
 
 # tear-down removes containers and networks but PRESERVES volumes (game data
-# survives). To also wipe data, run: docker compose down -v
+# survives). The `wipe` target also removes the volume (destroys all game data).
 tear-down:
 	docker compose $(ENV_FILE) -f docker-compose.yml down --remove-orphans
+
+# wipe also REMOVES the dnt-data volume -- all game state is destroyed.
+wipe:
+	docker compose $(ENV_FILE) -f docker-compose.yml down --remove-orphans --volumes
 
 status:
 	docker compose $(ENV_FILE) -f docker-compose.yml ps

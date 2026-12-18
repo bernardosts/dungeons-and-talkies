@@ -54,6 +54,7 @@ up automatically when it exists (Makefile adds `--env-file .env`).
 | start      | `docker compose up -d --build --wait` -- builds both images, waits for the backend healthcheck. |
 | stop       | `docker compose stop` -- stops containers, keeps everything.          |
 | tear-down  | `docker compose down --remove-orphans` -- removes containers and networks, PRESERVES the named volume `dnt-data` (game data survives). |
+| wipe       | `docker compose down --remove-orphans --volumes` -- tear-down PLUS removes the `dnt-data` volume: ALL game state is destroyed. |
 | status     | `compose ps` + curl `/health` on the edge port (warns if backend not reachable). |
 | smoke      | Runs the smoke checks from section 5.                                 |
 | logs       | `compose logs -f --tail 100` for both services.                       |
@@ -61,7 +62,7 @@ up automatically when it exists (Makefile adds `--env-file .env`).
 Data persistence: the named volume `dnt-data` (mounted at `/data` in the backend;
 holds `DNT_DATA_DIR`, `DNT_EVENT_ROOT=/data/dnt-data/rooms`, and
 `DNT_CHECKPOINT_DB=/data/dnt-checkpoints.db`) survives `tear-down`. To wipe it:
-`docker compose down -v` from `docker/`.
+`make -C docker wipe`.
 
 ## 5. Smoke test
 
