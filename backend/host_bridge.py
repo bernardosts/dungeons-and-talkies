@@ -1317,9 +1317,11 @@ class HostBridge:
         # Unit 9a: bind the sender's identity to an available character. ONE-SHOT:
         # a second binding for the same identity is refused (the room state is
         # authoritative -- the engine stays a plain service). Success returns no
-        # frame of its own: the characters_available fan-out (room-wide, sender
-        # included) carries the new state -- the sender's picker entry for the
-        # claimed character disappears.
+        # frame of its own: the bind fans TWO room-wide frames (unit 9c, 9b review
+        # D1) -- membership_changed FIRST (the roster snapshot; the bind becomes
+        # live for every bound conn INCLUDING the sender), then the
+        # characters_available re-fan (the sender's picker entry for the claimed
+        # character disappears).
         # D1: the verb is serialized under the SAME per-room RoomLock dm_tool_call
         # uses (the lock provably spans an engine await -- dm_tool_call holds it
         # across character.create + the re-fan). The one-shot check, the D3
@@ -1364,11 +1366,34 @@ class HostBridge:
                     )
                 ]
             self._room_manager.set_character(room_id, identity, msg.character_id)
-            # ONE engine list call per select (D3): the fan-out REUSES the
-            # validated list -- the room lock guarantees nothing changed the
-            # bound set between validation and fan-out -- minus the just-claimed
-            # id (N1, doc 3.14: the sender's picker entry for the claimed
-            # character disappears from the delivered frame).
+            # Unit 9c (9b review D1): the bind IS a membership fact -- fan
+            # membership_changed room-wide (EVERY bound conn INCLUDING the
+            # binder) so the roster/gating fold lands LIVE, not only on resume.
+            # Join-path convention (the join emission above): persist-before-
+            # fan-out -- set_character appended the membership_changed store
+            # event just now; the wire frame REUSES that exact seq via the same
+            # last_seq_for store-lookup pattern the chat fan-out uses (the
+            # fan-out appends nothing), and carries the roster SNAPSHOT payload
+            # (dict() re-copies so the frame cannot alias live state). The fan-
+            # out stays under the SAME lock hold (D1 serialization unregressed).
+            membership_seq = self._room_manager.last_seq_for(
+                room_id, "membership_changed"
+            )
+            self._emit_to_room(
+                room_id,
+                Event(
+                    seq=membership_seq,
+                    kind="membership_changed",
+                    payload={"roster": dict(room.members())},
+                ),
+            )
+            # BOTH frames, membership FIRST (join-path order): the roster updates
+            # before the picker refresh. ONE engine list call per select (D3):
+            # the picker re-fan REUSES the validated list -- the room lock
+            # guarantees nothing changed the bound set between validation and
+            # fan-out -- minus the just-claimed id (N1, doc 3.14: the sender's
+            # picker entry for the claimed character disappears from the
+            # delivered frame).
             await self._fan_out_characters_available(
                 room_id,
                 characters=[c for c in available if c["id"] != msg.character_id],
@@ -1381,7 +1406,9 @@ class HostBridge:
         # Unit 9a: create AND bind (player create = create-and-bind, design sec 2).
         # The engine call is the authoritative write; a failure yields exactly
         # ONE Error frame and binds NOTHING. Success binds the creator via the
-        # room-machine seam and re-fans characters_available room-wide. The
+        # room-machine seam and fans the bind out room-wide (unit 9c, 9b review
+        # D1): membership_changed FIRST (roster snapshot), then the
+        # characters_available re-fan -- same two-frame convention as select. The
         # session gate uses the existing "session not started" vocabulary.
         # D1: serialized under the SAME per-room RoomLock dm_tool_call uses (see
         # _on_character_select): the one-shot guard, the engine call and the bind
@@ -1430,6 +1457,25 @@ class HostBridge:
             if not isinstance(character_id, str) or not character_id:
                 return [Error(message="character.create returned no usable character_id")]
             self._room_manager.set_character(room_id, identity, character_id)
+            # Unit 9c (9b review D1): the bind IS a membership fact -- fan
+            # membership_changed room-wide (EVERY bound conn INCLUDING the
+            # binder), join-path convention: persist-before-fan-out (set_character
+            # appended the membership_changed store event just now; the wire frame
+            # REUSES that exact seq via last_seq_for -- the same store-lookup
+            # pattern the chat fan-out uses -- and carries the roster snapshot).
+            # Under the SAME lock hold (D1 serialization unregressed). Membership
+            # FIRST, then the picker re-fan (select-path order).
+            membership_seq = self._room_manager.last_seq_for(
+                room_id, "membership_changed"
+            )
+            self._emit_to_room(
+                room_id,
+                Event(
+                    seq=membership_seq,
+                    kind="membership_changed",
+                    payload={"roster": dict(room.members())},
+                ),
+            )
             await self._fan_out_characters_available(room_id)
             return []
         finally:

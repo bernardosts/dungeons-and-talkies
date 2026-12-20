@@ -445,10 +445,13 @@ Bind the sender's identity (the roster display_name) to the chosen character. ON
 binding for the same identity is refused -- there is no rebind/switch mid-session. The binding is
 room state and survives resume (it replays as a `membership_changed` fold shape, 4.2).
 
-On success the handler returns no frame of its own: the room-wide `characters_available` re-fan
-(4.2) IS the delivery -- the sender's picker entry for the claimed character disappears, and every
-bound conn sees the updated list (the sender is included). Allowed while unbound (this is how you
-become bound); CLOSED rooms refuse it.
+On success the handler returns no frame of its own; TWO room-wide event frames are the delivery
+(4.2), in this order: first `membership_changed` carrying the roster snapshot -- the bind becomes
+live for EVERY bound conn INCLUDING the sender (the frame reuses the `membership_changed` store seq
+the bind appended; the sender's roster row for its identity now carries the character_id) -- then
+the `characters_available` re-fan (same reused seq): the sender's picker entry for the claimed
+character disappears, and every bound conn sees the updated list (the sender is included). Allowed
+while unbound (this is how you become bound); CLOSED rooms refuse it.
 
 Errors: `error` "unknown room: {room_id}", "room is closed: {room_id}", "authentication required"
 (unresolvable identity), "already bound; one character per identity" (one-shot refusal),
@@ -474,10 +477,12 @@ the engine when present. The ONE-SHOT guard runs BEFORE the engine call -- an al
 identity never reaches the engine. Requires a started session (the engine needs a `session_id`)
 and a configured engine.
 
-On success the handler returns no frame of its own: the room-wide `characters_available` re-fan
-(4.2) IS the delivery. The DM's own pre-create path is the existing `dm_tool_call`
-(`character.create`, 3.9); after a successful DM create the same room-wide re-fan fires (the new
-character stays UNASSIGNED until a player claims it).
+On success the handler returns no frame of its own; the SAME two room-wide frames as
+`character_select` are the delivery (4.2): `membership_changed` (roster snapshot, reusing the bind's
+store seq) first, then the `characters_available` re-fan. The DM's own pre-create path is the
+existing `dm_tool_call` (`character.create`, 3.9); after a successful DM create the same room-wide
+re-fan fires (the new character stays UNASSIGNED until a player claims it; a DM create binds
+nothing, so NO `membership_changed` rides it).
 
 Errors: `error` "unknown room: {room_id}", "room is closed: {room_id}", "authentication required",
 "already bound; one character per identity" (one-shot, before the engine), "session not started",
@@ -532,7 +537,7 @@ The resume replay carrier. Kinds the frontend will actually see:
 | `world_bound` | `{world_id}` | durable (engine-configured rooms; room.create binds the world) |
 | `room_joined` | `{room_id, player_id, player_token}` | appended by join; excluded from resume replay |
 | `room_left` | `{room_id}` | appended by leave; excluded from resume replay |
-| `membership_changed` | live: `{roster: {identity -> character_id-or-null}}`; replay: `{identity, character_id}` -- handle BOTH shapes | room-wide on a new member joining |
+| `membership_changed` | live: `{roster: {identity -> character_id-or-null}}`; replay: `{identity, character_id}` -- handle BOTH shapes | room-wide on a new member joining AND on a successful bind (`character_select` / `character_create`, 3.14/3.15) |
 | `session_started` | `{room_id, session_id, world_id, phase}` | sender-only (echoed idempotently to every session_start caller) |
 | `narration` | `{text, speaker}` | room-wide on replay (live form is the `narration` frame, 4.1) |
 | `dm_tool_result` | `{tool, result}` | sender-only (DM); replay to DMs only |
@@ -543,7 +548,9 @@ The resume replay carrier. Kinds the frontend will actually see:
 
 `membership_changed` note: the LIVE frame reuses the store seq of the membership mutation and
 carries the roster snapshot; the RESUME replay of the same seq carries the fold shape
-`{identity, character_id}`. Both are the same seq -- do not double-count.
+`{identity, character_id}`. Both are the same seq -- do not double-count. The bind mutations fan
+the live frame the same way (roster snapshot, reused seq, membership frame BEFORE the
+`characters_available` re-fan -- join-path order; 3.14/3.15).
 
 `characters_available` note: the list carries only characters NO identity in the room has bound yet
 (players AND the DM's own bound character are excluded); the filter lives in the bridge, the engine

@@ -4949,11 +4949,14 @@ def _active_room(store, engine=None):
 
 @pytest.mark.asyncio
 async def test_character_select_binds_and_fans_out_available(tmp_path) -> None:
-    """U9A: select binds the sender's identity (room state) and re-fans the
-    UNASSIGNED-only characters_available room-wide; the handler returns no frame
-    of its own (the fan-out IS the delivery). N1: the DELIVERED payload must
-    exclude the just-claimed id (doc 3.14) while keeping the other unassigned
-    characters -- inspected from the delivered frame, not a re-computation."""
+    """U9A + U9C (9b review D1): select binds the sender's identity (room state)
+    and fans TWO room-wide frames -- membership_changed FIRST (the roster
+    snapshot; the bind goes live for every bound conn including the binder),
+    then the UNASSIGNED-only characters_available re-fan (the picker refresh);
+    the handler returns no frame of its own (the fan-out IS the delivery).
+    N1: the DELIVERED picker payload must exclude the just-claimed id (doc
+    3.14) while keeping the other unassigned characters -- inspected from the
+    delivered frame, not a re-computation."""
     store = JsonlEventStore(tmp_path)
     engine = FakeEngine(
         result={
@@ -4977,13 +4980,22 @@ async def test_character_select_binds_and_fans_out_available(tmp_path) -> None:
     # EXACTLY ONCE (unit 9a D3): validation and fan-out share one list call.
     list_calls = [c for c in engine.calls if c[0] == "character.list"]
     assert list_calls == [("character.list", {"session_id": "s-1"})]
-    # N1: inspect the DELIVERED frame itself: the claimed char-1 must be gone
-    # from the payload (the sender's picker entry disappears, doc 3.14) while
-    # the other unassigned char-2 remains.
+    # U9C (D1): the delivery is TWO frames, membership FIRST (join-path order):
+    # membership_changed (roster snapshot -- the binder's row now carries
+    # char-1) then characters_available (the picker refresh). BOTH reuse the
+    # membership_changed store seq the bind appended (the store-lookup pattern,
+    # same as the chat fan-out); the fan-out appends nothing (doc 4.2 note).
     frames = [json.loads(w) for w in bridge._sink.drain("c-owner")]
-    available_frames = [f for f in frames if f.get("kind") == "characters_available"]
-    assert len(available_frames) == 1
-    delivered_ids = [c["id"] for c in available_frames[0]["payload"]["characters"]]
+    membership_seq = manager.last_seq_for(rid, "membership_changed")
+    assert [f["kind"] for f in frames] == ["membership_changed", "characters_available"]
+    membership, picker = frames
+    assert membership["seq"] == membership_seq
+    assert membership["payload"] == {"roster": {OWNER_DISPLAY_NAME: "char-1"}}
+    assert picker["seq"] == membership_seq  # same reused seq (join-path convention)
+    # N1: inspect the DELIVERED picker frame itself: the claimed char-1 must be
+    # gone from the payload (the sender's picker entry disappears, doc 3.14)
+    # while the other unassigned char-2 remains.
+    delivered_ids = [c["id"] for c in picker["payload"]["characters"]]
     assert "char-1" not in delivered_ids
     assert delivered_ids == ["char-2"]
 
@@ -5058,7 +5070,151 @@ async def test_character_create_success_binds_creator(tmp_path) -> None:
         "character.create",
         {"session_id": "s-1", "name": "Thorin", "template": "fighter", "data": {"hp": 10}},
     ) in engine.calls
-    assert "characters_available" in _drain_kinds(bridge._sink, "c-owner")
+    # U9C (D1): the create delivery is the SAME two-frame convention as select --
+    # membership_changed FIRST (roster snapshot, reusing the bind's store seq),
+    # then the characters_available re-fan (same reused seq).
+    frames = [json.loads(w) for w in bridge._sink.drain("c-owner")]
+    membership_seq = manager.last_seq_for(rid, "membership_changed")
+    assert [f["kind"] for f in frames] == ["membership_changed", "characters_available"]
+    assert frames[0]["seq"] == membership_seq
+    assert frames[0]["payload"] == {"roster": {OWNER_DISPLAY_NAME: "char-7"}}
+    assert frames[1]["seq"] == membership_seq
+
+
+@pytest.mark.asyncio
+async def test_character_select_fans_membership_changed_room_wide(tmp_path) -> None:
+    """U9C (9b review D1): a successful select fans membership_changed to EVERY
+    bound conn -- DM, bystander AND binder (the sender included) -- as the
+    roster snapshot carrying the new bind, reusing the membership_changed store
+    seq the bind appended; membership frame FIRST, then the picker re-fan (same
+    seq, join-path order). The fan-out appends NOTHING to the store."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(
+        result={
+            "characters": [
+                _engine_char_entry("char-1", "A", "fighter", 1),
+                _engine_char_entry("char-2", "B", "rogue", 2),
+            ]
+        }
+    )
+    bridge, registry, manager, rid = _active_room(store, engine)
+    # Three identities: the DM (owner), a bystander P1, and the binder P2.
+    manager.add_player(
+        rid,
+        player_id="player-0000000000b1",
+        display_name="P1",
+        player_token="b1" * 16,
+    )
+    manager.add_player(
+        rid,
+        player_id="player-0000000000b2",
+        display_name="P2",
+        player_token="b2" * 16,
+    )
+    manager.mark_pending(rid, "P1")
+    manager.mark_pending(rid, "P2")
+    dm_conn = _owner_conn(registry, rid, conn_id="c-dm")
+    p1_conn = registry.register("c-p1")
+    assert registry.authenticate("c-p1", rid, "player-0000000000b1") is True
+    p2_conn = registry.register("c-p2")
+    assert registry.authenticate("c-p2", rid, "player-0000000000b2") is True
+    assert dm_conn.player_id == OWNER_PLAYER_ID
+    assert p1_conn.player_id == "player-0000000000b1"
+    assert p2_conn.player_id == "player-0000000000b2"
+    for cid in ("c-dm", "c-p1", "c-p2"):
+        bridge._sink.subscribe(cid)
+
+    out = await bridge._on_character_select(
+        CharacterSelect(character_id="char-1", room_id=rid), registry, p2_conn
+    )
+    assert out == []
+    assert manager.get_character(rid, "P2") == "char-1"
+
+    membership_seq = manager.last_seq_for(rid, "membership_changed")
+    expected_roster = {OWNER_DISPLAY_NAME: None, "P1": None, "P2": "char-1"}
+    for cid in ("c-dm", "c-p1", "c-p2"):
+        frames = [json.loads(w) for w in bridge._sink.drain(cid)]
+        assert [f["kind"] for f in frames] == [
+            "membership_changed",
+            "characters_available",
+        ], cid
+        assert frames[0]["seq"] == membership_seq, cid
+        assert frames[0]["payload"] == {"roster": expected_roster}, cid
+        # The picker re-fan shares the SAME reused seq (join-path convention)
+        # and still excludes the claimed id.
+        assert frames[1]["seq"] == membership_seq, cid
+        assert [c["id"] for c in frames[1]["payload"]["characters"]] == ["char-2"], cid
+
+    # Store: room_created + the two mark_pending lines + the bind line -- the
+    # fan-out itself appends NOTHING (no fourth membership_changed).
+    kinds = [e.kind for e in store.replay(rid)]
+    assert kinds.count("membership_changed") == 3
+
+
+@pytest.mark.asyncio
+async def test_character_create_fans_membership_changed_room_wide(tmp_path) -> None:
+    """U9C (9b review D1): a successful create fans membership_changed to EVERY
+    bound conn -- DM, bystander AND binder -- same two-frame convention as
+    select (roster snapshot, reused store seq, membership first)."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(
+        results_by_tool={
+            "character.create": {
+                "character_id": "char-7",
+                "name": "Thorin",
+                "type": "player_character",
+                "status": "created",
+            },
+            "character.list": {"characters": []},
+        }
+    )
+    bridge, registry, manager, rid = _active_room(store, engine)
+    manager.add_player(
+        rid,
+        player_id="player-0000000000b1",
+        display_name="P1",
+        player_token="b1" * 16,
+    )
+    manager.add_player(
+        rid,
+        player_id="player-0000000000b2",
+        display_name="P2",
+        player_token="b2" * 16,
+    )
+    manager.mark_pending(rid, "P1")
+    manager.mark_pending(rid, "P2")
+    dm_conn = _owner_conn(registry, rid, conn_id="c-dm")
+    p1_conn = registry.register("c-p1")
+    assert registry.authenticate("c-p1", rid, "player-0000000000b1") is True
+    p2_conn = registry.register("c-p2")
+    assert registry.authenticate("c-p2", rid, "player-0000000000b2") is True
+    assert dm_conn.player_id == OWNER_PLAYER_ID
+    assert p1_conn.player_id == "player-0000000000b1"
+    assert p2_conn.player_id == "player-0000000000b2"
+    for cid in ("c-dm", "c-p1", "c-p2"):
+        bridge._sink.subscribe(cid)
+
+    out = await bridge._on_character_create(
+        CharacterCreate(name="Thorin", room_id=rid), registry, p2_conn
+    )
+    assert out == []
+    assert manager.get_character(rid, "P2") == "char-7"
+
+    membership_seq = manager.last_seq_for(rid, "membership_changed")
+    expected_roster = {OWNER_DISPLAY_NAME: None, "P1": None, "P2": "char-7"}
+    for cid in ("c-dm", "c-p1", "c-p2"):
+        frames = [json.loads(w) for w in bridge._sink.drain(cid)]
+        assert [f["kind"] for f in frames] == [
+            "membership_changed",
+            "characters_available",
+        ], cid
+        assert frames[0]["seq"] == membership_seq, cid
+        assert frames[0]["payload"] == {"roster": expected_roster}, cid
+        assert frames[1]["seq"] == membership_seq, cid
+        assert frames[1]["payload"]["characters"] == [], cid
+
+    kinds = [e.kind for e in store.replay(rid)]
+    assert kinds.count("membership_changed") == 3
 
 
 @pytest.mark.asyncio
