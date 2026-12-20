@@ -52,17 +52,54 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 
 ## Status
 
-- Master tip: `ccbabb0` (feat: docker compose deployment behind caddy edge). Test
+- Master tip: `189d35c` (feat(docker): wipe target). Test
   baseline: pytest **899 passing** (repo lane) + vitest **161 passing** (frontend/web lane,
-  `npm run test`). `master` is PUSHED and in sync with `origin/master` (stakeholder
-  authorized the push 2026-02; range d591a33..ccbabb0). Working tree: clean.
+  `npm run test`). `master` is PUSHED and in sync with `origin/master`. Working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
 - Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): ALL DONE. The web frontend
   slice is complete end-to-end (scaffold -> transport -> join/lobby -> game table).
-- Single immediate next action: push master (awaiting stakeholder go-ahead; 17 commits).
+- Single immediate next action: UNIT 6 (markdown rendering) on branch
+  `feature/unit6-markdown-rendering`; then the Web UX program below, in order.
 
 ## TODO
+
+### (e) Web UX program (ACTIVE -- stakeholder-directed, 2026-02; manual-test feedback)
+
+Stakeholder tested the docker build manually and ruled on four workstreams (in order):
+
+- **UNIT 6 -- markdown rendering, ALL stage lines** (narration + player chat + DM steer;
+  stakeholder: "all lines", "react-markdown with sanitization is the way to go"). Deps:
+  react-markdown + rehype-sanitize (none exist today); Tailwind token styling for markdown
+  elements; turn markers + speaker plates unchanged. Branch `feature/unit6-markdown-rendering`.
+  Status: STARTING.
+- **UNIT 7 -- controls clarity**, informed by the vision-model walkthrough. Phase 1 DONE:
+  14 screenshots + session log at /tmp/dnt_vision_shots/ + /tmp/dnt_vision_session.md
+  (headless Firefox, DM+2 players, full session script). Phase 2 PENDING: delegate the
+  vision model (`Swift-Qwen4-35B-A3B-Basalt-Vision` at http://localhost:8080/v1) to critique
+  the shots as a first-time user; then design + implement fixes. Recon suspects:
+  /tmp/dnt_ux_recon.md (Run-turn-disabled-without-reason, close-room confirm w/o cancel,
+  composer teaches nothing, roster toggle lacks testid).
+- **UNIT 8 -- chat must behave like a real chat** (stakeholder: "otherwise its crap"). TODAY:
+  chat persists as `chat_appended` + feeds the DM's next turn via `recent_chat` (verified
+  /tmp/dnt_chatchar_recon.md Q1) but has ZERO wire ack and NO live fan-out (frontend-api.md
+  limitation 1). Needs a ratified wire change (D1 precedent): fan-out/ack design ->
+  backend -> frontend. Coordinator drafts the contract proposal; stakeholder ratifies.
+- **UNIT 9 -- character flow at join** (stakeholder: "no playing without a real character").
+  Requirements: a joining player with no associated character AND no available-character list
+  must create one; the available list is DM pre-created ("ready to use") characters; the DM
+  uses the same flow; backend must ENFORCE the character requirement; observer players =
+  FUTURE, out of scope. Today: impossible over the wire (join binds character_id=None;
+  `set_character` seam exists test-only, room_session.py:833-841; engine character tools are
+  DM-gated; /tmp/dnt_chatchar_recon.md Q2). DESIGN-FIRST unit: wire frames + join gating +
+  enforcement semantics; coordinator drafts design with open questions; stakeholder decides.
+- **Env facts from the walkthrough**: OpenRouter free-tier quota EXHAUSTED until
+  2026-12-21T00:00Z -- docker LLM turns fail with a 429 banner until reset (external,
+  not an app defect). ANOMALY A1 (open): action POSTs inert under headless scripted flows
+  (ERR_ABORTED, reproduced 4x; instrumented probes complete 200 -- script/probe difference
+  not isolated; real-user impact UNVERIFIED -- manual browser check pending; see
+  /tmp/dnt_vision_session.md "Anomalies"). A2: DM tool form never opens a gate (by design,
+  no self-gating, host_bridge _on_dm_tool_call).
 
 ### (a) Stakeholder decisions needed
 
@@ -183,6 +220,15 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
   harness.md section 12 (not edited -- out of scope).
 - B3 note: `last_seq_for` in store mode replays the room log per call (O(n) + file re-read);
   fine for MVP, revisit if history grows.
+
+## Vision walkthrough Phase 1 (simulated session + screenshots) -- record, don't re-run
+
+- Headless Firefox (playwright, /tmp/dnt_vision scratch), 3 browser contexts (DM Ada +
+  players Bob/Cleo), 10-step script; 14 screenshots /tmp/dnt_vision_shots/ + log
+  /tmp/dnt_vision_session.md. Flow verified end-to-end: create/join/invite/roster/session
+  start/chat/steer/tool-form/player-view all work; console clean.
+- LLM turns blocked by OpenRouter free-tier quota (429, reset 2026-12-21T00:00Z) -- external.
+- A1 anomaly OPEN (POSTs inert under scripted headless flow; probes fine; manual check pending).
 
 ## Last task (docker deployment + DEPLOY.md, merged `ccbabb0`) -- record, don't re-run
 
