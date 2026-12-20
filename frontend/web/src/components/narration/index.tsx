@@ -11,6 +11,7 @@
 // is off under prefers-reduced-motion (web:557-558): lines appear instantly.
 import { motion, useReducedMotion } from "motion/react";
 import { useRunStore, type StageLine } from "../../state/runStore";
+import { MarkdownLine } from "../markdown";
 
 // Role labels for chat lines (AMBIGUOUS-4 ruling: role label until a name
 // source exists; do not invent display names).
@@ -44,7 +45,7 @@ function StageRow({ line, reduceMotion }: { line: StageLine; reduceMotion: boole
         data-testid="chat-line"
       >
         <span className="text-parchment-dim">{`${CHAT_ROLE_LABEL[line.role] ?? line.role}: `}</span>
-        <span>{line.text}</span>
+        <MarkdownLine text={line.text} />
       </motion.li>
     );
   }
@@ -66,7 +67,9 @@ function StageRow({ line, reduceMotion }: { line: StageLine; reduceMotion: boole
           {line.speaker}
         </span>
       ) : null}
-      <span className="font-narration text-narration text-stage-ink">{line.text}</span>
+      <span className="font-narration text-narration text-stage-ink">
+        <MarkdownLine text={line.text} />
+      </span>
     </motion.li>
   );
 }
