@@ -157,6 +157,38 @@ describe("stage line fold (runStore)", () => {
 });
 
 describe("NarrationStage rendering", () => {
+  it("empty stage: renders the header label + centered placeholder inside the stage", () => {
+    render(<NarrationStage />);
+    const stage = screen.getByTestId("narration-stage");
+    // The empty state lives INSIDE the stage area (not beside it).
+    expect(stage.querySelector('[data-testid="stage-empty"]')).not.toBeNull();
+    const header = screen.getByTestId("stage-empty-header");
+    expect(header.textContent).toBe("Scene log");
+    expect(header.className).toContain("font-chrome");
+    expect(header.className).toContain("uppercase");
+    expect(header.className).toContain("tracking-wider");
+    expect(header.className).toContain("text-narration-muted");
+    const placeholder = screen.getByTestId("stage-empty-placeholder");
+    expect(placeholder.textContent).toBe(
+      "The stage is dark -- nothing has been narrated yet.",
+    );
+    expect(placeholder.className).toContain("font-narration");
+    expect(placeholder.className).toContain("text-narration-muted");
+  });
+
+  it("placeholder + header disappear once a line exists (stage renders as before)", () => {
+    act(() => {
+      runState().applyFrame(liveNarration("You enter the tavern."));
+    });
+    render(<NarrationStage />);
+    expect(screen.queryByTestId("stage-empty")).toBeNull();
+    expect(screen.queryByTestId("stage-empty-header")).toBeNull();
+    expect(screen.queryByText("Scene log")).toBeNull();
+    const lines = screen.getAllByTestId("narration-line");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.textContent).toContain("You enter the tavern.");
+  });
+
   it("renders live and replayed narration identically, with speaker plate", () => {
     act(() => {
       runState().applyFrame(liveNarration("You enter the tavern.", "Innkeep"));

@@ -9,6 +9,7 @@
  *   signal-green   #7BC98F on #17120E  ->  9.38:1  (approve action, room ACTIVE)
  *   signal-red     #E87E70 on #17120E  ->  6.77:1  (reject/cancel/failed, error toasts)
  *   muted-violet   #A99BD1 on #17120E  ->  7.35:1  (queued/reaped/auto-decline)
+ *   narration-muted #948A75 on #17120E -> 5.45:1  (empty-stage placeholder, roster "no character")
  * Targets: 4.5:1 body, 3:1 large text; every pair clears 4.5:1.
  */
 @import "tailwindcss";
@@ -21,6 +22,7 @@
   --color-signal-green: #7bc98f;
   --color-signal-red: #e87e70;
   --color-muted-violet: #a99bd1;
+  --color-narration-muted: #948a75;
 
   /* Narration: readable serif stack, >= 17px (text-narration). Chrome: humanist sans. Code: mono. */
   --font-narration: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;

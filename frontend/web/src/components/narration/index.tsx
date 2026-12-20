@@ -77,6 +77,7 @@ function StageRow({ line, reduceMotion }: { line: StageLine; reduceMotion: boole
 export function NarrationStage() {
   const lines = useRunStore((s) => s.stageLines);
   const reduceMotion = useReducedMotion() === true;
+  const empty = lines.length === 0;
 
   return (
     <section
@@ -85,11 +86,39 @@ export function NarrationStage() {
       className="flex flex-1 flex-col gap-1 overflow-y-auto border border-parchment-dim p-4"
       data-testid="narration-stage"
     >
-      <ul className="flex flex-col gap-1">
-        {lines.map((line, index) => (
-          <StageRow key={`${index}-${line.kind}`} line={line} reduceMotion={reduceMotion} />
-        ))}
-      </ul>
+      {empty ? (
+        // Empty state (unit 7a): a bare bordered box read as a render
+        // failure; the label says what the panel is, the placeholder says
+        // why it is dark. Header + placeholder render ONLY while empty --
+        // a non-empty stage renders exactly as before (no header above it).
+        <div
+          className="flex flex-1 flex-col items-center justify-center gap-2"
+          data-testid="stage-empty"
+        >
+          <span
+            className="font-chrome text-xs uppercase tracking-wider text-narration-muted"
+            data-testid="stage-empty-header"
+          >
+            Scene log
+          </span>
+          <p
+            className="font-narration text-narration-muted"
+            data-testid="stage-empty-placeholder"
+          >
+            The stage is dark -- nothing has been narrated yet.
+          </p>
+        </div>
+      ) : (
+        <ul className="flex flex-col gap-1">
+          {lines.map((line, index) => (
+            <StageRow
+              key={`${index}-${line.kind}`}
+              line={line}
+              reduceMotion={reduceMotion}
+            />
+          ))}
+        </ul>
+      )}
     </section>
   );
 }

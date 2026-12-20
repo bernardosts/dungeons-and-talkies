@@ -16,6 +16,12 @@ export interface RoomStore {
   title: string | null;
   isDm: boolean | null;
   playerId: string | null;
+  // The LOCAL player's identity as the roster keys it: the display name
+  // (backend membership is keyed by display_name). Folded from the
+  // room_created owner.display_name; joiners get it from App (the room_joined
+  // frame carries no display name). Null when unknown (e.g. resumed rejoin):
+  // the roster then simply shows no "You" badge.
+  localIdentity: string | null;
   dmPlayerId: string | null;
   inviteCode: string | null;
   applyFrame(frame: ServerFrame): void;
@@ -46,6 +52,7 @@ export const useRoomStore = create<RoomStore>((set) => {
     title: null,
     isDm: null,
     playerId: null,
+    localIdentity: null,
     dmPlayerId: null,
     inviteCode: null,
 
@@ -118,6 +125,14 @@ export const useRoomStore = create<RoomStore>((set) => {
           const dmPlayerId = payload.dm_player_id;
           const playerId = payload.player_id;
           const inviteCode = payload.invite_code;
+          // The creator IS the DM: owner.display_name is the local identity
+          // (the roster keys membership by display name). Defensive fold:
+          // a payload without a usable owner leaves localIdentity null.
+          const owner = payload.owner;
+          const ownerDisplayName =
+            isPlainRecord(owner) && typeof owner.display_name === "string"
+              ? owner.display_name
+              : null;
           if (
             typeof roomId === "string" &&
             typeof title === "string" &&
@@ -129,6 +144,7 @@ export const useRoomStore = create<RoomStore>((set) => {
               title,
               dmPlayerId,
               playerId,
+              localIdentity: ownerDisplayName,
               isDm: true,
               inviteCode: typeof inviteCode === "string" ? inviteCode : null,
             });
@@ -153,6 +169,7 @@ export const useRoomStore = create<RoomStore>((set) => {
         title: null,
         isDm: null,
         playerId: null,
+        localIdentity: null,
         dmPlayerId: null,
         inviteCode: null,
       });

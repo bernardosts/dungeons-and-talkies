@@ -1,5 +1,9 @@
 // RosterPanel: live membership from roomStore.roster (web:673-679, api:463).
-// identity -> character_id-or-null; null renders "unbound" (parchment-dim).
+// identity -> character_id-or-null; null renders "no character"
+// (parchment-dim) -- plain wording, never "unbound" (it read as a connection
+// error). The row whose identity matches roomStore.localIdentity (the local
+// player's display name) carries a "You" badge; localIdentity is null when
+// unknown (e.g. resumed rejoin), so no row is marked then.
 // The roster NEVER shrinks (api:363): there is no removal UI. Only NEW members
 // animate in (web:553-554); reduced motion is handled app-wide (MotionConfig +
 // the CSS blanket rule), so no extra work here.
@@ -10,6 +14,7 @@ import { useRoomStore } from "../../state/roomStore";
 export function RosterPanel() {
   const roster = useRoomStore((s) => s.roster);
   const dmPlayerId = useRoomStore((s) => s.dmPlayerId);
+  const localIdentity = useRoomStore((s) => s.localIdentity);
 
   // Track previously seen identities so only NEW keys animate (web:553-554).
   // The ref is read/written only inside the effect (react-hooks/refs rule).
@@ -41,8 +46,16 @@ export function RosterPanel() {
               className="flex items-center gap-2 font-chrome text-sm text-stage-ink"
             >
               <span>{identity}</span>
+              {identity === localIdentity ? (
+                <span
+                  className="border border-amber-accent px-1 font-chrome text-xs text-amber-accent"
+                  data-testid="you-badge"
+                >
+                  You
+                </span>
+              ) : null}
               {characterId === null ? (
-                <span className="font-chrome text-xs text-parchment-dim">unbound</span>
+                <span className="font-chrome text-xs text-parchment-dim">no character</span>
               ) : (
                 <span className="font-code text-xs text-parchment-dim">{characterId}</span>
               )}

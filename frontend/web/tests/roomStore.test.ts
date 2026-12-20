@@ -103,6 +103,24 @@ describe("identity events", () => {
     expect(state().playerId).toBe("owner-1");
     expect(state().isDm).toBe(true);
     expect(state().lastSeq()).toBe(3);
+    // No owner block in this payload: the defensive fold leaves null.
+    expect(state().localIdentity).toBeNull();
+  });
+
+  it("room_created folds owner.display_name into localIdentity", () => {
+    state().applyFrame(
+      event(3, "room_created", {
+        room_id: "room-y",
+        title: "The tavern",
+        dm_player_id: "owner-1",
+        player_id: "owner-1",
+        invite_code: "IC",
+        owner_token: "ot",
+        owner: { player_id: "owner-1", display_name: "ada" },
+      }),
+    );
+    // The roster keys membership by display name: localIdentity IS the key.
+    expect(state().localIdentity).toBe("ada");
   });
 
   it("auth_ok sets isDm/roomId/playerId without anchoring", () => {
@@ -158,6 +176,7 @@ describe("reset", () => {
     expect(state().title).toBeNull();
     expect(state().isDm).toBeNull();
     expect(state().playerId).toBeNull();
+    expect(state().localIdentity).toBeNull();
     expect(state().dmPlayerId).toBeNull();
     expect(state().lastSeq()).toBeNull();
   });

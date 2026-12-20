@@ -33,7 +33,7 @@ function matchMediaStub(matches: boolean): typeof window.matchMedia {
 
 window.matchMedia = matchMediaStub(false);
 
-function roomCreated(inviteCode: string): ServerFrame {
+function roomCreated(inviteCode: string, ownerDisplayName?: string): ServerFrame {
   return {
     type: "event",
     seq: 1,
@@ -46,6 +46,12 @@ function roomCreated(inviteCode: string): ServerFrame {
       player_id: "owner-1",
       invite_code: inviteCode,
       owner_token: "ot",
+      // Real wire payloads carry the owner block (host_bridge create path);
+      // owner.display_name is the creator's roster identity. Omitted here
+      // unless a test needs the local identity (defensive fold covers both).
+      ...(ownerDisplayName !== undefined
+        ? { owner: { player_id: "owner-1", display_name: ownerDisplayName } }
+        : {}),
     },
   };
 }
@@ -313,7 +319,7 @@ describe("InviteCard", () => {
 });
 
 describe("RosterPanel", () => {
-  it("renders identities, unbound markers and the DM badge", () => {
+  it("renders identities, 'no character' markers and the DM badge", () => {
     act(() => {
       state().applyFrame(roomCreated("IC-42"));
       state().applyFrame(membership("dm-1", "char-9"));
@@ -323,8 +329,46 @@ describe("RosterPanel", () => {
     const panel = screen.getByRole("complementary", { name: "roster" });
     expect(panel.textContent).toContain("dm-1");
     expect(panel.textContent).toContain("alice");
-    expect(panel.textContent).toContain("unbound");
+    // Unit 7a: plain wording -- "unbound" read as a connection error.
+    expect(panel.textContent).toContain("no character");
+    expect(panel.textContent).not.toContain("unbound");
     expect(panel.textContent).toContain("DM");
+  });
+
+  it("marks ONLY the local player's row with a 'You' badge", () => {
+    act(() => {
+      // room_created owner.display_name folds into roomStore.localIdentity.
+      state().applyFrame(roomCreated("IC-42", "ada"));
+      state().applyFrame(membership("ada", null));
+      state().applyFrame(membership("bob", "char-1"));
+    });
+    render(<RosterPanel />);
+    expect(screen.getAllByTestId("you-badge")).toHaveLength(1);
+    const adaRow = screen.getByText("ada").closest("li");
+    const bobRow = screen.getByText("bob").closest("li");
+    expect(adaRow?.textContent).toContain("You");
+    expect(bobRow?.textContent).not.toContain("You");
+  });
+
+  it("no local identity -> no row is marked 'You'", () => {
+    act(() => {
+      // No room_created owner block: localIdentity stays null.
+      state().applyFrame(membership("alice", "char-1"));
+    });
+    render(<RosterPanel />);
+    expect(screen.queryByTestId("you-badge")).toBeNull();
+  });
+
+  it("bound rows render the character name; unbound rows render 'no character'", () => {
+    act(() => {
+      state().applyFrame(membership("alice", "char-1"));
+      state().applyFrame(membership("bob", null));
+    });
+    render(<RosterPanel />);
+    const panel = screen.getByRole("complementary", { name: "roster" });
+    expect(panel.textContent).toContain("char-1");
+    expect(panel.textContent).toContain("no character");
+    expect(panel.textContent).not.toContain("unbound");
   });
 
   it("new-member slide-in does not crash and shows the newcomer", () => {
@@ -337,7 +381,7 @@ describe("RosterPanel", () => {
       state().applyFrame(membership("bob", null));
     });
     expect(screen.getByText("bob")).toBeTruthy();
-    expect(screen.getByText("unbound")).toBeTruthy();
+    expect(screen.getByText("no character")).toBeTruthy();
   });
 });
 

@@ -68,6 +68,11 @@ export function App() {
   const [activeConnId, setActiveConnId] = useState<string | null>(null);
   const transportRef = useRef<Transport | null>(null);
   const openedConnIdRef = useRef<string | null>(null);
+  // The typed join name: the room_joined frame carries NO display name, so
+  // the local identity (roster key) can only come from the form. Stashed at
+  // submit and applied to roomStore.localIdentity ONLY when room_joined
+  // lands (a refused join never badges a stranger's row).
+  const joinNameRef = useRef<string | null>(null);
   const timersRef = useRef<number[]>([]);
   // View mirror for the frame handler (review D2: error routing must know
   // whether the status line is a live surface).
@@ -200,6 +205,9 @@ export function App() {
           savePlayerToken(roomId, playerToken);
           const next: StoredSession = { room_id: roomId, title: "", is_dm: false };
           saveSession(next);
+          // The join succeeded: the typed name IS this player's roster
+          // identity (direct setState, same precedent as room_closed above).
+          useRoomStore.setState({ localIdentity: joinNameRef.current });
           setSession(next);
           setView("table");
         }
@@ -262,6 +270,9 @@ export function App() {
     (f: { name: string; invite_code: string }): void => {
       const connId = ensureOpenStream();
       const transport = transportRef.current;
+      // Remember the typed name BEFORE sending: room_joined applies it to
+      // roomStore.localIdentity on success (the frame carries no name).
+      joinNameRef.current = f.name;
       if (transport === null || connId === null) {
         return;
       }
