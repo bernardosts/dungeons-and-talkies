@@ -89,7 +89,10 @@ export function GameTable({ transport = null, connId = null }: GameTableProps) {
   const deckVisible = dm && (isDesktop || dmOpen) && canSend;
 
   return (
-    <div className="flex min-h-screen flex-col bg-stage-bg">
+    // Unit 7b no-clip layout: fixed h-dvh flex column; the body row is
+    // min-h-0 so the panes (not the viewport) absorb the overflow, and the
+    // composer stays shrink-0 at the bottom (1280x720 critique 06/07/11).
+    <div className="flex h-dvh flex-col bg-stage-bg">
       <header className="flex items-center gap-3 border-b border-parchment-dim px-4 py-2">
         <h1 className="font-chrome text-base text-stage-ink">{title ?? "room"}</h1>
         {phase !== null ? (
@@ -150,19 +153,19 @@ export function GameTable({ transport = null, connId = null }: GameTableProps) {
       </header>
       <RunRibbon onReopenGate={reopenGate} />
       <FailureBanner />
-      <div className="flex flex-1 flex-col gap-3 p-4 lg:flex-row">
+      <div className="flex min-h-0 flex-1 flex-col gap-3 p-4 lg:flex-row">
         {rosterOpen && !isDesktop ? (
           <div id="roster-panel">
             <RosterPanel />
           </div>
         ) : null}
-        <main className="flex flex-1 flex-col gap-3">
+        <main className="flex min-h-0 flex-1 flex-col gap-3">
           <NarrationStage />
           {/* Players are the audience: read-only gate notice, no actions
               (web:711-714). The DM gets the interactive card instead. */}
           {!dm ? <ApprovalNotice /> : null}
         </main>
-        <div className="flex flex-col gap-3 lg:w-96">
+        <div className="flex min-h-0 flex-col gap-3 overflow-y-auto lg:w-96">
           {/* web:860-861: at >= 1024px the roster is a PERSISTENT right-rail
               panel (no header toggle); below lg it stays behind the drawer. */}
           {isDesktop ? <RosterPanel /> : null}

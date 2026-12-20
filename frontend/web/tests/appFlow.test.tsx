@@ -293,19 +293,19 @@ describe("App run-scoped routing (U5 D4)", () => {
     installFakes();
     render(<App />);
     pushRoomCreated();
-    expect(screen.getByTestId("ribbon-state").textContent).toBe("idle");
+    expect(screen.getByTestId("ribbon-state").textContent).toBe("turn: idle");
     act(() => {
       FakeEventSource.instances[0]?.push(
         JSON.stringify({ type: "harness_state", state: "started", turn_seq: 1, room_id: null }),
       );
     });
-    expect(screen.getByTestId("ribbon-state").textContent).toBe("started");
+    expect(screen.getByTestId("ribbon-state").textContent).toBe("turn: started");
     act(() => {
       FakeEventSource.instances[0]?.push(
         JSON.stringify({ type: "harness_state", state: "complete", turn_seq: 1, room_id: null }),
       );
     });
-    expect(screen.getByTestId("ribbon-state").textContent).toBe("complete");
+    expect(screen.getByTestId("ribbon-state").textContent).toBe("turn: complete");
   });
 
   it("gate pending opens the ApprovalGate through App (DM)", () => {
@@ -329,7 +329,7 @@ describe("App run-scoped routing (U5 D4)", () => {
     // wired (R7), the "gate pending" chip is the reopen button and carries
     // the gated tool.
     expect(screen.getByTestId("ribbon-state").textContent).toBe(
-      "gate pending -- encounter.start",
+      "turn: gate pending -- encounter.start",
     );
   });
 
@@ -346,7 +346,7 @@ describe("App run-scoped routing (U5 D4)", () => {
         JSON.stringify({ type: "error", message, room_id: null }),
       );
     });
-    expect(screen.getByTestId("ribbon-state").textContent).toBe("failed");
+    expect(screen.getByTestId("ribbon-state").textContent).toBe("turn: failed");
     expect(screen.getByTestId("failure-banner").textContent).toBe(message);
     // The paired error never hits the sender-only toast stack (web:678-680):
     // exactly one alert region (the banner) exists.

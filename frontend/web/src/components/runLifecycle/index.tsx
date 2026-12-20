@@ -6,9 +6,12 @@
 // 4.4/4.6), distinct from the sender-only toast stack.
 import { useRunStore, type RunDisplayState } from "../../state/runStore";
 
-// Labels for the 9 ribbon states (web:654). "idle" is the client-side initial
-// state (api:527); "gate pending" is derived from pending_approval arrival
-// (web:834); "reaped" shows the auto-decline note (api:521-523).
+// Labels for the 9 ribbon states (web:654). Unit 7b: the chip text carries
+// a "turn: " prefix so the run state can never be misread as room phase
+// (the header chip shows the room phase, e.g. "ACTIVE"). "idle" is the
+// client-side initial state (api:527); "gate pending" is derived from
+// pending_approval arrival (web:834); "reaped" shows the auto-decline note
+// (api:521-523).
 const STATE_LABEL: Record<RunDisplayState, string> = {
   idle: "idle",
   queued: "queued",
@@ -57,12 +60,12 @@ export function RunRibbon({ onReopenGate }: RunRibbonProps) {
           className={`${chipClass} min-h-11 cursor-pointer`}
           data-testid="ribbon-state"
         >
-          {STATE_LABEL[display]}
+          {`turn: ${STATE_LABEL[display]}`}
           {gate !== null ? ` -- ${gate.tool}` : ""}
         </button>
       ) : (
         <span className={chipClass} data-testid="ribbon-state">
-          {STATE_LABEL[display]}
+          {`turn: ${STATE_LABEL[display]}`}
         </span>
       )}
       {/* Ruling R5: client-side "turn N" marker from the started turn_seq. */}

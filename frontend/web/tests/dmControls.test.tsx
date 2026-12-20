@@ -133,6 +133,7 @@ describe("DmControls", () => {
 
   it("dm_tool_call invalid JSON blocks the send with an inline error", () => {
     const transport = setupDm();
+    fireEvent.click(screen.getByTestId("dm-tools-toggle"));
     fireEvent.change(screen.getByTestId("dm-tool-input"), { target: { value: "npc.create" } });
     fireEvent.change(screen.getByTestId("dm-tool-args"), { target: { value: "{not json" } });
     fireEvent.click(screen.getByTestId("dm-tool-send"));
@@ -142,6 +143,7 @@ describe("DmControls", () => {
 
   it("dm_tool_call valid JSON POSTs tool + parsed args", () => {
     const transport = setupDm();
+    fireEvent.click(screen.getByTestId("dm-tools-toggle"));
     fireEvent.change(screen.getByTestId("dm-tool-input"), { target: { value: "npc.create" } });
     fireEvent.change(screen.getByTestId("dm-tool-args"), {
       target: { value: '{"name":"Gorm"}' },
@@ -167,5 +169,99 @@ describe("DmControls", () => {
     const body = screen.getByTestId("dm-tool-result-body");
     expect(body.textContent).toContain("Gorm");
     expect(body.textContent).toContain("npc-1");
+  });
+
+  // ---- Unit 7b ----
+
+  it("unit 7b: every disabled control carries a title reason + visible caption", () => {
+    setupDm();
+    // Default state: no run live, tool name empty.
+    expect((screen.getByTestId("cancel-run") as HTMLButtonElement).title).toBe(
+      "no turn is running",
+    );
+    // The tool console is behind the "DM tools" toggle (collapsed default).
+    fireEvent.click(screen.getByTestId("dm-tools-toggle"));
+    expect((screen.getByTestId("dm-tool-send") as HTMLButtonElement).title).toBe(
+      "tool name is required",
+    );
+    const caption = screen.getByTestId("dm-disabled-reason");
+    expect(caption.textContent).toBe("no turn is running / tool name is required");
+    expect(caption.className).toContain("text-narration-muted");
+    // Enabled controls carry no reason.
+    expect((screen.getByTestId("run-turn") as HTMLButtonElement).title).toBe("");
+  });
+
+  it("unit 7b: run-turn reason derives from the gate state", () => {
+    setupDm();
+    act(() => {
+      useRunStore.getState().applyFrame({
+        type: "pending_approval",
+        approval_id: "ap-1",
+        tool: "encounter.start",
+        summary: "Start a goblin encounter?",
+        room_id: null,
+      });
+    });
+    expect((screen.getByTestId("run-turn") as HTMLButtonElement).title).toBe(
+      "approval gate is open",
+    );
+    expect(screen.getByTestId("dm-disabled-reason").textContent).toContain(
+      "approval gate is open",
+    );
+  });
+
+  it("unit 7b: session-start reason says the session is already active", () => {
+    setupDm();
+    act(() => {
+      useRoomStore.getState().applyFrame({
+        type: "room_status",
+        status: "ACTIVE",
+        room_id: null,
+      });
+    });
+    expect((screen.getByTestId("session-start") as HTMLButtonElement).title).toBe(
+      "session already active",
+    );
+  });
+
+  it("unit 7b: the close-room confirm step offers a cancel that sends nothing", () => {
+    const transport = setupDm();
+    fireEvent.click(screen.getByTestId("close-room"));
+    expect(screen.getByTestId("close-room").textContent).toBe("confirm close?");
+    fireEvent.click(screen.getByTestId("close-room-cancel"));
+    expect(screen.getByTestId("close-room").textContent).toBe("Close room");
+    expect(screen.queryByTestId("close-room-cancel")).toBeNull();
+    expect(transport.sent).toEqual([]);
+  });
+
+  it("unit 7b: the DM tools section is collapsed by default and opens on toggle", () => {
+    setupDm();
+    expect(screen.queryByTestId("dm-tool-form")).toBeNull();
+    expect(screen.queryByTestId("dm-tool-result-panel")).toBeNull();
+    fireEvent.click(screen.getByTestId("dm-tools-toggle"));
+    expect(screen.getByTestId("dm-tool-form")).toBeTruthy();
+    expect(screen.getByTestId("dm-tool-result-panel")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("dm-tools-toggle"));
+    expect(screen.queryByTestId("dm-tool-form")).toBeNull();
+  });
+
+  it("unit 7b: the tool result renders as plain muted text, never button-styled", () => {
+    const transport = setupDm();
+    fireEvent.click(screen.getByTestId("dm-tools-toggle"));
+    act(() => {
+      transport.emit({
+        type: "event",
+        seq: 2,
+        kind: "dm_tool_result",
+        payload: { tool: "npc.create", result: { id: "npc-1" } },
+        room_id: null,
+      });
+    });
+    const toggle = screen.getByTestId("dm-tool-result-toggle");
+    expect(toggle.className).toContain("text-narration-muted");
+    expect(toggle.className).not.toContain("border");
+    const body = screen.getByTestId("dm-tool-result-body");
+    expect(body.className).toContain("text-narration-muted");
+    expect(body.className).not.toContain("border");
   });
 });

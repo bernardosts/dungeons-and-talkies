@@ -79,7 +79,7 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
 
   return (
     <form
-      className="flex flex-col gap-2 border-t border-parchment-dim p-3"
+      className="flex shrink-0 flex-col gap-2 border-t border-parchment-dim p-3"
       onSubmit={(event) => {
         event.preventDefault();
         send();
@@ -135,6 +135,15 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
           steering now vetoes the pending gate
         </p>
       ) : null}
+      {/* Unit 7b mode caption: one terse line naming what the active mode
+          actually does (host_bridge.py _on_chat/_on_steer: chat is buffered
+          as a player line into the room buffer; steer declines at a gate,
+          otherwise folds into the next turn's dm_instruction). */}
+      <p className="font-chrome text-xs text-narration-muted" data-testid="mode-caption">
+        {mode === "steer"
+          ? "steer: DM direction folded into the next turn; at a gate it declines the approval."
+          : "chat: buffered as a player line and fed into the next turn."}
+      </p>
       {chip !== null ? (
         <p className="font-chrome text-xs text-parchment-dim" data-testid="send-chip">
           {chip}

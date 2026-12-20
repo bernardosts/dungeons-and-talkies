@@ -57,6 +57,9 @@ function DmDeck({
   const [argsError, setArgsError] = useState<string | null>(null);
   const [toolResult, setToolResult] = useState<ToolResult | null>(null);
   const [resultOpen, setResultOpen] = useState(false);
+  // Unit 7b: the tool console lives in a "DM tools" collapsible section,
+  // closed by default (state toggle, matching the resultOpen pattern).
+  const [toolsOpen, setToolsOpen] = useState(false);
 
   // dm_tool_result is a DM-only event (players never see it live or in
   // replay); capture the latest payload for the drawer.
@@ -70,6 +73,9 @@ function DmDeck({
         const record = payload as Record<string, unknown>;
         if (typeof record.tool === "string") {
           setToolResult({ tool: record.tool, result: record.result });
+          // A result must be reachable: open the DM tools section and the
+          // result drawer together.
+          setToolsOpen(true);
           setResultOpen(true);
         }
       }
@@ -92,6 +98,47 @@ function DmDeck({
   const gateOpen = gate !== null;
   // Every deck control is inert in a CLOSED room (R1 read-only replay).
   const btnOff = disabled;
+  // Unit 7b disabled-reason copy: derived from the REAL conditions below
+  // (roomId null / closed room / gate open / no live run / empty tool
+  // name). Each disabled control carries the reason as a title; the visible
+  // caption joins them tersely (" / ").
+  const roomMissing = roomId === null;
+  const roomClosed = disabled || phase === "CLOSED";
+  const runTurnReason = roomMissing
+    ? "no room joined yet"
+    : roomClosed
+      ? "room is closed: read-only"
+      : gateOpen
+        ? "approval gate is open"
+        : null;
+  const cancelReason = roomMissing
+    ? "no room joined yet"
+    : roomClosed
+      ? "room is closed: read-only"
+      : !runLive
+        ? "no turn is running"
+        : null;
+  const sessionReason = roomMissing
+    ? "no room joined yet"
+    : phase === "ACTIVE"
+      ? "session already active"
+      : roomClosed
+        ? "room is closed: read-only"
+        : null;
+  const toolSendReason = roomMissing
+    ? "no room joined yet"
+    : roomClosed
+      ? "room is closed: read-only"
+      : tool.trim() === ""
+        ? "tool name is required"
+        : null;
+  const disabledReasons = [
+    runTurnReason,
+    cancelReason,
+    sessionReason,
+    toolSendReason,
+  ].filter((reason): reason is string => reason !== null);
+  const disabledCaption = [...new Set(disabledReasons)].join(" / ");
 
   const submitToolCall = (): void => {
     if (disabled || roomId === null) {
@@ -135,6 +182,7 @@ function DmDeck({
         <button
           type="button"
           disabled={btnOff || roomId === null || gateOpen}
+          title={runTurnReason ?? undefined}
           onClick={() =>
             roomId !== null &&
             send({ type: "run_turn", room_id: roomId }, "run turn sent (local note -- no ack awaited)")
@@ -147,6 +195,7 @@ function DmDeck({
         <button
           type="button"
           disabled={btnOff || !runLive || roomId === null}
+          title={cancelReason ?? undefined}
           onClick={() =>
             roomId !== null &&
             send({ type: "cancel", room_id: roomId }, "cancel sent (local note -- no ack awaited)")
@@ -161,6 +210,7 @@ function DmDeck({
         <button
           type="button"
           disabled={btnOff || roomId === null || phase === "ACTIVE" || phase === "CLOSED"}
+          title={sessionReason ?? undefined}
           onClick={() =>
             roomId !== null && send({ type: "session_start", room_id: roomId }, null)
           }
@@ -189,7 +239,22 @@ function DmDeck({
         >
           {confirmClose ? "confirm close?" : "Close room"}
         </button>
+        {confirmClose ? (
+          <button
+            type="button"
+            onClick={() => setConfirmClose(false)}
+            className={btn}
+            data-testid="close-room-cancel"
+          >
+            cancel
+          </button>
+        ) : null}
       </div>
+      {disabledCaption !== "" ? (
+        <p className="font-chrome text-xs text-narration-muted" data-testid="dm-disabled-reason">
+          {disabledCaption}
+        </p>
+      ) : null}
       {chip !== null ? (
         <p className="font-chrome text-xs text-parchment-dim" data-testid="dm-send-chip">
           {chip}
@@ -200,6 +265,16 @@ function DmDeck({
           {wireError}
         </p>
       ) : null}
+      <button
+        type="button"
+        aria-expanded={toolsOpen}
+        onClick={() => setToolsOpen((open) => !open)}
+        className="self-start font-chrome text-xs text-narration-muted"
+        data-testid="dm-tools-toggle"
+      >
+        DM tools
+      </button>
+      {toolsOpen ? (
       <form
         className="flex flex-col gap-1"
         onSubmit={(event) => {
@@ -238,29 +313,35 @@ function DmDeck({
         <button
           type="submit"
           disabled={btnOff || roomId === null || tool.trim() === ""}
+          title={toolSendReason ?? undefined}
           className={`self-start ${btn}${btnOff || roomId === null || tool.trim() === "" ? ` ${disabledCls}` : ""}`}
           data-testid="dm-tool-send"
         >
           call tool
         </button>
       </form>
+      ) : null}
+      {toolsOpen ? (
       <div data-testid="dm-tool-result-panel">
+        {/* Unit 7b: the result toggle is plain muted text, never
+            button-styled (no border box). */}
         <button
           type="button"
           aria-expanded={resultOpen}
           onClick={() => setResultOpen((open) => !open)}
           disabled={toolResult === null}
-          className={btn}
+          className="self-start font-chrome text-xs text-narration-muted disabled:opacity-50"
           data-testid="dm-tool-result-toggle"
         >
           {toolResult === null ? "tool result (none)" : `tool result: ${toolResult.tool}`}
         </button>
         {resultOpen && toolResult !== null ? (
-          <pre className="mt-1 overflow-auto border border-parchment-dim p-2 font-mono text-xs text-stage-ink" data-testid="dm-tool-result-body">
+          <pre className="mt-1 overflow-auto font-mono text-xs text-narration-muted" data-testid="dm-tool-result-body">
             {JSON.stringify(toolResult.result, null, 2)}
           </pre>
         ) : null}
       </div>
+      ) : null}
     </section>
   );
 }

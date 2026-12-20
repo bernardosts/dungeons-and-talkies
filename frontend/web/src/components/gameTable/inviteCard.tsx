@@ -1,7 +1,9 @@
 // InviteCard: share the room invite out-of-band (web:750-753). invite_code is
 // shown in monospace -- "anything a human must transcribe" (web:544-545). The
-// deep link is displayed as TEXT only (R6: prefill info, never auto-join).
-// Copy uses the clipboard API with an execCommand fallback; the button is
+// deep link is a FULL absolute URL (unit 7b: origin + pathname + the current
+// query shape ?room=<id>&invite=<code>), displayed as TEXT only (R6: prefill
+// info, never auto-join) in a truncatable code block. Copy uses the clipboard
+// API with an execCommand fallback and copies the FULL URL; the button is
 // keyboard-operable and >= 44px (web:568-569, web:572).
 import { useState } from "react";
 import { useRoomStore } from "../../state/roomStore";
@@ -41,10 +43,12 @@ export function InviteCard() {
     return null;
   }
 
-  const deepLink = `?room=${roomId ?? ""}&invite=${inviteCode}`;
+  // Unit 7b: the full absolute URL (never a bare "?room=..." fragment):
+  // origin + pathname + the existing query param shape.
+  const deepLink = `${window.location.origin}${window.location.pathname}?room=${roomId ?? ""}&invite=${inviteCode}`;
 
   const handleCopy = (): void => {
-    void copyText(inviteCode).then((ok) => {
+    void copyText(deepLink).then((ok) => {
       if (ok) {
         setCopied(true);
         window.setTimeout(() => setCopied(false), 1500);
@@ -67,10 +71,10 @@ export function InviteCard() {
           {copied ? "Copied" : "Copy"}
         </button>
         <span className="font-chrome text-xs text-parchment-dim" role="status">
-          {copied ? "invite code copied" : ""}
+          {copied ? "invite link copied" : ""}
         </span>
       </div>
-      <p className="font-code text-xs break-all text-parchment-dim" data-testid="deep-link">
+      <p className="truncate font-code text-xs text-parchment-dim" data-testid="deep-link">
         {deepLink}
       </p>
     </section>

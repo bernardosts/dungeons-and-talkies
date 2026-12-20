@@ -150,4 +150,18 @@ describe("Chat composer", () => {
     expect((screen.getByTestId("composer-send") as HTMLButtonElement).disabled).toBe(true);
     expect(transport.sent).toHaveLength(0);
   });
+
+  it("unit 7b: the mode caption names what the active mode actually does", () => {
+    const transport = fakeTransport();
+    renderComposer(transport, true);
+    // Chat mode (default).
+    expect(screen.getByTestId("mode-caption").textContent).toContain("chat:");
+    fireEvent.click(screen.getByTestId("mode-steer"));
+    expect(screen.getByTestId("mode-caption").textContent).toContain("steer:");
+    // The steer-veto warning is untouched by the caption (api 3.6).
+    act(() => {
+      useRunStore.getState().applyFrame(pendingApproval());
+    });
+    expect(screen.getByTestId("steer-veto-warning")).toBeTruthy();
+  });
 });

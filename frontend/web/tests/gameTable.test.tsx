@@ -156,7 +156,7 @@ describe("GameTable composition (D4 zones, web:649-684)", () => {
       state().applyFrame(roomCreated("IC-42"));
     });
     render(<GameTable transport={fakeTransport()} connId="conn-1" />);
-    expect(screen.getByTestId("ribbon-state").textContent).toBe("idle");
+    expect(screen.getByTestId("ribbon-state").textContent).toBe("turn: idle");
     expect(screen.getByTestId("narration-stage")).toBeTruthy();
     expect(screen.getByTestId("composer-input")).toBeTruthy();
   });
@@ -174,6 +174,8 @@ describe("GameTable composition (D4 zones, web:649-684)", () => {
     // The deck sits behind the labeled DM toggle (collapsed path, jsdom).
     fireEvent.click(screen.getByTestId("dm-toggle"));
     expect((screen.getByTestId("run-turn") as HTMLButtonElement).disabled).toBe(true);
+    // Unit 7b: the tool console sits behind the "DM tools" toggle.
+    fireEvent.click(screen.getByTestId("dm-tools-toggle"));
     expect((screen.getByTestId("dm-tool-send") as HTMLButtonElement).disabled).toBe(true);
   });
 
@@ -281,7 +283,11 @@ describe("InviteCard", () => {
     const code = screen.getByTestId("invite-code");
     expect(code.className).toContain("font-code");
     expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
-    expect(screen.getByTestId("deep-link").textContent).toBe("?room=room-1&invite=IC-42");
+    // Unit 7b: the deep link is the FULL absolute URL, not a bare fragment.
+    expect(screen.getByTestId("deep-link").textContent).toBe(
+      `${window.location.origin}${window.location.pathname}?room=room-1&invite=IC-42`,
+    );
+    expect(screen.getByTestId("deep-link").className).toContain("truncate");
   });
 
   it("copy uses the clipboard API when available", async () => {
@@ -296,7 +302,10 @@ describe("InviteCard", () => {
     render(<GameTable />);
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
     await vi.waitFor(() => {
-      expect(writeText).toHaveBeenCalledWith("IC-42");
+      // Unit 7b: Copy carries the FULL URL, not the bare code.
+      expect(writeText).toHaveBeenCalledWith(
+        `${window.location.origin}${window.location.pathname}?room=room-1&invite=IC-42`,
+      );
     });
   });
 
