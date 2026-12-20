@@ -197,6 +197,8 @@ def _seed_engine_config(client_config: object) -> dict | None:
 # graph turn holds the SAME RoomLock) but must never block the event loop, so the wait is a
 # non-blocking poll (DM_TOOL_LOCK_POLL_SECONDS) bounded by this module-level deadline
 # (monkeypatchable in tests). On timeout the engine is NOT called and one Error is returned.
+# Unit 9a D1: the character verbs (character_select / character_create) share this wait
+# pattern via _wait_room_lock, so binding serializes under the SAME per-room lock.
 DM_TOOL_LOCK_TIMEOUT_SECONDS = 30.0
 DM_TOOL_LOCK_POLL_SECONDS = 0.05
 
@@ -293,6 +295,8 @@ class HostBridge:
         self._register(session, DispatchAction.CANCEL, self._on_cancel)
         self._register(session, DispatchAction.ROOM_CLOSE, self._on_room_close)
         self._register(session, DispatchAction.CHAT_APPEND, self._on_chat)
+        self._register(session, DispatchAction.CHARACTER_SELECT, self._on_character_select)
+        self._register(session, DispatchAction.CHARACTER_CREATE, self._on_character_create)
         self._register(session, DispatchAction.DM_TOOL_CALL, self._on_dm_tool_call)
         self._register(session, DispatchAction.UNKNOWN, self._on_unknown)
 
@@ -314,6 +318,135 @@ class HostBridge:
             return
         for conn in self._registry.lookup_by_room(room_id):
             self._sink.push(conn.conn_id, event)
+
+    # --------------------------------------------------------------------------- #
+    # unit 9a: character-flow helpers (identity resolution, chat gate, available list)
+    # --------------------------------------------------------------------------- #
+    def _resolve_identity(self, room: object, conn: Connection) -> str | None:
+        """Resolve the conn's room identity (the roster display_name), or None.
+
+        None when the conn is unauthenticated (player_id None) or its player_id
+        does not resolve in ``room`` -- fail-closed: callers treat None as
+        "no identity", never as a guess.
+        """
+        if conn.player_id is None:
+            return None
+        player = room.find_player(conn.player_id)  # type: ignore[attr-defined]
+        return player.display_name if player is not None else None
+
+    def _require_bound_character(self, room_id: str, conn: Connection) -> Error | None:
+        """Unit 9a character gate: the shared guard for player action verbs.
+
+        Returns None when the conn's identity HAS a bound character; otherwise
+        ONE Error frame ("character required: create or select one"). Room
+        state lives in the room machine, so the guard is handler-side (the
+        _on_steer comment: dispatch is role-free and has no room access).
+        An unresolvable identity counts as unbound (fail-closed).
+        """
+        room = self._room_manager.get_room(room_id)
+        identity = self._resolve_identity(room, conn)
+        if identity is None or self._room_manager.get_character(room_id, identity) is None:
+            return Error(message="character required: create or select one")
+        return None
+
+    async def _characters_available_payload(self, room_id: str) -> list[dict]:
+        """Build the UNASSIGNED-only characters_available payload list.
+
+        Semantics (unit 9a ruling): the list carries DM-created characters that
+        NO identity in the room has bound yet -- the bound set covers every
+        room membership value (players AND the DM's own bound character). The
+        engine stays a plain service: the filter lives HERE (bridge), not in
+        the engine. Best-effort: no engine, no session binding, engine error,
+        error envelope, or unexpected shape ALL yield [] (the picker list must
+        never break join/resume/create paths).
+        """
+        room = self._room_manager.get_room(room_id)
+        if self._engine is None or room.session_id is None:
+            return []
+        try:
+            result = await self._engine.call_tool(
+                "character.list", {"session_id": room.session_id}
+            )
+        except EngineError:
+            return []
+        if not isinstance(result, dict) or "error" in result:
+            return []
+        entries = result.get("characters")
+        if not isinstance(entries, list):
+            return []
+        bound = {
+            character_id
+            for character_id in room.members().values()  # type: ignore[attr-defined]
+            if character_id is not None
+        }
+        available: list[dict] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            character_id = entry.get("id")
+            if character_id is None or character_id in bound:
+                continue
+            # Display data for the picker: name + class/level (the character_list
+            # public projection); id is the select verb's argument.
+            available.append(
+                {
+                    "id": character_id,
+                    "name": entry.get("name"),
+                    "class": entry.get("class"),
+                    "level": entry.get("level"),
+                }
+            )
+        return available
+
+    def _characters_available_seq(self, room_id: str) -> int:
+        """The seq a characters_available frame carries: the room's LATEST store
+        seq (reused, anchor-neutral -- the client's last-seen anchor never moves
+        backwards), or 0 on a storeless manager. characters_available is
+        LIVE-ONLY: it is never persisted and never replayed (the resume path
+        re-pushes it for unbound identities instead).
+        """
+        events = self._room_manager.replay_events(room_id)
+        return events[-1].seq if events else 0
+
+    async def _wait_room_lock(self, room_id: str, holder: str) -> bool:
+        """Acquire the per-room RoomLock using dm_tool_call's wait pattern (spec 3.5).
+
+        A running graph turn / session_start / dm_tool_call holds the SAME lock; the
+        wait is a non-blocking poll (DM_TOOL_LOCK_POLL_SECONDS) bounded by
+        DM_TOOL_LOCK_TIMEOUT_SECONDS so the event loop never blocks. True when the
+        lock is held; False on timeout OR on the poll/acquire race (the caller
+        returns its "room busy" Error on False). Release in a finally on every exit.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + DM_TOOL_LOCK_TIMEOUT_SECONDS
+        while self._room_manager.is_locked(room_id):
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(DM_TOOL_LOCK_POLL_SECONDS)
+        if not self._room_manager._lock.try_acquire(room_id, holder):
+            # Race: the lock was re-taken between the poll and the acquire.
+            return False
+        return True
+
+    async def _fan_out_characters_available(
+        self, room_id: str, characters: list[dict] | None = None
+    ) -> None:
+        """Fan the characters_available event out to every bound conn in the room
+        (the joiner included: its conn is bound by fan-out time).
+
+        ``characters``: an ALREADY-COMPUTED list -- the select path validates and
+        fans from ONE engine list call (unit 9a D3). None re-computes the payload.
+        """
+        if characters is None:
+            characters = await self._characters_available_payload(room_id)
+        self._emit_to_room(
+            room_id,
+            Event(
+                seq=self._characters_available_seq(room_id),
+                kind="characters_available",
+                payload={"characters": characters},
+            ),
+        )
 
     # --------------------------------------------------------------------------- #
     # output emitter sink (HB1)
@@ -707,6 +840,14 @@ class HostBridge:
                 payload={"roster": dict(room.members())},
             ),
         )
+        # Unit 9a: every join re-pushes the UNASSIGNED-only characters_available
+        # list (room-wide; the joiner included -- its conn is bound by now), so
+        # a fresh joiner sees the picker without a separate request verb. The
+        # fan-out sits BEFORE the room_joined persist (the frame reuses the
+        # room's latest store seq -- the membership mutation's -- anchor-neutral
+        # per the characters_available seq rule). Best-effort: an engine hiccup
+        # yields an empty list and NEVER breaks the join.
+        await self._fan_out_characters_available(room.room_id)
         # Persist BEFORE emitting (B3-U2): the manager appends room_joined (a wire-only,
         # no-op-fold kind) and the wire Event carries the assigned store seq.
         seq = self._room_manager.record_event(
@@ -1012,6 +1153,15 @@ class HostBridge:
             seq = self._room_manager.record_event(
                 room_id, "dm_tool_result", wire_payload
             )
+            # Unit 9a DM pre-create path (design sec 4): the DM creates ready-to-use
+            # characters through dm_tool_call (DM-gated upstream). After a
+            # SUCCESSFUL character.create, the room's UNASSIGNED-only list grew:
+            # re-fan characters_available room-wide (the create itself binds
+            # NOTHING -- DM-created characters stay unassigned until a player
+            # claims them). Best-effort, inside the lock (the engine list call
+            # follows the create under the same hold).
+            if msg.tool == "character.create":
+                await self._fan_out_characters_available(room_id)
             return [
                 Event(
                     seq=seq,
@@ -1126,6 +1276,20 @@ class HostBridge:
         # chat is buffered, not a turn (request-lifecycle.md section 3.1). Unknown room is an error.
         room_id = msg.room_id
         try:
+            room = self._room_manager.get_room(room_id)
+        except RoomNotFoundError:
+            return [Error(message=f"unknown room_id: {room_id}")]
+        # Unit 9a order of facts: the room-level fact (closed) precedes the
+        # identity-level fact (unbound), so a CLOSED room keeps its existing
+        # "room is closed" Error even for unbound senders.
+        if room.is_closed():
+            return [Error(message=f"room is closed: {room_id}")]
+        # Unit 9a character gate: an UNBOUND sender is blocked from chat -- the
+        # line is NOT persisted and NO fan-out happens (the guard is the shared
+        # _require_bound_character helper; future player verbs call the same one).
+        if self._require_bound_character(room_id, conn) is not None:
+            return [Error(message="character required: create or select one")]
+        try:
             self._room_manager.add_chat(msg.room_id, {"role": "player", "text": msg.text})
         except RoomNotFoundError:
             return [Error(message=f"unknown room_id: {room_id}")]
@@ -1148,6 +1312,128 @@ class HostBridge:
             ),
         )
         return []
+
+    async def _on_character_select(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+        # Unit 9a: bind the sender's identity to an available character. ONE-SHOT:
+        # a second binding for the same identity is refused (the room state is
+        # authoritative -- the engine stays a plain service). Success returns no
+        # frame of its own: the characters_available fan-out (room-wide, sender
+        # included) carries the new state -- the sender's picker entry for the
+        # claimed character disappears.
+        # D1: the verb is serialized under the SAME per-room RoomLock dm_tool_call
+        # uses (the lock provably spans an engine await -- dm_tool_call holds it
+        # across character.create + the re-fan). The one-shot check, the D3
+        # validation, the bind and the re-fan run under ONE hold, so concurrent
+        # frames (same conn, or two conns, select/create interleaved) serialize:
+        # the loser re-checks and sees the winner's bind.
+        # D3: character_id must be in the CURRENT unassigned set -- the exact
+        # computation the fan-out uses (engine character_list minus room-bound
+        # ids). An id bound to another identity OR nonexistent/dangling is
+        # refused: ONE Error, NO bind, NO fan-out. Fail-closed: an engine hiccup
+        # yields an empty set, so nothing validates while the list is unreachable.
+        room_id = msg.room_id
+        try:
+            room = self._room_manager.get_room(room_id)
+        except RoomNotFoundError:
+            return [Error(message=f"unknown room: {room_id}")]
+        if room.is_closed():
+            return [Error(message=f"room is closed: {room_id}")]
+        identity = self._resolve_identity(room, conn)
+        if identity is None:
+            # Dispatch keeps these verbs authenticated at the wire level; an
+            # unresolvable identity here is handler-level fail-closed.
+            return [Error(message="authentication required")]
+        # Cheap deterministic refusal first: an already-bound identity never waits
+        # for the lock (the outcome is decided without it). The authoritative
+        # one-shot check re-runs under the lock below.
+        if self._room_manager.get_character(room_id, identity) is not None:
+            return [Error(message="already bound; one character per identity")]
+        if not await self._wait_room_lock(room_id, "character_select"):
+            return [Error(message=f"room busy: {room_id}")]
+        try:
+            # Authoritative one-shot check (D1): under the lock no other verb can
+            # bind between this check and set_character below.
+            if self._room_manager.get_character(room_id, identity) is not None:
+                return [Error(message="already bound; one character per identity")]
+            available = await self._characters_available_payload(room_id)
+            available_ids = {c["id"] for c in available}
+            if msg.character_id not in available_ids:
+                return [
+                    Error(
+                        message="character not available: choose an id from characters_available"
+                    )
+                ]
+            self._room_manager.set_character(room_id, identity, msg.character_id)
+            # ONE engine list call per select (D3): the fan-out REUSES the
+            # validated list -- the room lock guarantees nothing changed the
+            # bound set between validation and fan-out -- minus the just-claimed
+            # id (N1, doc 3.14: the sender's picker entry for the claimed
+            # character disappears from the delivered frame).
+            await self._fan_out_characters_available(
+                room_id,
+                characters=[c for c in available if c["id"] != msg.character_id],
+            )
+            return []
+        finally:
+            self._room_manager._lock.release(room_id)
+
+    async def _on_character_create(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
+        # Unit 9a: create AND bind (player create = create-and-bind, design sec 2).
+        # The engine call is the authoritative write; a failure yields exactly
+        # ONE Error frame and binds NOTHING. Success binds the creator via the
+        # room-machine seam and re-fans characters_available room-wide. The
+        # session gate uses the existing "session not started" vocabulary.
+        # D1: serialized under the SAME per-room RoomLock dm_tool_call uses (see
+        # _on_character_select): the one-shot guard, the engine call and the bind
+        # run under ONE hold, so concurrent creates serialize -- the second
+        # frame's guard re-check sees the first bind and refuses (EXACTLY ONE
+        # bind + ONE one-shot Error; no silent overwrite, no orphaned success).
+        room_id = msg.room_id
+        try:
+            room = self._room_manager.get_room(room_id)
+        except RoomNotFoundError:
+            return [Error(message=f"unknown room: {room_id}")]
+        if room.is_closed():
+            return [Error(message=f"room is closed: {room_id}")]
+        identity = self._resolve_identity(room, conn)
+        if identity is None:
+            return [Error(message="authentication required")]
+        # One-shot guard BEFORE the engine call: an already-bound identity never
+        # reaches the engine (the refusal is cheap and deterministic). The
+        # authoritative check re-runs under the lock below.
+        if self._room_manager.get_character(room_id, identity) is not None:
+            return [Error(message="already bound; one character per identity")]
+        if not await self._wait_room_lock(room_id, "character_create"):
+            return [Error(message=f"room busy: {room_id}")]
+        try:
+            # Authoritative one-shot check (D1): under the lock no other verb can
+            # bind between this check and set_character below -- the engine await
+            # cannot interleave a competing bind.
+            if self._room_manager.get_character(room_id, identity) is not None:
+                return [Error(message="already bound; one character per identity")]
+            if room.session_id is None:
+                return [Error(message="session not started")]
+            if self._engine is None:
+                return [Error(message="engine not configured")]
+            args = {"session_id": room.session_id, "name": msg.name}
+            if msg.template is not None:
+                args["template"] = msg.template
+            if msg.data is not None:
+                args["data"] = msg.data
+            try:
+                result = await self._engine.call_tool("character.create", args)
+            except EngineError as exc:
+                return [Error(message=f"character.create failed: {exc}")]
+            if isinstance(result, dict) and "error" in result:
+                return [Error(message=f"character.create failed: {result['error']}")]
+            character_id = result.get("character_id") if isinstance(result, dict) else None
+            if not isinstance(character_id, str) or not character_id:
+                return [Error(message="character.create returned no usable character_id")]
+            self._room_manager.set_character(room_id, identity, character_id)
+            await self._fan_out_characters_available(room_id)
+            return []
+        finally:
+            self._room_manager._lock.release(room_id)
 
     async def _on_steer(self, msg: Steer, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:
         # B5-U2 (harness.md section 9, request-lifecycle.md section 3.2): steer at an OPEN
@@ -1316,6 +1602,27 @@ class HostBridge:
         # the started frame and never stale pending_approvals. IDLE rooms (the common
         # case) contribute nothing and the replay list is unchanged.
         replayed.extend(self._run_snapshot(room_id))
+        # Unit 9a: a resuming client that has NO bound character re-receives
+        # the UNASSIGNED-only picker list (a live-only frame appended after the
+        # replay frames -- it is NEVER persisted, so replay stays a pure log
+        # copy). A BOUND identity needs no picker and gets no frame. An
+        # unresolvable conn (player_id does not resolve) gets no frame either:
+        # dispatch keeps resume authenticated at the wire level, so this is a
+        # handler-level only state. Best-effort: an engine hiccup yields an
+        # empty list and NEVER breaks the replay.
+        identity = self._resolve_identity(room, conn)
+        if (
+            identity is not None
+            and self._room_manager.get_character(room_id, identity) is None
+        ):
+            characters = await self._characters_available_payload(room_id)
+            replayed.append(
+                Event(
+                    seq=self._characters_available_seq(room_id),
+                    kind="characters_available",
+                    payload={"characters": characters},
+                )
+            )
         return replayed
 
     async def _on_unknown(self, msg: WireMessage, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:

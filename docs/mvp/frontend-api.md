@@ -97,7 +97,7 @@ receive it: a lost token means a lost identity -- there is no recovery path in v
 
 ---
 
-## 3. Client -> server messages (13)
+## 3. Client -> server messages (15)
 
 Send each as the raw JSON body of one `POST /inbound` (with `X-Conn-Id`). The HTTP response is
 `200` with an empty body, EXCEPT the contract-level exceptions: a missing or unknown `X-Conn-Id`
@@ -164,9 +164,11 @@ Returns, in this exact order (sender-only):
    is parked at a gate. An idle room contributes nothing.
 
 Additionally, room-wide (to everyone already bound, including you if the join created a new
-member): one `event` `kind: "membership_changed"` with the roster snapshot (see 4.2). Because it
-is pushed while the join handler runs, you observe it BEFORE your own `history` frame; both carry
-the same roster data.
+member): two `event` frames -- `membership_changed` with the roster snapshot, then
+`characters_available` with the UNASSIGNED-only picker list (see 4.2). Because they are pushed
+while the join handler runs, you observe them BEFORE your own `history` frame; `membership_changed`
+carries the same roster data as your `history`. An unbound joiner uses `characters_available` to
+render the character picker (3.14/3.15) before chat is allowed (3.5).
 
 Errors: `error` "unknown invite code or room: ...", "room is closed: {room_id}" (CLOSED rooms
 are join-refused -- use `resume` for those), "room is full: {room_id}", or "name already taken:
@@ -195,6 +197,10 @@ Resume exclusions (never replayed to you):
 - `dm_tool_result` events, unless the resuming connection is the DM.
 
 CLOSED rooms may resume; the replay includes the `room_closed` event.
+
+An UNBOUND resuming identity additionally receives one `characters_available` frame (4.2),
+appended AFTER the replay frames -- the picker list is live-only and re-pushed on resume. A BOUND
+identity receives no picker frame.
 
 Errors: `error` "unknown room: ..." or "resume unavailable: room ... has no event store".
 
@@ -243,7 +249,13 @@ from the event store, payload `{"turn_request": {"role": "player", "text": ...}}
 IS the sender's receipt: the delivered ack. The same event is persisted (so it appears in
 `resume` replays, and in your own if you reconnect, but never in `history` -- see section 7, L1).
 
-Errors: `error` "unknown room_id: ..."; closed room -> "room is closed: ...".
+Character gate: an UNBOUND sender is blocked -- the line is NOT buffered, NOT persisted, and NOT
+fanned out; the sender receives one `error` "character required: create or select one" (create or
+select a character first, 3.14/3.15). A CLOSED room's "room is closed" error takes precedence over
+the character gate (room-level fact before identity-level fact).
+
+Errors: `error` "unknown room_id: ..."; closed room -> "room is closed: ..."; unbound sender ->
+"character required: create or select one".
 
 ### 3.6 `steer` -- a DM steer line (DM-only)
 
@@ -418,13 +430,69 @@ Errors: `error` "unknown room: {room_id}", "authentication failed" (wrong/malfor
 -- all three are deliberately indistinguishable), or "connection already authenticated" (send
 this on an already-bound conn).
 
+### 3.14 `character_select` -- bind your identity to an available character
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | string | yes |
+| `character_id` | string | yes (an `id` from the `characters_available` list, 4.2) |
+
+```json
+{"character_id":"char-7c3e","room_id":"room-aabbccddeeff","type":"character_select"}
+```
+
+Bind the sender's identity (the roster display_name) to the chosen character. ONE-SHOT: a second
+binding for the same identity is refused -- there is no rebind/switch mid-session. The binding is
+room state and survives resume (it replays as a `membership_changed` fold shape, 4.2).
+
+On success the handler returns no frame of its own: the room-wide `characters_available` re-fan
+(4.2) IS the delivery -- the sender's picker entry for the claimed character disappears, and every
+bound conn sees the updated list (the sender is included). Allowed while unbound (this is how you
+become bound); CLOSED rooms refuse it.
+
+Errors: `error` "unknown room: {room_id}", "room is closed: {room_id}", "authentication required"
+(unresolvable identity), "already bound; one character per identity" (one-shot refusal),
+"character not available: choose an id from characters_available" (id bound to another identity or
+not in the available set), or "room busy: {room_id}" (a concurrent room verb holds the lock).
+
+### 3.15 `character_create` -- create AND bind your character
+
+| Field | Type | Required |
+|---|---|---|
+| `room_id` | string | yes |
+| `name` | string | yes |
+| `template` | string | no |
+| `data` | object | no |
+
+```json
+{"name":"Thorin","room_id":"room-aabbccddeeff","template":"fighter","data":{"hp":10},"type":"character_create"}
+```
+
+Create-and-bind: the engine call (`character.create`) is the authoritative write, then the creator
+is bound via the same one-shot seam as `character_select`. `template`/`data` are passed through to
+the engine when present. The ONE-SHOT guard runs BEFORE the engine call -- an already-bound
+identity never reaches the engine. Requires a started session (the engine needs a `session_id`)
+and a configured engine.
+
+On success the handler returns no frame of its own: the room-wide `characters_available` re-fan
+(4.2) IS the delivery. The DM's own pre-create path is the existing `dm_tool_call`
+(`character.create`, 3.9); after a successful DM create the same room-wide re-fan fires (the new
+character stays UNASSIGNED until a player claims it).
+
+Errors: `error` "unknown room: {room_id}", "room is closed: {room_id}", "authentication required",
+"already bound; one character per identity" (one-shot, before the engine), "session not started",
+"engine not configured", "character.create failed: {engine error}" (engine error envelope or
+transport failure -- binds NOTHING), "character.create returned no usable character_id", or
+"room busy: {room_id}" (a concurrent room verb holds the lock).
+
 ---
 
 ## 4. Server -> client events (8)
 
 All arrive as SSE `data:` frames. Persistence column: `seq` means the event is a durable store
-event (it has a `seq`, is replayed on `resume`); "live-only" means never persisted, no `seq`,
-gone on disconnect.
+event (it has a `seq`, is replayed on `resume`); "live-only" means never persisted and gone on
+disconnect -- most live-only frames carry no `seq`, a few reuse an anchor-neutral store seq
+(`membership_changed` live, `characters_available`; 4.2).
 
 ### 4.1 `narration`
 
@@ -471,10 +539,19 @@ The resume replay carrier. Kinds the frontend will actually see:
 | `chat_appended` | buffered line; player lines replay, `dm_steer`-role payloads never replay; player chat ALSO fans out live room-wide on send, sender included (3.5) | durable |
 | `turn_complete` | `{}` | room-wide; MEANS "reached publish", NOT "succeeded" (4.4) |
 | `room_closed` | -- | room-wide; present in CLOSED-room resume replay |
+| `characters_available` | `{characters: [{id, name, class, level}]}` -- UNASSIGNED-only picker list | room-wide on join / create / select / DM create; LIVE-ONLY (never persisted, never replayed; resume re-pushes it for unbound identities) |
 
 `membership_changed` note: the LIVE frame reuses the store seq of the membership mutation and
 carries the roster snapshot; the RESUME replay of the same seq carries the fold shape
 `{identity, character_id}`. Both are the same seq -- do not double-count.
+
+`characters_available` note: the list carries only characters NO identity in the room has bound yet
+(players AND the DM's own bound character are excluded); the filter lives in the bridge, the engine
+stays a plain service. It rides the `event` frame but is LIVE-ONLY: never persisted, never replayed.
+It carries a REUSED seq (the room's latest store seq at fan-out time -- anchor-neutral, section 5).
+On `resume`, an UNBOUND identity receives it again as a freshly appended frame after the replay
+frames; a BOUND identity receives nothing. Display fields (`name`/`class`/`level`) come from the
+engine's `character_list` projection; `id` is the `character_select` argument (3.14).
 
 ### 4.3 `room_status`
 
@@ -624,6 +701,9 @@ section, `auth_ok` carries a REAL `room_id` (not null) -- it is a typed frame, n
   seq and does not move your anchor.
 - The join-time `room_joined` event DOES carry a seq: anchor on it right after joining (your
   first reconnect can then use it).
+- `characters_available` carries a REUSED seq (the room's latest store seq at fan-out time) and is
+  anchor-neutral: it never moves your last-seen anchor backwards and is never replayed. On resume,
+  unbound identities get a fresh one appended after the replay frames (3.3).
 
 ---
 
@@ -706,9 +786,11 @@ join frame order from section 3.2.
 5. **Decline-blindness.** A gate that is declined (by steer, by cancel, or by the reaper) leaves
    no durable event -- `pending_approval` and `gate_resolved` are live-only. If the frontend
    needs a record of "tool X was declined", it must keep it client-side from the live frames.
-6. **Character sheets are deferred.** No wire frame carries character-sheet data. A DM inspecting
-   a character sees the raw engine tool result on their own connection only (`dm_tool_result`,
-   sender-only, DM-only). Do not design any sheet UI around server frames.
+6. **Character sheets are deferred; the picker list is not a sheet.** `characters_available` (4.2)
+   carries display data (`id`/`name`/`class`/`level`) for the picker -- that is all. No wire frame
+   carries character-sheet data (HP, stats, inventory). A DM inspecting a character sees the raw
+   engine tool result on their own connection only (`dm_tool_result`, sender-only, DM-only). Do not
+   design any sheet UI around server frames.
 7. **`turn_complete` (event) != success.** It means "reached publish". Use `harness_state` for
    run status; a `complete` frame can follow a `canceled` frame for the same run.
 8. **`queued.turn_seq` is a prediction**, not a pairing key (4.4).

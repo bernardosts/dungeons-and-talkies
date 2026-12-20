@@ -37,9 +37,17 @@ from backend.wire import (
 # the defining module directly. RoomClose (B6-U2), HarnessState (H1) and the
 # GAP-2 unit-5 Auth/AuthOk classes are imported the same way (the package
 # __init__ is out of this unit's scope).
-from backend.wire.messages import Auth, AuthOk, HarnessState, RoomClose, SessionStart
+from backend.wire.messages import (
+    Auth,
+    AuthOk,
+    CharacterCreate,
+    CharacterSelect,
+    HarnessState,
+    RoomClose,
+    SessionStart,
+)
 
-# The 21 message types: 13 client + 8 server.
+# The 23 message types: 15 client + 8 server.
 TYPES = [
     ("room.create", RoomCreate),
     ("room.join", RoomJoin),
@@ -54,6 +62,8 @@ TYPES = [
     ("room.leave", RoomLeave),
     ("room.close", RoomClose),
     ("session_start", SessionStart),
+    ("character_select", CharacterSelect),
+    ("character_create", CharacterCreate),
     ("narration", Narration),
     ("event", Event),
     ("room_status", RoomStatus),
@@ -84,6 +94,13 @@ TYPE_FIELDS = {
     "room.leave": {"room_id": "r1"},
     "room.close": {"room_id": "r1"},
     "session_start": {"room_id": "r1", "title": "Hook"},
+    "character_select": {"character_id": "char-1", "room_id": "r1"},
+    "character_create": {
+        "name": "Thorin",
+        "room_id": "r1",
+        "template": "fighter",
+        "data": {"hp": 10},
+    },
     "resume": {"seq": 42, "room_id": "r1"},
     "narration": {"text": "hi"},
     "event": {"seq": 1, "kind": "state", "payload": {"x": 1}},
@@ -97,7 +114,7 @@ TYPE_FIELDS = {
 
 
 def test_round_trip_for_all_types():
-    """from_json(msg.to_json()) == msg for every one of the 19 types."""
+    """from_json(msg.to_json()) == msg for every one of the 23 types."""
     for type_, cls in TYPES:
         msg = cls(**TYPE_FIELDS[type_])
         assert from_json(msg.to_json()) == msg
@@ -189,9 +206,9 @@ def test_deterministic_room_create_string():
 
 def test_all_types_cover_and_disjoint():
     assert ALL_TYPES == WIRE_CLIENT_TYPES | WIRE_SERVER_TYPES
-    assert len(WIRE_CLIENT_TYPES) == 13
+    assert len(WIRE_CLIENT_TYPES) == 15
     assert len(WIRE_SERVER_TYPES) == 8
-    assert len(ALL_TYPES) == 21
+    assert len(ALL_TYPES) == 23
     assert WIRE_CLIENT_TYPES.isdisjoint(WIRE_SERVER_TYPES)
 
 
@@ -427,6 +444,71 @@ def test_room_close_null_room_id_raises():
 def test_session_start_null_room_id_raises():
     with pytest.raises(WireValidationError):
         from_json('{"type":"session_start","room_id":null}')
+
+
+# Unit 9a: character_select / character_create -- required non-null fields,
+# optional template/data omitted from to_json when None.
+
+
+def test_character_select_minimal_round_trip():
+    msg = from_json('{"type":"character_select","character_id":"char-1","room_id":"r1"}')
+    assert isinstance(msg, CharacterSelect)
+    assert msg == CharacterSelect(character_id="char-1", room_id="r1")
+    assert msg.to_json() == '{"character_id":"char-1","room_id":"r1","type":"character_select"}'
+
+
+def test_character_select_missing_character_id_raises():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"character_select","room_id":"r1"}')
+
+
+def test_character_create_minimal_round_trip_omits_optional_fields():
+    msg = from_json('{"type":"character_create","name":"Thorin","room_id":"r1"}')
+    assert isinstance(msg, CharacterCreate)
+    assert msg == CharacterCreate(name="Thorin", room_id="r1", template=None, data=None)
+    data = json.loads(msg.to_json())
+    assert "template" not in data
+    assert "data" not in data
+    assert from_json(msg.to_json()) == msg
+
+
+def test_character_create_with_optional_fields_preserved():
+    msg = from_json(
+        '{"type":"character_create","name":"Thorin","room_id":"r1",'
+        '"template":"fighter","data":{"hp":10}}'
+    )
+    assert isinstance(msg, CharacterCreate)
+    assert msg.template == "fighter"
+    assert msg.data == {"hp": 10}
+    assert from_json(msg.to_json()) == msg
+
+
+def test_character_create_missing_name_raises():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"character_create","room_id":"r1"}')
+
+
+def test_character_create_bad_optional_field_types_raise():
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"character_create","name":"x","room_id":"r1","template":5}')
+    with pytest.raises(WireValidationError):
+        from_json('{"type":"character_create","name":"x","room_id":"r1","data":"hp"}')
+
+
+def test_character_select_non_string_character_id_raises():
+    """Unit 9a D4: character_id must be a str (session_start.title convention)."""
+    for value in ("123", "{}", "[]", "true"):
+        raw = '{"type":"character_select","character_id":' + value + ',"room_id":"r1"}'
+        with pytest.raises(WireValidationError):
+            from_json(raw)
+
+
+def test_character_create_non_string_name_raises():
+    """Unit 9a D4: name must be a str (session_start.title convention)."""
+    for value in ("123", "{}", "[]", "true"):
+        raw = '{"type":"character_create","name":' + value + ',"room_id":"r1"}'
+        with pytest.raises(WireValidationError):
+            from_json(raw)
 
 
 def test_session_start_non_string_title_raises():

@@ -72,6 +72,8 @@ class DispatchAction(Enum):
     ROOM_JOIN = "room_join"
     ROOM_LEAVE = "room_leave"
     CHAT_APPEND = "chat_append"
+    CHARACTER_SELECT = "character_select"
+    CHARACTER_CREATE = "character_create"
     STEER = "steer"
     RUN_TURN = "run_turn"
     CANCEL = "cancel"
@@ -198,6 +200,18 @@ def route(input: RouteInput) -> RouteResult:
     if mtype == "chat":
         return RouteResult(
             action=DispatchAction.CHAT_APPEND, room_id=room_id, detail=None
+        )
+    # Unit 9a: character-flow verbs are player-reachable (NOT DM-only): every
+    # authenticated conn may create/select its character. The one-shot binding
+    # rule and the character gate on chat are handler-side (room state lives in
+    # the room machine, dispatch stays role-free).
+    if mtype == "character_select":
+        return RouteResult(
+            action=DispatchAction.CHARACTER_SELECT, room_id=room_id, detail=None
+        )
+    if mtype == "character_create":
+        return RouteResult(
+            action=DispatchAction.CHARACTER_CREATE, room_id=room_id, detail=None
         )
     if mtype == "steer":
         return RouteResult(action=DispatchAction.STEER, room_id=room_id, detail=None)

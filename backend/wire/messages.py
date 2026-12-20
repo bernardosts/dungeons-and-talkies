@@ -207,6 +207,38 @@ class SessionStart(_WireMessageBase):
 
 
 @dataclass
+class CharacterSelect(_WireMessageBase):
+    """character_select: bind the sender's identity to an available character.
+
+    ONE-SHOT: the backend refuses a second binding for the same identity (the
+    Error frame carries the refusal). ``character_id`` names the character from
+    the room's UNASSIGNED-only ``characters_available`` list; the backend does
+    not validate it against the engine here (binding is room state).
+    """
+
+    _TYPE = "character_select"
+    character_id: str
+    room_id: str
+
+
+@dataclass
+class CharacterCreate(_WireMessageBase):
+    """character_create: create a character AND bind the creator (one-shot).
+
+    ``name`` is REQUIRED (the engine refuses an empty name); ``template`` and
+    ``data`` are the optional sheet-fill fields, omitted from ``to_json`` when
+    ``None`` (the same optional-field convention as ``Approval.edits``).
+    Success binds the creator: create = create-AND-bind for players.
+    """
+
+    _TYPE = "character_create"
+    name: str
+    room_id: str
+    template: str | None = None
+    data: dict | None = None
+
+
+@dataclass
 class RoomClose(_WireMessageBase):
     """room.close: close the room (DM-only).
 
@@ -350,6 +382,8 @@ WIRE_CLIENT_TYPES = frozenset(
         "room.leave",
         "room.close",
         "session_start",
+        "character_select",
+        "character_create",
     }
 )
 
@@ -388,6 +422,8 @@ _DISPATCH: dict[str, type[WireMessage]] = {
     "room.leave": RoomLeave,
     "room.close": RoomClose,
     "session_start": SessionStart,
+    "character_select": CharacterSelect,
+    "character_create": CharacterCreate,
     "narration": Narration,
     "event": Event,
     "room_status": RoomStatus,
@@ -573,6 +609,29 @@ def from_json(raw: str) -> WireMessage:
     ):
         raise WireValidationError(
             "session_start 'title' must be a string when present"
+        )
+    if cls is CharacterSelect and parsed.get("character_id") is None:
+        raise WireValidationError("character_select requires a non-null 'character_id'")
+    # Unit 9a D4: type-check like the session_start.title convention -- a non-str
+    # value is a WireValidationError, not a clean parse.
+    if cls is CharacterSelect and not isinstance(parsed.get("character_id"), str):
+        raise WireValidationError("character_select 'character_id' must be a string")
+    if cls is CharacterCreate and parsed.get("name") is None:
+        raise WireValidationError("character_create requires a non-null 'name'")
+    if cls is CharacterCreate and not isinstance(parsed.get("name"), str):
+        raise WireValidationError("character_create 'name' must be a string")
+    if cls is CharacterCreate and (
+        parsed.get("template") is not None
+        and not isinstance(parsed.get("template"), str)
+    ):
+        raise WireValidationError(
+            "character_create 'template' must be a string when present"
+        )
+    if cls is CharacterCreate and (
+        parsed.get("data") is not None and not isinstance(parsed.get("data"), dict)
+    ):
+        raise WireValidationError(
+            "character_create 'data' must be an object when present"
         )
 
     return cls(**kwargs)

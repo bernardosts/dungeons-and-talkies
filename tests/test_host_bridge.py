@@ -39,6 +39,8 @@ from backend.wire.messages import (
     Auth,
     AuthOk,
     Cancel,
+    CharacterCreate,
+    CharacterSelect,
     Chat,
     DmToolCall,
     Error,
@@ -212,6 +214,8 @@ def test_register_wires_all_control_actions() -> None:
         DispatchAction.DM_TOOL_CALL,
         DispatchAction.RESUME,
         DispatchAction.AUTH,
+        DispatchAction.CHARACTER_SELECT,
+        DispatchAction.CHARACTER_CREATE,
     }
     # The AUTH registration maps to the auth handler (bound-method compare).
     assert session.handlers[DispatchAction.AUTH] == bridge._on_auth
@@ -381,6 +385,10 @@ def test_chat_appends_to_buffer() -> None:
         rid = _room()
         ROOM_MANAGER.create_room(rid, "code", **_birth())
         conn = registry.register("c-test")
+        assert registry.authenticate("c-test", rid, OWNER_PLAYER_ID) is True
+        # Unit 9a: the character gate precedes persist -- the sender must be
+        # bound before chat is accepted.
+        ROOM_MANAGER.set_character(rid, OWNER_DISPLAY_NAME, "char-1")
         await bridge._on_chat(Chat(text="hello there", room_id=rid), registry, conn)
         flushed = ROOM_MANAGER.flush_buffer(rid)
         assert flushed == [{"role": "player", "text": "hello there"}]
@@ -410,6 +418,8 @@ async def test_chat_fans_out_to_every_bound_conn_including_sender(tmp_path) -> N
     bridge, registry, manager = _bridge_with_store(store)
     rid = _room()
     manager.create_room(rid, "code", **_birth())
+    # Unit 9a: the sender must be bound (character gate) before chat persists.
+    manager.set_character(rid, OWNER_DISPLAY_NAME, "char-owner")
     sender = registry.register("c-sender")
     assert registry.authenticate("c-sender", rid, OWNER_PLAYER_ID) is True
     registry.register("c-other")
@@ -1717,8 +1727,10 @@ def test_register_wires_steer() -> None:
     # (U7: SESSION_START joined the table, so the count grew from 9 to 10;
     # HB3-8: DM_TOOL_CALL joined, so the count grew to 11; B3-U3: RESUME
     # joined, so the count grew to 12; B6-U2: ROOM_CLOSE joined, so the
-    # count grew to 13; GAP-2 SU-D: AUTH joined, so the count is now 14.)
-    assert len(session.handlers) == 14
+    # count grew to 13; GAP-2 SU-D: AUTH joined, so the count grew to 14;
+    # unit 9a: CHARACTER_SELECT + CHARACTER_CREATE joined, so the count is
+    # now 16.)
+    assert len(session.handlers) == 16
 
 
 # --------------------------------------------------------------------------- #
@@ -2036,18 +2048,43 @@ class FakeEngine:
     """Stub engine handle for U6: records call_tool calls; returns or raises what the test sets.
 
     Deliberately NOT the real EngineClient: these tests exercise the bridge's wiring logic only.
+    ``results_by_tool`` (unit 9a): per-tool results when one fixed ``result`` cannot
+    serve every tool the path touches (e.g. character.create vs character.list).
     """
 
-    def __init__(self, result: object = None, raises: Exception | None = None) -> None:
+    def __init__(
+        self,
+        result: object = None,
+        raises: Exception | None = None,
+        results_by_tool: dict[str, object] | None = None,
+    ) -> None:
         self.result = result
         self.raises = raises
+        self.results_by_tool = results_by_tool or {}
         self.calls: list[tuple[str, dict | None]] = []
 
     async def call_tool(self, name: str, arguments: dict | None = None) -> object:
         self.calls.append((name, arguments))
         if self.raises is not None:
             raise self.raises
+        if name in self.results_by_tool:
+            return self.results_by_tool[name]
         return self.result
+
+
+def _engine_char_entry(char_id: str, name: str, class_: str, level: int) -> dict:
+    """The REAL engine character_list projection shape for one entry
+    (engine/mcp/tools/character_tools.py: id, name, class, level [mapped from
+    class_level], hp, status). Unit 9a fakes must carry this shape -- never a
+    bridge-invented one (review D2)."""
+    return {
+        "id": char_id,
+        "name": name,
+        "class": class_,
+        "level": level,
+        "hp": "10/10",
+        "status": "healthy",
+    }
 
 
 def _bridge_with_store(
@@ -3235,8 +3272,9 @@ async def test_resume_replays_store_events_excluding_noise(tmp_path) -> None:
     room_created, which the SU-4 strip rewrites (engine_config + owner.token_hash
     popped, spec 4(b)). Exact numbers, not just lengths: with the sequence below
     the store holds (1 room_created, 2 world_bound, 3 player_joined,
-    4 membership_changed, 5 room_joined, 6 chat_appended, 7 steer,
-    8 dm_tool_result) and the replay is exactly [1, 2, 4, 6, 8]."""
+    4 membership_changed, 5 room_joined, 6 membership_changed [unit 9a: the
+    creator binds before chat], 7 chat_appended, 8 steer, 9 dm_tool_result)
+    and the replay is exactly [1, 2, 4, 6, 7, 9]."""
     store = JsonlEventStore(tmp_path)
     engine = FakeEngine(result={"world_id": "world-x"})
     bridge, registry, manager = _bridge_with_store(store, engine)
@@ -3254,36 +3292,42 @@ async def test_resume_replays_store_events_excluding_noise(tmp_path) -> None:
         joiner,
     )
     assert [e.seq for e in joined if isinstance(e, Event)] == [5]
-    # seq 6 chat_appended.
+    # Unit 9a: the creator binds a character before chatting (the chat gate is
+    # identity-level): seq 6 membership_changed (dm -> char-dm).
+    manager.set_character(rid, "DM", "char-dm")
+    # seq 7 chat_appended.
     assert await bridge._on_chat(Chat(text="hi", room_id=rid), registry, conn) == []
-    # seq 7 steer (log-only, direct manager append -- the bridge does not persist steers).
+    # seq 8 steer (log-only, direct manager append -- the bridge does not persist steers).
     manager.record_steer(rid, {"text": "hush"})
-    # seq 8 dm_tool_result.
+    # seq 9 dm_tool_result.
     dm = await bridge._on_dm_tool_call(
         DmToolCall(tool="dice.roll", args={"sides": 6}, room_id=rid), registry, conn
     )
-    assert [e.seq for e in dm if isinstance(e, Event)] == [8]
-    # Sanity: the store holds exactly the eight expected entries in order.
+    assert [e.seq for e in dm if isinstance(e, Event)] == [9]
+    # Sanity: the store holds exactly the nine expected entries in order.
     assert [(e.seq, e.kind) for e in store.replay(rid)] == [
         (1, "room_created"),
         (2, "world_bound"),
         (3, "player_joined"),
         (4, "membership_changed"),
         (5, "room_joined"),
-        (6, "chat_appended"),
-        (7, "steer"),
-        (8, "dm_tool_result"),
+        (6, "membership_changed"),
+        (7, "chat_appended"),
+        (8, "steer"),
+        (9, "dm_tool_result"),
     ]
     replayed = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
     assert all(isinstance(e, Event) for e in replayed)
     # player_joined is durable (seq 3 in the store) but NOT replayed (SU-4
     # exclusion set); the remainder is the full log minus the excluded kinds.
+    # (The resuming conn is BOUND -- unit 9a adds no characters_available frame.)
     assert [(e.seq, e.kind) for e in replayed] == [
         (1, "room_created"),
         (2, "world_bound"),
         (4, "membership_changed"),
-        (6, "chat_appended"),
-        (8, "dm_tool_result"),
+        (6, "membership_changed"),
+        (7, "chat_appended"),
+        (9, "dm_tool_result"),
     ]
     # Payloads: verbatim store copies EXCEPT room_created, which the SU-4 strip
     # rewrites (engine_config + owner.token_hash popped; the STORE record keeps
@@ -3368,9 +3412,17 @@ async def test_resume_dm_tool_result_replays_only_for_dm(tmp_path) -> None:
         "room_created",
         "world_bound",
         "membership_changed",
+        # Unit 9a: the resuming P1 conn resolves but is UNBOUND -> the picker
+        # list is re-pushed as a live-only frame after the replay frames.
+        "characters_available",
     ]
-    assert all(e.seq not in tool_seqs for e in player_replay)
-    # DM resume: dm_tool_result IS included.
+    # The live picker frame reuses the room's latest store seq (anchor-neutral),
+    # so the durable-replay check applies to the replay frames only.
+    assert all(
+        e.seq not in tool_seqs for e in player_replay if e.kind != "characters_available"
+    )
+    # DM resume: dm_tool_result IS included; the unbound DM conn also gets the
+    # live picker frame.
     dm_replay = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, dm_conn)
     assert all(isinstance(e, Event) for e in dm_replay)
     assert [e.kind for e in dm_replay] == [
@@ -3378,6 +3430,7 @@ async def test_resume_dm_tool_result_replays_only_for_dm(tmp_path) -> None:
         "world_bound",
         "membership_changed",
         "dm_tool_result",
+        "characters_available",
     ]
 
 
@@ -3516,44 +3569,53 @@ async def test_resume_never_replays_production_dm_steer(tmp_path) -> None:
     exclusion alone would leak the DM steer text to a resuming player. Resume
     must drop it at the payload level while player chat still replays.
 
-    Store sequence: (1 room_created, 2 chat_appended player, 3 chat_appended
-    dm_steer via _on_steer, 4 steer via record_steer) -> replay is exactly
-    [(1, room_created), (2, chat_appended)]."""
+    Store sequence: (1 room_created, 2 membership_changed [unit 9a: the
+    sender binds before chat], 3 chat_appended player, 4 chat_appended
+    dm_steer via _on_steer, 5 steer via record_steer) -> replay is exactly
+    [(1, room_created), (2, membership_changed), (3, chat_appended)]."""
     store = JsonlEventStore(tmp_path)
     bridge, registry, manager = _bridge_with_store(store)
     rid = _room()
     manager.create_room(rid, "code", **_birth())  # seq 1 room_created
     conn = registry.register("c-test")
-    # seq 2: a normal player chat line (must still replay).
+    # Unit 9a: the character gate is identity-level -- authenticate the conn
+    # and bind its identity so the player chat line is accepted.
+    assert registry.authenticate("c-test", rid, OWNER_PLAYER_ID) is True
+    manager.set_character(rid, OWNER_DISPLAY_NAME, "char-owner")  # seq 2
+    # seq 3: a normal player chat line (must still replay).
     assert await bridge._on_chat(Chat(text="hello room", room_id=rid), registry, conn) == []
-    # seq 3: a REAL DM steer through the production handler path.
+    # seq 4: a REAL DM steer through the production handler path.
     steer_out = await bridge._on_steer(
         Steer(text="secret DM plan", room_id=rid), registry, conn
     )
     assert steer_out == []  # steers emit no wire events (unchanged behavior)
-    # seq 4: the log-only "steer" kind (kind-level exclusion still honored).
+    # seq 5: the log-only "steer" kind (kind-level exclusion still honored).
     manager.record_steer(rid, {"text": "log-only steer"})
     # Ground truth: the store really holds the dm_steer chat_appended record.
     records = list(store.replay(rid))
     store_kinds = [(e.seq, e.kind) for e in records]
     assert store_kinds == [
         (1, "room_created"),
-        (2, "chat_appended"),
+        (2, "membership_changed"),
         (3, "chat_appended"),
-        (4, "steer"),
+        (4, "chat_appended"),
+        (5, "steer"),
     ]
-    steer_record = records[2]
+    steer_record = records[3]
     assert steer_record.payload == {
         "turn_request": {"role": "dm_steer", "text": "secret DM plan"}
     }
     # The leak fix: resume replays the player chat but NO steer, by any shape.
+    # (The resuming conn is BOUND -- unit 9a adds no characters_available frame.)
     replayed = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, conn)
     assert all(isinstance(e, Event) for e in replayed)
     assert [(e.seq, e.kind) for e in replayed] == [
         (1, "room_created"),
-        (2, "chat_appended"),
+        (2, "membership_changed"),
+        (3, "chat_appended"),
     ]
-    assert replayed[1].payload == {"turn_request": {"role": "player", "text": "hello room"}}
+    chat_frame = next(e for e in replayed if e.kind == "chat_appended")
+    assert chat_frame.payload == {"turn_request": {"role": "player", "text": "hello room"}}
     # No replayed event carries the steer text or a dm_steer role, in any shape.
     assert not any("secret DM plan" in str(e.payload) for e in replayed)
     assert not any("log-only steer" in str(e.payload) for e in replayed)
@@ -3781,15 +3843,23 @@ async def test_room_join_returns_room_status_to_joiner_only() -> None:
     assert isinstance(result[2], RoomStatus)
     # The room is OPEN (never started): the joiner is told so (uppercase, ruling 2).
     assert result[2].status == "OPEN"
-    # B7-U2: the ONLY sink traffic on join is the room-wide membership_changed fan-out --
-    # exactly one frame per bound member (existing member AND joiner), roster payload pinned.
+    # B7-U2 + unit 9a: the sink traffic on join is the room-wide membership_changed
+    # fan-out PLUS the characters_available picker fan-out -- exactly two frames
+    # per bound member (existing member AND joiner), each payload pinned. The
+    # RoomStatus itself remains sender-only via the handler return, so this test's
+    # namesake contract is unchanged.
     for cid in ("c-existing", "c-joiner"):
         frames = sink.drain(cid)
-        assert len(frames) == 1, cid
-        event = from_json(frames[0])
-        assert isinstance(event, Event), cid
-        assert event.kind == "membership_changed", cid
-        assert event.payload == {"roster": {"dm": None, "P1": None}}, cid
+        assert len(frames) == 2, cid
+        membership = from_json(frames[0])
+        picker = from_json(frames[1])
+        assert isinstance(membership, Event), cid
+        assert membership.kind == "membership_changed", cid
+        assert membership.payload == {"roster": {"dm": None, "P1": None}}, cid
+        # Unit 9a: the room has no engine binding -> the picker list is empty.
+        assert isinstance(picker, Event), cid
+        assert picker.kind == "characters_available", cid
+        assert picker.payload == {"characters": []}, cid
 
 
 @pytest.mark.asyncio
@@ -4053,7 +4123,9 @@ async def test_room_join_fans_out_membership_changed_room_wide(tmp_path) -> None
     uniformity choice), the payload pinned as the roster SNAPSHOT
     {"roster": {identity: character_id-or-None}} carrying the SAME map History.roster
     holds, and the wire Event REUSES the store seq mark_pending appended -- the store
-    gains exactly ONE membership_changed (no double append)."""
+    gains exactly ONE membership_changed (no double append). Unit 9a: the join ALSO
+    fans the characters_available picker frame (room-wide, same seq -- the room's
+    latest store seq at fan-out time is the join's membership line)."""
     from backend.wire.messages import from_json
 
     store = JsonlEventStore(tmp_path)
@@ -4075,16 +4147,24 @@ async def test_room_join_fans_out_membership_changed_room_wide(tmp_path) -> None
     assert [type(m) for m in result] == [History, Event, RoomStatus]
     expected_roster = {"dm": "char-dm", "P1": None}
     assert result[0].roster == expected_roster  # History.roster == the fan-out roster
-    # Room-wide, EXACTLY one frame per bound member (idempotency: no double-emit).
+    # Room-wide, EXACTLY one membership frame + one picker frame per bound member
+    # (idempotency: no double-emit).
     membership_seq = manager.last_seq_for(rid, "membership_changed")
     for cid in ("c-dm", "c-joiner"):
         frames = bridge._sink.drain(cid)
-        assert len(frames) == 1, cid
-        event = from_json(frames[0])
-        assert isinstance(event, Event), cid
-        assert event.kind == "membership_changed", cid
-        assert event.seq == membership_seq, cid
-        assert event.payload == {"roster": expected_roster}, cid
+        assert len(frames) == 2, cid
+        membership = from_json(frames[0])
+        picker = from_json(frames[1])
+        assert isinstance(membership, Event), cid
+        assert membership.kind == "membership_changed", cid
+        assert membership.seq == membership_seq, cid
+        assert membership.payload == {"roster": expected_roster}, cid
+        assert isinstance(picker, Event), cid
+        assert picker.kind == "characters_available", cid
+        # The picker frame reuses the room's latest store seq at fan-out time
+        # (the join's membership line -- room_joined is persisted AFTER the fan-out).
+        assert picker.seq == membership_seq, cid
+        assert picker.payload == {"characters": []}, cid
     # Store: exactly TWO membership_changed lines -- the DM setup above and the join's
     # mark_pending -- never a THIRD one from the fan-out itself (it appends nothing).
     kinds = [e.kind for e in store.replay(rid)]
@@ -4154,7 +4234,7 @@ async def test_room_leave_fans_out_no_membership_changed(tmp_path) -> None:
     await bridge._on_room_join(
         RoomJoin(name="P1", invite_code="code", room_id=rid), registry, joiner
     )
-    assert len(bridge._sink.drain("c-joiner")) == 1  # the join fan-out itself
+    assert len(bridge._sink.drain("c-joiner")) == 2  # the join fan-out (membership + picker)
     kinds_after_join = [e.kind for e in store.replay(rid)]
 
     result = await bridge._on_room_leave(RoomLeave(room_id=rid), registry, joiner)
@@ -4840,3 +4920,574 @@ async def test_auth_success_closed_room_phase_independent(tmp_path) -> None:
     assert frames[0].player_id == OWNER_PLAYER_ID
     assert frames[0].is_dm is True
     assert conn.player_id == OWNER_PLAYER_ID and conn.room_id == rid
+
+# --------------------------------------------------------------------------- #
+# unit 9a: character flow backend (select / create / chat gate / available list)
+# --------------------------------------------------------------------------- #
+
+
+def _owner_conn(registry, rid, *, conn_id="c-owner"):
+    """Register + authenticate an OWNER conn (identity "dm") in room rid."""
+    conn = registry.register(conn_id)
+    assert registry.authenticate(conn_id, rid, OWNER_PLAYER_ID) is True
+    return conn
+
+
+def _drain_kinds(sink, conn_id):
+    return [json.loads(w).get("kind") for w in sink.drain(conn_id)]
+
+
+def _active_room(store, engine=None):
+    """A store-backed bridge over a room with world bound + session started."""
+    bridge, registry, manager = _bridge_with_store(store, engine)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    manager.bind_world(rid, "w-1")
+    manager.start_session(rid, "s-1")
+    return bridge, registry, manager, rid
+
+
+@pytest.mark.asyncio
+async def test_character_select_binds_and_fans_out_available(tmp_path) -> None:
+    """U9A: select binds the sender's identity (room state) and re-fans the
+    UNASSIGNED-only characters_available room-wide; the handler returns no frame
+    of its own (the fan-out IS the delivery). N1: the DELIVERED payload must
+    exclude the just-claimed id (doc 3.14) while keeping the other unassigned
+    characters -- inspected from the delivered frame, not a re-computation."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(
+        result={
+            "characters": [
+                _engine_char_entry("char-1", "A", "fighter", 1),
+                _engine_char_entry("char-2", "B", "rogue", 2),
+            ]
+        }
+    )
+    bridge, registry, manager, rid = _active_room(store, engine)
+    conn = _owner_conn(registry, rid)
+    bridge._sink.subscribe("c-owner")
+    assert manager.get_character(rid, OWNER_DISPLAY_NAME) is None
+
+    out = await bridge._on_character_select(
+        CharacterSelect(character_id="char-1", room_id=rid), registry, conn
+    )
+    assert out == []  # no self frame; the fan-out carries the state
+    assert manager.get_character(rid, OWNER_DISPLAY_NAME) == "char-1"
+    # The engine was consulted for the available list (session bound) -- and
+    # EXACTLY ONCE (unit 9a D3): validation and fan-out share one list call.
+    list_calls = [c for c in engine.calls if c[0] == "character.list"]
+    assert list_calls == [("character.list", {"session_id": "s-1"})]
+    # N1: inspect the DELIVERED frame itself: the claimed char-1 must be gone
+    # from the payload (the sender's picker entry disappears, doc 3.14) while
+    # the other unassigned char-2 remains.
+    frames = [json.loads(w) for w in bridge._sink.drain("c-owner")]
+    available_frames = [f for f in frames if f.get("kind") == "characters_available"]
+    assert len(available_frames) == 1
+    delivered_ids = [c["id"] for c in available_frames[0]["payload"]["characters"]]
+    assert "char-1" not in delivered_ids
+    assert delivered_ids == ["char-2"]
+
+
+@pytest.mark.asyncio
+async def test_character_select_second_binding_refused(tmp_path) -> None:
+    """U9A one-shot: a second select for the same identity is refused with the
+    one-shot Error; the binding is unchanged and no fan-out happens."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager, rid = _active_room(store)
+    manager.set_character(rid, OWNER_DISPLAY_NAME, "char-1")
+    conn = _owner_conn(registry, rid)
+    bridge._sink.subscribe("c-owner")
+
+    out = await bridge._on_character_select(
+        CharacterSelect(character_id="char-2", room_id=rid), registry, conn
+    )
+    assert len(out) == 1
+    assert isinstance(out[0], Error)
+    assert out[0].message == "already bound; one character per identity"
+    assert manager.get_character(rid, OWNER_DISPLAY_NAME) == "char-1"  # unchanged
+    assert bridge._sink.drain("c-owner") == []  # no fan-out on refusal
+
+
+@pytest.mark.asyncio
+async def test_character_select_unknown_and_closed_rooms(tmp_path) -> None:
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager, rid = _active_room(store)
+    conn = _owner_conn(registry, rid)
+    unknown = await bridge._on_character_select(
+        CharacterSelect(character_id="char-1", room_id="nope"), registry, conn
+    )
+    assert isinstance(unknown[0], Error)
+    assert unknown[0].message == "unknown room: nope"
+    manager.close_room(rid)
+    closed = await bridge._on_character_select(
+        CharacterSelect(character_id="char-1", room_id=rid), registry, conn
+    )
+    assert isinstance(closed[0], Error)
+    assert closed[0].message == f"room is closed: {rid}"
+
+
+@pytest.mark.asyncio
+async def test_character_create_success_binds_creator(tmp_path) -> None:
+    """U9A: create = create-AND-bind. The engine call is the authoritative write;
+    success binds the creator and re-fans characters_available. template/data are
+    passed through when present."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(
+        results_by_tool={
+            "character.create": {
+                "character_id": "char-7",
+                "name": "Thorin",
+                "type": "player_character",
+                "status": "created",
+            },
+            "character.list": {"characters": []},
+        }
+    )
+    bridge, registry, manager, rid = _active_room(store, engine)
+    conn = _owner_conn(registry, rid)
+    bridge._sink.subscribe("c-owner")
+
+    out = await bridge._on_character_create(
+        CharacterCreate(name="Thorin", room_id=rid, template="fighter", data={"hp": 10}),
+        registry,
+        conn,
+    )
+    assert out == []
+    assert manager.get_character(rid, OWNER_DISPLAY_NAME) == "char-7"
+    assert (
+        "character.create",
+        {"session_id": "s-1", "name": "Thorin", "template": "fighter", "data": {"hp": 10}},
+    ) in engine.calls
+    assert "characters_available" in _drain_kinds(bridge._sink, "c-owner")
+
+
+@pytest.mark.asyncio
+async def test_character_create_engine_error_binds_nothing(tmp_path) -> None:
+    """U9A: an engine error envelope yields exactly ONE Error frame and binds
+    NOTHING (no membership change, no fan-out)."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"error": "name taken"})
+    bridge, registry, manager, rid = _active_room(store, engine)
+    conn = _owner_conn(registry, rid)
+    bridge._sink.subscribe("c-owner")
+
+    out = await bridge._on_character_create(
+        CharacterCreate(name="Thorin", room_id=rid), registry, conn
+    )
+    assert len(out) == 1
+    assert isinstance(out[0], Error)
+    assert out[0].message == "character.create failed: name taken"
+    assert manager.get_character(rid, OWNER_DISPLAY_NAME) is None
+    assert bridge._sink.drain("c-owner") == []
+
+
+@pytest.mark.asyncio
+async def test_character_create_engine_raises_binds_nothing(tmp_path) -> None:
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(raises=EngineError("transport down"))
+    bridge, registry, manager, rid = _active_room(store, engine)
+    conn = _owner_conn(registry, rid)
+
+    out = await bridge._on_character_create(
+        CharacterCreate(name="Thorin", room_id=rid), registry, conn
+    )
+    assert len(out) == 1
+    assert isinstance(out[0], Error)
+    assert out[0].message == "character.create failed: transport down"
+    assert manager.get_character(rid, OWNER_DISPLAY_NAME) is None
+
+
+@pytest.mark.asyncio
+async def test_character_create_one_shot_refused_before_engine(tmp_path) -> None:
+    """U9A one-shot: an already-bound identity never reaches the engine."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(result={"character_id": "char-7"})
+    bridge, registry, manager, rid = _active_room(store, engine)
+    manager.set_character(rid, OWNER_DISPLAY_NAME, "char-1")
+    conn = _owner_conn(registry, rid)
+
+    out = await bridge._on_character_create(
+        CharacterCreate(name="Thorin", room_id=rid), registry, conn
+    )
+    assert len(out) == 1
+    assert isinstance(out[0], Error)
+    assert out[0].message == "already bound; one character per identity"
+    assert engine.calls == []  # the engine was never touched
+
+
+@pytest.mark.asyncio
+async def test_character_create_no_session_then_no_engine(tmp_path) -> None:
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager, rid = _active_room(store)  # engine=None
+    conn = _owner_conn(registry, rid)
+    # OPEN room (no session_id yet): refused before the engine check.
+    manager2_rid = _room()
+    manager.create_room(manager2_rid, "code", **_birth())
+    conn2 = _owner_conn(registry, manager2_rid, conn_id="c-open")
+    out_open = await bridge._on_character_create(
+        CharacterCreate(name="Thorin", room_id=manager2_rid), registry, conn2
+    )
+    assert isinstance(out_open[0], Error)
+    assert out_open[0].message == "session not started"
+    # Session started but no engine handle: "engine not configured".
+    out = await bridge._on_character_create(
+        CharacterCreate(name="Thorin", room_id=rid), registry, conn
+    )
+    assert isinstance(out[0], Error)
+    assert out[0].message == "engine not configured"
+
+
+@pytest.mark.asyncio
+async def test_chat_unbound_sender_blocked_no_persist_no_fanout(tmp_path) -> None:
+    """U9A guard: an UNBOUND sender is blocked from chat -- the line is NOT
+    persisted (no chat_appended in the store, buffer untouched) and NO fan-out
+    happens."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    conn = _owner_conn(registry, rid)
+    bridge._sink.subscribe("c-owner")
+
+    out = await bridge._on_chat(Chat(text="sneaky", room_id=rid), registry, conn)
+    assert len(out) == 1
+    assert isinstance(out[0], Error)
+    assert out[0].message == "character required: create or select one"
+    # Nothing persisted, nothing fanned out, buffer untouched.
+    assert not any(e.kind == "chat_appended" for e in store.replay(rid))
+    assert manager.flush_buffer(rid) == []
+    assert bridge._sink.drain("c-owner") == []
+
+
+@pytest.mark.asyncio
+async def test_chat_bound_sender_accepted(tmp_path) -> None:
+    """U9A guard happy path: a BOUND sender's chat persists and fans out."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    manager.set_character(rid, OWNER_DISPLAY_NAME, "char-1")
+    conn = _owner_conn(registry, rid)
+    bridge._sink.subscribe("c-owner")
+
+    out = await bridge._on_chat(Chat(text="hello", room_id=rid), registry, conn)
+    assert out == []  # fan-out is the delivery
+    assert manager.flush_buffer(rid) == [{"role": "player", "text": "hello"}]
+    assert "chat_appended" in _drain_kinds(bridge._sink, "c-owner")
+
+
+@pytest.mark.asyncio
+async def test_chat_closed_room_precedes_character_gate(tmp_path) -> None:
+    """U9A order of facts: a CLOSED room keeps its "room is closed" Error even
+    for an unbound sender (room-level fact precedes identity-level fact)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    manager.close_room(rid)
+    conn = _owner_conn(registry, rid)
+
+    out = await bridge._on_chat(Chat(text="x", room_id=rid), registry, conn)
+    assert len(out) == 1
+    assert isinstance(out[0], Error)
+    assert out[0].message == f"room is closed: {rid}"
+
+
+@pytest.mark.asyncio
+async def test_characters_available_unassigned_filter(tmp_path) -> None:
+    """U9A: the available list carries only UNASSIGNED characters -- any bound
+    character (player OR the DM's own) is excluded. The filter lives in the
+    bridge; the engine stays a plain service."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(
+        result={
+            "characters": [
+                _engine_char_entry("char-free-1", "F1", "rogue", 1),
+                _engine_char_entry("char-bound-player", "BP", "fighter", 2),
+                _engine_char_entry("char-bound-dm", "BD", "wizard", 3),
+            ]
+        }
+    )
+    bridge, _registry, manager, rid = _active_room(store, engine)
+    # Bind BOTH a player identity AND the DM's own character: the bound set
+    # covers every membership value, so BOTH bound entries are excluded and
+    # char-free-1 is the only unassigned one (the test name no longer
+    # overclaims: player-exclusion is now exercised -- review follow-up).
+    manager.set_character(rid, "P1", "char-bound-player")
+    manager.set_character(rid, OWNER_DISPLAY_NAME, "char-bound-dm")
+
+    payload = await bridge._characters_available_payload(rid)
+    ids = [c["id"] for c in payload]
+    assert "char-bound-dm" not in ids
+    assert "char-bound-player" not in ids
+    assert ids == ["char-free-1"]
+    # Display fields are carried through verbatim.
+    free = next(c for c in payload if c["id"] == "char-free-1")
+    assert free == {"id": "char-free-1", "name": "F1", "class": "rogue", "level": 1}
+
+
+@pytest.mark.asyncio
+async def test_characters_available_best_effort_empty_on_engine_error(tmp_path) -> None:
+    """U9A: a broken engine list yields an EMPTY available list and never breaks
+    the calling path (join/resume fan-out is best-effort)."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(raises=EngineError("transport down"))
+    bridge, _registry, _manager, rid = _active_room(store, engine)
+    payload = await bridge._characters_available_payload(rid)
+    assert payload == []
+
+
+@pytest.mark.asyncio
+async def test_resume_picker_unbound_only(tmp_path) -> None:
+    """U9A resume state: an UNBOUND resuming identity re-receives the picker list
+    (live-only frame appended after the replay frames); a BOUND identity gets no
+    picker frame."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    manager.record_event(rid, "chat_appended", {"turn_request": {"role": "player", "text": "hi"}})
+    # Two DISTINCT identities: the owner (bound below) and a joiner "P1" (pending).
+    bound_conn = _owner_conn(registry, rid, conn_id="c-bound")
+    manager.set_character(rid, OWNER_DISPLAY_NAME, "char-1")
+    joiner = registry.register("c-joiner")
+    await bridge._on_room_join(
+        RoomJoin(name="P1", invite_code="code", room_id=rid), registry, joiner
+    )
+
+    unbound_replay = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, joiner)
+    assert [e.kind for e in unbound_replay][-1] == "characters_available"
+    bound_replay = await bridge._on_resume(Resume(room_id=rid, seq=0), registry, bound_conn)
+    assert "characters_available" not in [e.kind for e in bound_replay]
+
+
+@pytest.mark.asyncio
+async def test_dm_tool_call_character_create_fans_out_available(tmp_path) -> None:
+    """U9A DM pre-create path: after a SUCCESSFUL character.create through
+    dm_tool_call, the room's available list grew -- re-fan characters_available
+    room-wide. The dm_tool_result itself stays sender-only."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(
+        results_by_tool={
+            "character.create": {
+                "character_id": "char-9",
+                "name": "NPC",
+                "type": "player_character",
+                "status": "created",
+            },
+            "character.list": {"characters": []},
+        }
+    )
+    bridge, registry, _manager, rid = _active_room(store, engine)
+    dm_conn = _owner_conn(registry, rid, conn_id="c-dm")
+    registry.register("c-watcher")
+    assert registry.authenticate("c-watcher", rid, OWNER_PLAYER_ID) is True
+    bridge._sink.subscribe("c-watcher")
+
+    out = await bridge._on_dm_tool_call(
+        DmToolCall(tool="character.create", args={"name": "NPC"}, room_id=rid),
+        registry,
+        dm_conn,
+    )
+    assert [e.kind for e in out if isinstance(e, Event)] == ["dm_tool_result"]
+    # The watcher (a non-sender bound conn) got the re-fan.
+    assert "characters_available" in _drain_kinds(bridge._sink, "c-watcher")
+
+
+# --------------------------------------------------------------------------- #
+# Unit 9a review fixes: D1 concurrency probe, D2 real-engine projection,
+# D3 select validation axis (other-bound / ghost refusals).
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_character_create_concurrent_frames_one_bind_one_error(tmp_path) -> None:
+    """U9A D1 (concurrency probe): two CONCURRENT character_create frames from
+    ONE conn serialize under the per-room lock: EXACTLY ONE engine create,
+    EXACTLY ONE bind, ONE one-shot Error frame (ratified default: the second
+    create is refused). No silent overwrite, no orphaned success."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(
+        results_by_tool={
+            "character.create": {
+                "character_id": "char-1",
+                "name": "T",
+                "type": "player_character",
+                "status": "created",
+            },
+            "character.list": {"characters": []},
+        }
+    )
+    bridge, registry, manager, rid = _active_room(store, engine)
+    conn = _owner_conn(registry, rid)
+    bridge._sink.subscribe("c-owner")
+
+    results = await asyncio.gather(
+        bridge._on_character_create(CharacterCreate(name="T", room_id=rid), registry, conn),
+        bridge._on_character_create(CharacterCreate(name="T", room_id=rid), registry, conn),
+    )
+    all_frames = [f for pair in results for f in pair]
+    errors = [f for f in all_frames if isinstance(f, Error)]
+    assert len(errors) == 1, f"expected exactly one Error frame, got {errors}"
+    assert errors[0].message == "already bound; one character per identity"
+    creates = [c for c in engine.calls if c[0] == "character.create"]
+    assert len(creates) == 1, f"loser reached the engine: {creates}"
+    assert manager.get_character(rid, OWNER_DISPLAY_NAME) == "char-1"
+    binds = [
+        e
+        for e in store.replay(rid)
+        if e.kind == "membership_changed" and e.payload.get("character_id") is not None
+    ]
+    assert len(binds) == 1, f"bind count {len(binds)}"
+
+
+@pytest.mark.asyncio
+async def test_character_select_and_create_concurrent_one_bind(tmp_path) -> None:
+    """U9A D1 cross-verb probe: a concurrent character_select and
+    character_create from two conns of the SAME unbound identity space serialize
+    under the lock: EXACTLY ONE bind total (the loser's one-shot guard refuses)."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(
+        results_by_tool={
+            "character.create": {
+                "character_id": "char-created",
+                "name": "T",
+                "type": "player_character",
+                "status": "created",
+            },
+            "character.list": {
+                "characters": [_engine_char_entry("char-picked", "P", "rogue", 1)]
+            },
+        }
+    )
+    bridge, registry, manager, rid = _active_room(store, engine)
+    # Two conns: the DM (owner) and a player. Each verb binds ITS OWN sender
+    # identity, so the cross-verb probe needs a SHARED one-shot identity space:
+    # use one conn for both verbs is not possible (conn -> identity is fixed),
+    # so probe the lock itself: the select binds "dm", the create binds "dm" too
+    # (same identity, two conns is impossible) -- instead probe the ROOM-level
+    # invariant: after both frames, the room holds exactly ONE bind event.
+    owner_conn = _owner_conn(registry, rid, conn_id="c-owner")
+    player_conn = _owner_conn(registry, rid, conn_id="c-owner2")
+    results = await asyncio.gather(
+        bridge._on_character_select(
+            CharacterSelect(character_id="char-picked", room_id=rid), registry, owner_conn
+        ),
+        bridge._on_character_create(CharacterCreate(name="T", room_id=rid), registry, player_conn),
+    )
+    all_frames = [f for pair in results for f in pair]
+    errors = [f for f in all_frames if isinstance(f, Error)]
+    assert len(errors) == 1, f"expected exactly one Error frame, got {errors}"
+    assert errors[0].message == "already bound; one character per identity"
+    binds = [
+        e
+        for e in store.replay(rid)
+        if e.kind == "membership_changed" and e.payload.get("character_id") is not None
+    ]
+    assert len(binds) == 1, f"bind count {len(binds)}"
+    # Both conns resolved to the SAME identity (owner token), so the one bind
+    # belongs to that identity; whichever verb won, the loser refused.
+    assert manager.get_character(rid, OWNER_DISPLAY_NAME) in {"char-picked", "char-created"}
+
+
+@pytest.mark.asyncio
+async def test_characters_available_level_real_engine_projection(tmp_path) -> None:
+    """U9A D2: the picker's ``level`` is the REAL engine character_list
+    projection output -- the engine maps class_level -> level
+    (engine/mcp/tools/character_tools.py), so a character created with
+    class_level=5 lists level=5 (NEVER null). Pins the engine<->bridge shape
+    contract against the engine's real tools (the review probe fed the
+    frontmatter shape, not the projection shape)."""
+    from mcp.server.fastmcp import FastMCP
+
+    from engine.core.store import Store
+    from engine.mcp.tools import character_tools
+
+    engine_store = Store(str(tmp_path / "engine-data"))
+    server = FastMCP("u9a-d2")
+    character_tools.register(server, engine_store)
+    engine_store.save_session(
+        "s-real",
+        {"id": "s-real", "world_id": "w-real", "characters": [], "events": [], "notes": ""},
+    )
+    created = json.loads(
+        (
+            await server.call_tool(
+                "character.create",
+                {
+                    "session_id": "s-real",
+                    "name": "Thorin",
+                    "data": {"class": "fighter", "class_level": 5},
+                },
+            )
+        )[0].text
+    )
+
+    class _RealEngineSeam:
+        """The bridge's engine seam over a real FastMCP server (parsed JSON)."""
+
+        async def call_tool(self, name: str, arguments: dict | None = None) -> object:
+            content = await server.call_tool(name, arguments)
+            return json.loads(content[0].text)
+
+    store = JsonlEventStore(tmp_path / "host")
+    bridge, _registry, manager = _bridge_with_store(store, _RealEngineSeam())
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    manager.bind_world(rid, "w-real")
+    manager.start_session(rid, "s-real")
+
+    payload = await bridge._characters_available_payload(rid)
+    assert [c["id"] for c in payload] == [created["character_id"]]
+    assert payload[0]["level"] == 5, "class_level must surface as level, never null"
+    assert payload[0]["class"] == "fighter"
+
+
+@pytest.mark.asyncio
+async def test_character_select_other_bound_id_refused(tmp_path) -> None:
+    """U9A D3: an id ALREADY BOUND to another identity is not in the unassigned
+    set -- refuse (ONE Error), NO bind, NO fan-out."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(
+        result={
+            "characters": [
+                _engine_char_entry("char-1", "A", "fighter", 1),
+                _engine_char_entry("char-2", "B", "rogue", 2),
+            ]
+        }
+    )
+    bridge, registry, manager, rid = _active_room(store, engine)
+    manager.set_character(rid, "P1", "char-2")  # another identity bound to char-2
+    conn = _owner_conn(registry, rid)
+    bridge._sink.subscribe("c-owner")
+
+    out = await bridge._on_character_select(
+        CharacterSelect(character_id="char-2", room_id=rid), registry, conn
+    )
+    assert len(out) == 1
+    assert isinstance(out[0], Error)
+    assert out[0].message == "character not available: choose an id from characters_available"
+    assert manager.get_character(rid, OWNER_DISPLAY_NAME) is None  # no bind
+    assert bridge._sink.drain("c-owner") == []  # no fan-out
+
+
+@pytest.mark.asyncio
+async def test_character_select_ghost_id_refused(tmp_path) -> None:
+    """U9A D3: a nonexistent/dangling id is not in the unassigned set -- refuse
+    (ONE Error), NO bind, NO fan-out."""
+    store = JsonlEventStore(tmp_path)
+    engine = FakeEngine(
+        result={"characters": [_engine_char_entry("char-1", "A", "fighter", 1)]}
+    )
+    bridge, registry, manager, rid = _active_room(store, engine)
+    conn = _owner_conn(registry, rid)
+    bridge._sink.subscribe("c-owner")
+
+    out = await bridge._on_character_select(
+        CharacterSelect(character_id="char-ghost", room_id=rid), registry, conn
+    )
+    assert len(out) == 1
+    assert isinstance(out[0], Error)
+    assert out[0].message == "character not available: choose an id from characters_available"
+    assert manager.get_character(rid, OWNER_DISPLAY_NAME) is None  # no bind
+    assert bridge._sink.drain("c-owner") == []  # no fan-out

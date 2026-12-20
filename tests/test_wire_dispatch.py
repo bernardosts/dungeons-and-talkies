@@ -31,10 +31,16 @@ from backend.wire import (
     route,
 )
 
-# SessionStart (U4) and RoomClose (B6-U2) are not yet re-exported from the
-# backend.wire package (the package __init__ is out of their touch scope), so
-# they are imported from the defining module directly.
-from backend.wire.messages import Auth, RoomClose, SessionStart
+# SessionStart (U4), RoomClose (B6-U2) and the unit 9a character verbs are not
+# re-exported from the backend.wire package (the package __init__ is out of
+# their touch scope), so they are imported from the defining module directly.
+from backend.wire.messages import (
+    Auth,
+    CharacterCreate,
+    CharacterSelect,
+    RoomClose,
+    SessionStart,
+)
 
 
 def _registry() -> ConnectionRegistry:
@@ -157,6 +163,60 @@ def test_chat_routes_to_chat_append_with_room_id() -> None:
     assert result.action == DispatchAction.CHAT_APPEND
     assert result.room_id == "room-1"
     assert result.detail is None
+
+
+def test_character_select_routes_for_authenticated_player() -> None:
+    """Unit 9a: character_select is a PLAYER-reachable verb (not DM-only): any
+    authenticated conn routes to CHARACTER_SELECT with the frame's room_id."""
+    registry = _registry()
+    conn = _auth(registry, "conn-1")
+    result = route(
+        _input(CharacterSelect(character_id="char-1", room_id="room-1"), registry, conn=conn)
+    )
+
+    assert result.action == DispatchAction.CHARACTER_SELECT
+    assert result.room_id == "room-1"
+    assert result.detail is None
+
+
+def test_character_create_routes_for_authenticated_player() -> None:
+    """Unit 9a: character_create is PLAYER-reachable (not DM-only): the DM
+    pre-create path stays on dm_tool_call; this verb is the player's own
+    create-and-bind."""
+    registry = _registry()
+    conn = _auth(registry, "conn-1")
+    result = route(
+        _input(CharacterCreate(name="Thorin", room_id="room-1"), registry, conn=conn)
+    )
+
+    assert result.action == DispatchAction.CHARACTER_CREATE
+    assert result.room_id == "room-1"
+    assert result.detail is None
+
+
+def test_character_verbs_raise_for_unauthenticated_conn() -> None:
+    """Unit 9a: the character verbs are NOT in the leg-1 exemption set -- an
+    unauthenticated conn is refused with "authentication required" (the
+    one-shot binding rule is handler-side; dispatch stays role-free)."""
+    registry = _registry()
+    conn = registry.get("conn-1")  # registered but not authenticated
+    assert conn.player_id is None
+    with pytest.raises(DispatchError, match="authentication required"):
+        route(
+            _input(
+                CharacterSelect(character_id="char-1", room_id="room-1"),
+                registry,
+                conn=conn,
+            )
+        )
+    with pytest.raises(DispatchError, match="authentication required"):
+        route(
+            _input(
+                CharacterCreate(name="Thorin", room_id="room-1"),
+                registry,
+                conn=conn,
+            )
+        )
 
 
 def test_steer_routes_to_steer_with_room_id() -> None:
