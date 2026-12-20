@@ -52,15 +52,15 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 
 ## Status
 
-- Master tip: `189d35c` (feat(docker): wipe target). Test
-  baseline: pytest **899 passing** (repo lane) + vitest **161 passing** (frontend/web lane,
-  `npm run test`). `master` is PUSHED and in sync with `origin/master`. Working tree: clean.
+- Master tip: `77c2b37` (feat(web): unit 6 -- markdown rendering). Test
+  baseline: pytest **899 passing** (repo lane) + vitest **168 passing** (frontend/web lane,
+  `npm run test`). `master` pushed; working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
 - Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): ALL DONE. The web frontend
   slice is complete end-to-end (scaffold -> transport -> join/lobby -> game table).
-- Single immediate next action: UNIT 6 (markdown rendering) on branch
-  `feature/unit6-markdown-rendering`; then the Web UX program below, in order.
+- Single immediate next action: UNIT 7 phase 2 (vision-model critique of the phase-1
+  shots), then the Web UX program below, in order.
 
 ## TODO
 
@@ -68,11 +68,9 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 
 Stakeholder tested the docker build manually and ruled on four workstreams (in order):
 
-- **UNIT 6 -- markdown rendering, ALL stage lines** (narration + player chat + DM steer;
-  stakeholder: "all lines", "react-markdown with sanitization is the way to go"). Deps:
-  react-markdown + rehype-sanitize (none exist today); Tailwind token styling for markdown
-  elements; turn markers + speaker plates unchanged. Branch `feature/unit6-markdown-rendering`.
-  Status: STARTING.
+- **UNIT 6 -- markdown rendering, ALL stage lines** -- DONE, merged `77c2b37`
+  (react-markdown 10.1.0 + rehype-sanitize 6.0.0, MarkdownLine house-token mapping,
+  narration + player/steer chat bodies; review PASS B1-B5; vitest baseline 168).
 - **UNIT 7 -- controls clarity**, informed by the vision-model walkthrough. Phase 1 DONE:
   14 screenshots + session log at /tmp/dnt_vision_shots/ + /tmp/dnt_vision_session.md
   (headless Firefox, DM+2 players, full session script). Phase 2 PENDING: delegate the
@@ -272,6 +270,8 @@ queued unless the stakeholder picks one.
 
 ## Done (compressed archive -- one line per milestone; hashes are the record)
 
+- Unit 6 markdown rendering (all stage lines): react-markdown + rehype-sanitize, house-token
+  mapping, review PASS -- merged 77c2b37; vitest 168.
 - Docker deployment + DEPLOY.md: caddy one-origin edge (SPA + /sse,/inbound,/health proxy),
   backend image (uvicorn + engine subprocess), volume-backed data, Makefile start/stop/
   tear-down/status/smoke/logs -- merged ccbabb0; doc review PASS 42/42; live smoke all PASS.
