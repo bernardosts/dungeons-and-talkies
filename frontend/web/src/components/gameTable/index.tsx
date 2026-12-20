@@ -13,6 +13,7 @@ import { useRoomStore, type RoomPhase } from "../../state/roomStore";
 import { useRunStore } from "../../state/runStore";
 import type { Transport } from "../../api/transport";
 import { RosterPanel } from "../roster";
+import { CharacterPicker } from "../characterPicker";
 import { InviteCard } from "./inviteCard";
 import { RunRibbon, FailureBanner } from "../runLifecycle";
 import { NarrationStage } from "../narration";
@@ -69,6 +70,7 @@ export function GameTable({ transport = null, connId = null }: GameTableProps) {
   const roster = useRoomStore((s) => s.roster);
   const isDm = useRoomStore((s) => s.isDm);
   const inviteCode = useRoomStore((s) => s.inviteCode);
+  const localIdentity = useRoomStore((s) => s.localIdentity);
   const [rosterOpen, setRosterOpen] = useState(false);
   const [dmOpen, setDmOpen] = useState(false);
   // web:651: the header carries a settings entry point (DM only, web:717):
@@ -83,6 +85,11 @@ export function GameTable({ transport = null, connId = null }: GameTableProps) {
   const chipClass = phase === null ? PHASE_CHIP_CLASS.OPEN : PHASE_CHIP_CLASS[phase];
   const closed = phase === "CLOSED";
   const dm = isDm === true;
+  // Unit 9b: the local player is UNBOUND when their roster entry exists and
+  // is null (api 4.2 membership shape). localIdentity null (resumed rejoin)
+  // or a missing row = unknown, never gated -- a raced wire Error covers it.
+  const unbound =
+    localIdentity !== null && roster[localIdentity] === null;
   // Send paths need both the transport and an open conn (stream-first,
   // web:167-170); without them the interactive rails stay hidden.
   const canSend = transport !== null && connId !== null;
@@ -160,6 +167,11 @@ export function GameTable({ transport = null, connId = null }: GameTableProps) {
           </div>
         ) : null}
         <main className="flex min-h-0 flex-1 flex-col gap-3">
+          {/* Unit 9b: the unbound player's only way to play is the picker --
+              rendered above the stage, purpose stated in its caption. */}
+          {unbound && canSend ? (
+            <CharacterPicker transport={transport} connId={connId} />
+          ) : null}
           <NarrationStage />
           {/* Players are the audience: read-only gate notice, no actions
               (web:711-714). The DM gets the interactive card instead. */}

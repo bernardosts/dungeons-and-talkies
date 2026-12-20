@@ -1,4 +1,4 @@
-// Typed frame parser (13 client types, 8 server types); frontend-api.md sec 2-4.
+// Typed frame parser (15 client types, 8 server types); frontend-api.md sec 2-4.
 // Server frames: parse one SSE `data:` JSON payload with parseServerFrame; the
 // parser rejects by key (field order is cosmetic, api:28-29). Client frames are
 // constructed inline by the UI as typed objects; there are no client builders.
@@ -192,6 +192,24 @@ export interface AuthFrame {
   token: string;
 }
 
+// Unit 9a wire (api 3.14): bind the sender's identity to an available
+// character (id from the characters_available list, api 4.2). ONE-SHOT.
+export interface CharacterSelectFrame {
+  type: "character_select";
+  room_id: string;
+  character_id: string;
+}
+
+// Unit 9a wire (api 3.15): create AND bind. template/data pass through to
+// the engine when present; data is a JSON object on the wire.
+export interface CharacterCreateFrame {
+  type: "character_create";
+  room_id: string;
+  name: string;
+  template?: string;
+  data?: Record<string, unknown>;
+}
+
 export type ClientFrame =
   | RoomCreateFrame
   | RoomJoinFrame
@@ -205,7 +223,9 @@ export type ClientFrame =
   | ApprovalFrame
   | RoomLeaveFrame
   | RoomCloseFrame
-  | AuthFrame;
+  | AuthFrame
+  | CharacterSelectFrame
+  | CharacterCreateFrame;
 
 // --- Server frame parsing ---
 

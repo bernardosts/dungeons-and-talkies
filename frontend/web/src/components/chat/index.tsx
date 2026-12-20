@@ -30,6 +30,8 @@ type Mode = "chat" | "steer";
 export function Chat({ transport, connId, disabled = false }: ChatProps) {
   const isDm = useRoomStore((s) => s.isDm);
   const roomId = useRoomStore((s) => s.roomId);
+  const roster = useRoomStore((s) => s.roster);
+  const localIdentity = useRoomStore((s) => s.localIdentity);
   const gate = useRunStore((s) => s.gate);
   const [mode, setMode] = useState<Mode>("chat");
   const [text, setText] = useState("");
@@ -39,10 +41,18 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
   const [chip, setChip] = useState<string | null>(null);
 
   const dm = isDm === true;
-  const canSend = roomId !== null && text.trim() !== "" && !disabled;
+  // Unit 9b gating: the backend guard refuses chat from an unbound identity
+  // (host_bridge _on_chat: "character required: create or select one"). The
+  // composer disables with the SAME reason visible (unit 7b title + caption
+  // pattern) instead of letting the player fire a doomed send; a raced wire
+  // Error still routes to the toast stack (App).
+  const unbound = localIdentity !== null && roster[localIdentity] === null;
+  const gated = disabled || unbound;
+  const disabledReason = unbound ? "character required -- create or select one" : null;
+  const canSend = roomId !== null && text.trim() !== "" && !gated;
 
   const send = (): void => {
-    if (disabled || !canSend || roomId === null) {
+    if (gated || !canSend || roomId === null) {
       return;
     }
     const trimmed = text.trim();
@@ -94,7 +104,7 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
           <div className="flex gap-1" role="group" aria-label="composer mode">
             <button
               type="button"
-              disabled={disabled}
+              disabled={gated}
               aria-pressed={mode === "chat"}
               onClick={() => {
                 setMode("chat");
@@ -109,7 +119,7 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
             </button>
             <button
               type="button"
-              disabled={disabled}
+              disabled={gated}
               aria-pressed={mode === "steer"}
               onClick={() => {
                 setMode("steer");
@@ -124,7 +134,8 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
         ) : null}
         <input
           type="text"
-          disabled={disabled}
+          disabled={gated}
+          title={disabledReason ?? undefined}
           value={text}
           onChange={(event) => setText(event.target.value)}
           aria-label={mode === "steer" ? "steer text" : "chat text"}
@@ -141,6 +152,11 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
           {mode === "steer" ? "steer" : "send"}
         </button>
       </div>
+      {disabledReason !== null ? (
+        <p className="font-chrome text-xs text-signal-red" data-testid="chat-disabled-reason">
+          {disabledReason}
+        </p>
+      ) : null}
       {dm && mode === "steer" && gate !== null ? (
         <p className="font-chrome text-xs text-signal-red" data-testid="steer-veto-warning">
           steering now vetoes the pending gate

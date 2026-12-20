@@ -9,6 +9,34 @@ import { createSeqAnchor, type SeqAnchor } from "../wire/seq";
 
 export type RoomPhase = "OPEN" | "ACTIVE" | "CLOSED";
 
+// One picker entry from the characters_available event payload (api 4.2):
+// {id, name, class, level}, UNASSIGNED-only. class/level are engine display
+// data and may be absent -> null. id is the character_select argument.
+export interface CharacterOption {
+  id: string;
+  name: string;
+  class: string | null;
+  level: number | null;
+}
+
+// The local player's bound character display data, derived from the SERVER
+// bind fact (unit 9c wire): a folded membership_changed ROSTER SNAPSHOT in
+// which the local identity carries a non-null character_id IS the bind --
+// myCharacter is captured there from the frame's character_id, with the
+// display data looked up in the last characters_available snapshot (the
+// re-fan arrives AFTER the membership frame, so the pre-bind list is still
+// intact at fold time). The wire never carries names for BOUND characters
+// (api 4.2: the available list excludes bound ids; design sec 5: no name on
+// the roster), so a missed lookup leaves this null: create (the form name
+// never rides the wire) and resume fall back to the roster's raw-id
+// rendering. No send-resolution capture exists -- HTTP acceptance proves
+// nothing about the bind.
+export interface BoundCharacterInfo {
+  name: string;
+  class: string | null;
+  level: number | null;
+}
+
 export interface RoomStore {
   roster: Record<string, string | null>;
   phase: RoomPhase | null;
@@ -22,6 +50,13 @@ export interface RoomStore {
   // frame carries no display name). Null when unknown (e.g. resumed rejoin):
   // the roster then simply shows no "You" badge.
   localIdentity: string | null;
+  // The UNASSIGNED-only picker list (characters_available event, api 4.2).
+  // Snapshot-replaced on every fan-out -- see the fold comment.
+  characters: CharacterOption[];
+  // The local player's bound character display data (see BoundCharacterInfo):
+  // captured ONLY from the folded membership_changed roster-snapshot bind
+  // fact; never from a send resolution.
+  myCharacter: BoundCharacterInfo | null;
   dmPlayerId: string | null;
   inviteCode: string | null;
   applyFrame(frame: ServerFrame): void;
@@ -35,6 +70,31 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function isCharacterId(value: unknown): value is string | null {
   return value === null || typeof value === "string";
+}
+
+// Defensive fold of one characters_available entry (api 4.2 payload shape):
+// id + name must be strings (an entry without them cannot be picked or
+// labelled); class must be a string, level a number -- anything else is
+// null (engine display data, optional).
+// D3 divergence note: the backend includes entries with name=None
+// best-effort (host_bridge.py _characters_available_payload: entry.get("name")),
+// while this frontend deliberately DROPS nameless entries (they can be
+// neither picked nor labelled). Defensive-only: engine character.create
+// requires a name, so the projection always carries one in practice.
+function parseCharacterOption(value: unknown): CharacterOption | null {
+  if (!isPlainRecord(value)) {
+    return null;
+  }
+  const { id, name } = value;
+  if (typeof id !== "string" || typeof name !== "string") {
+    return null;
+  }
+  return {
+    id,
+    name,
+    class: typeof value.class === "string" ? value.class : null,
+    level: typeof value.level === "number" ? value.level : null,
+  };
 }
 
 function isRosterMap(value: unknown): value is Record<string, string | null> {
@@ -53,6 +113,8 @@ export const useRoomStore = create<RoomStore>((set) => {
     isDm: null,
     playerId: null,
     localIdentity: null,
+    characters: [],
+    myCharacter: null,
     dmPlayerId: null,
     inviteCode: null,
 
@@ -90,7 +152,40 @@ export const useRoomStore = create<RoomStore>((set) => {
           if ("roster" in payload) {
             const snapshot = payload.roster;
             if (isRosterMap(snapshot)) {
-              set((state) => ({ roster: { ...state.roster, ...snapshot } }));
+              set((state) => {
+                const roster = { ...state.roster, ...snapshot };
+                // Unit 9c bind fact (D2 fix): the bind fans membership_changed
+                // room-wide with this roster snapshot -- for the binder too.
+                // When the folded snapshot shows the LOCAL identity with a
+                // non-null character_id, that frame IS the server truth of the
+                // bind: capture myCharacter HERE (never on send resolution --
+                // HTTP acceptance proves nothing; a raced Error frame binds
+                // nothing). Display data: look the id up in the last
+                // characters_available snapshot -- the re-fan arrives AFTER
+                // this frame (join-path order), so the pre-bind list is still
+                // intact and the claimed entry is present (select path). A
+                // missed lookup (create -- the name never rides the wire; any
+                // stale list) leaves myCharacter null: the roster row falls
+                // back to the raw-id rendering (D4).
+                let myCharacter = state.myCharacter;
+                const local = state.localIdentity;
+                if (local !== null && myCharacter === null) {
+                  const boundId = snapshot[local];
+                  if (typeof boundId === "string") {
+                    const entry = state.characters.find(
+                      (option) => option.id === boundId,
+                    );
+                    if (entry !== undefined) {
+                      myCharacter = {
+                        name: entry.name,
+                        class: entry.class,
+                        level: entry.level,
+                      };
+                    }
+                  }
+                }
+                return { roster, myCharacter };
+              });
             }
             return;
           }
@@ -99,6 +194,27 @@ export const useRoomStore = create<RoomStore>((set) => {
           if (typeof identity === "string" && isCharacterId(characterId)) {
             set((state) => ({ roster: { ...state.roster, [identity]: characterId } }));
           }
+          return;
+        }
+        case "characters_available": {
+          // Unit 9b (api 4.2): the UNASSIGNED-only picker list. SNAPSHOT
+          // replacement, NOT seq-dedupe: the frame is LIVE-ONLY and carries a
+          // REUSED anchor-neutral seq (the room's latest store seq), so every
+          // re-fan (join/create/select/DM create) can carry the SAME seq with
+          // a DIFFERENT list -- seq-dedupe would drop the update that proves a
+          // bind landed. Last frame wins, full stop. The anchor recorded the
+          // frame once above; the reused seq never moves it backwards.
+          if (!isPlainRecord(payload)) {
+            return;
+          }
+          const characters = payload.characters;
+          if (!Array.isArray(characters)) {
+            return;
+          }
+          const parsed = characters
+            .map(parseCharacterOption)
+            .filter((option): option is CharacterOption => option !== null);
+          set({ characters: parsed });
           return;
         }
         case "room_joined": {
@@ -170,6 +286,8 @@ export const useRoomStore = create<RoomStore>((set) => {
         isDm: null,
         playerId: null,
         localIdentity: null,
+        characters: [],
+        myCharacter: null,
         dmPlayerId: null,
         inviteCode: null,
       });
