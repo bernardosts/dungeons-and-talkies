@@ -5,10 +5,10 @@
 // transport (transport.send(connId, frame), transport.ts) -- the component
 // receives the transport and conn id as props because App owns them and the
 // D4 composition pass wires them down; no transport.ts change is needed.
-// L1 (api:687-690): chat has zero-frame success -- the line is echoed LOCALLY
-// into the stage line log on send and the UI never claims a delivered ack.
-// Zero-frame intents (steer, chat) get local send-feedback chips; no server
-// ack is awaited (web:671-672). While a gate is open the steer mode shows
+// L1 (api:687-690): chat is NOT in history -- it fans out live as a
+// chat_appended event (sender included) and that server frame IS the delivered
+// ack, so chat carries no chip. Only steer stays frame-free and gets a local
+// send-feedback note. While a gate is open the steer mode shows
 // "steering now vetoes the pending gate" (api 3.6: steer-at-gate ALWAYS
 // declines) so the DM never fires a veto by accident.
 import { useState } from "react";
@@ -33,8 +33,9 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
   const gate = useRunStore((s) => s.gate);
   const [mode, setMode] = useState<Mode>("chat");
   const [text, setText] = useState("");
-  // Local send-feedback chip: zero-frame intents get a local note, never a
-  // delivered ack (web:671-672, L1).
+  // Local send-feedback chip: steer (the remaining zero-frame intent) gets a
+  // local note. Chat no longer echoes: U8 fans chat out as a real
+  // chat_appended event whose receipt is the delivered ack.
   const [chip, setChip] = useState<string | null>(null);
 
   const dm = isDm === true;
@@ -45,10 +46,9 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
       return;
     }
     const trimmed = text.trim();
-    // Local echo FIRST (L1): the line renders in the stage immediately,
-    // locally, with no claim of delivery. The echoed role follows the wire
-    // fan-out (host_bridge.py:1129/1171): chat -> player, steer -> dm_steer.
-    useRunStore.getState().echoChatLine(mode === "steer" ? "dm_steer" : "player", trimmed);
+    // U8: NO local echo -- chat is a real chat: the server fans the line
+    // back as a seq-bearing chat_appended event (host_bridge.py _on_chat),
+    // and that server frame IS the delivered ack.
     const frame: ClientFrame =
       mode === "steer"
         ? { type: "steer", room_id: roomId, text: trimmed }
@@ -67,12 +67,15 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
       })
       .catch(() => {
         // HTTP-level failure: wire errors arrive as error frames on the stream
-        // (web:210-214); the local echo stays honest -- it never claimed ack.
+        // (web:210-214); nothing was echoed locally, so there is nothing to
+        // walk back.
       });
+    // Steer stays frame-free (host_bridge.py _on_steer), so it keeps its
+    // local note. Chat no longer carries a chip: its server frame is a real
+    // delivered ack (U8). Clear any chip left over from an earlier steer send
+    // so a chat send never claims "no ack awaited".
     setChip(
-      mode === "steer"
-        ? "steer sent (local note -- no ack awaited)"
-        : "echoed locally (no delivered ack)",
+      mode === "steer" ? "steer sent (local note -- no ack awaited)" : null,
     );
     setText("");
   };
@@ -93,7 +96,12 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
               type="button"
               disabled={disabled}
               aria-pressed={mode === "chat"}
-              onClick={() => setMode("chat")}
+              onClick={() => {
+                setMode("chat");
+                // Toggling modes clears the send-feedback chip: a stale
+                // steer note must not survive into chat mode.
+                setChip(null);
+              }}
               className="min-h-11 border border-parchment-dim px-3 font-chrome text-sm text-stage-ink"
               data-testid="mode-chat"
             >
@@ -103,7 +111,10 @@ export function Chat({ transport, connId, disabled = false }: ChatProps) {
               type="button"
               disabled={disabled}
               aria-pressed={mode === "steer"}
-              onClick={() => setMode("steer")}
+              onClick={() => {
+                setMode("steer");
+                setChip(null);
+              }}
               className="min-h-11 border border-parchment-dim px-3 font-chrome text-sm text-stage-ink"
               data-testid="mode-steer"
             >

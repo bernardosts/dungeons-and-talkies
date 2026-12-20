@@ -1129,6 +1129,24 @@ class HostBridge:
             self._room_manager.add_chat(msg.room_id, {"role": "player", "text": msg.text})
         except RoomNotFoundError:
             return [Error(message=f"unknown room_id: {room_id}")]
+        except RoomClosedError:
+            return [Error(message=f"room is closed: {room_id}")]
+        # U8: player chat is a REAL chat -- fan the line out room-wide as an
+        # Event REUSING the chat_appended store seq that add_chat just wrote
+        # (persist-before-fan-out; mirrors the membership_changed precedent).
+        # EVERY bound conn receives it INCLUDING the sender: the receipt IS
+        # the delivered ack, so the web client drops its local echo. Chat
+        # returns [] -- no self-reorder (the sink push happens while the
+        # handler runs, i.e. before any return frames).
+        seq = self._room_manager.last_seq_for(room_id, "chat_appended")
+        self._emit_to_room(
+            room_id,
+            Event(
+                seq=seq,
+                kind="chat_appended",
+                payload={"turn_request": {"role": "player", "text": msg.text}},
+            ),
+        )
         return []
 
     async def _on_steer(self, msg: Steer, registry: ConnectionRegistry, conn: Connection) -> list[WireMessage]:

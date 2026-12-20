@@ -182,9 +182,6 @@ export interface RunStore {
   // lines folded from frames (and local echoes).
   stageLines: StageLine[];
   applyFrame(frame: ServerFrame): void;
-  // Local echo of a chat line on send (L1, api:687-690): rendered locally,
-  // never claimed as a delivered ack.
-  echoChatLine(role: ChatRole, text: string): void;
   // DM approval decision, recorded from the approval frame the DM sends
   // (zero ack; the lifecycle follows via gate_resolved / terminal frames).
   recordGateDecision(decision: Exclude<GateLedgerDecision, "reaped">): void;
@@ -284,12 +281,6 @@ export const useRunStore = create<RunStoreFull>((set, get) => ({
     }
     // Everything else (including turn_complete events, api:503-505) never
     // touches the run lifecycle.
-  },
-
-  echoChatLine: (role: ChatRole, text: string): void => {
-    set((state) => ({
-      stageLines: foldStageLine(state.stageLines, { kind: "chat", role, text }),
-    }));
   },
 
   recordGateDecision: (decision): void => {

@@ -236,11 +236,14 @@ Errors (sender-only `error`): "unknown room: ...", "room is closed: ...", "room 
 {"room_id":"room-aabbccddeeff","text":"hello world","type":"chat"}
 ```
 
-Buffered into the room's turn context; it is NOT a turn. Zero frames on success -- you receive no
-ack. The line is persisted as a `chat_appended` event (so it appears in OTHER clients' `resume`
-replays, and in your own if you reconnect, but never in `history` -- see section 7, L1).
+Buffered into the room's turn context; it is NOT a turn. The handler returns no frames of its
+own (the fan-out is a sink push while the handler runs), but the line is delivered LIVE to every
+bound conn in the room -- INCLUDING the sender -- as an `event` with kind `chat_appended` (seq
+from the event store, payload `{"turn_request": {"role": "player", "text": ...}}`). That frame
+IS the sender's receipt: the delivered ack. The same event is persisted (so it appears in
+`resume` replays, and in your own if you reconnect, but never in `history` -- see section 7, L1).
 
-Errors: `error` "unknown room_id: ...".
+Errors: `error` "unknown room_id: ..."; closed room -> "room is closed: ...".
 
 ### 3.6 `steer` -- a DM steer line (DM-only)
 
@@ -261,8 +264,9 @@ Two behaviors depending on the room's gate:
 - **Closed gate**: the steer is buffered as a `dm_steer` chat line and folded into the next
   turn's context.
 
-Zero wire frames on success in both cases -- you receive no ack. Player chat/steer lines are
-invisible to players and excluded from resume replay (3.3).
+Zero wire frames on success in both cases -- you receive no ack. `dm_steer` lines are invisible
+to players and excluded from resume replay (3.3); player CHAT lines are the exception -- they
+fan out live to every conn in the room, sender included (3.5).
 
 Errors: routing rejects non-DM senders (`error` "only the DM may steer"); unknown room ->
 "unknown room_id: ..."; closed room -> "room is closed: ...".
@@ -464,7 +468,7 @@ The resume replay carrier. Kinds the frontend will actually see:
 | `session_started` | `{room_id, session_id, world_id, phase}` | sender-only (echoed idempotently to every session_start caller) |
 | `narration` | `{text, speaker}` | room-wide on replay (live form is the `narration` frame, 4.1) |
 | `dm_tool_result` | `{tool, result}` | sender-only (DM); replay to DMs only |
-| `chat_appended` | buffered line; player lines replay, `dm_steer`-role payloads never replay | durable |
+| `chat_appended` | buffered line; player lines replay, `dm_steer`-role payloads never replay; player chat ALSO fans out live room-wide on send, sender included (3.5) | durable |
 | `turn_complete` | `{}` | room-wide; MEANS "reached publish", NOT "succeeded" (4.4) |
 | `room_closed` | -- | room-wide; present in CLOSED-room resume replay |
 
@@ -684,10 +688,11 @@ join frame order from section 3.2.
 
 ## 7. Known limitations the frontend must handle
 
-1. **Player chat is not in `history` and has no live ack.** `history` has no chat field; `chat`
-   returns zero frames. A player's own line is invisible to everyone live (no echo frame) and
-   only surfaces on `resume` replay as a `chat_appended` event. Do not build optimistic-echo UX
-   on server frames; echo locally.
+1. **Player chat is not in `history` -- it arrives live and via resume replay.** `history` has
+   no chat field; the line is NOT part of the History snapshot. It arrives LIVE as a room-wide
+   `chat_appended` event on send -- every bound conn, sender included (that frame IS the
+   delivered ack, 3.5) -- and on `resume` via replay of the same event (host_bridge.py resume
+   delivery path). Do not build optimistic-echo UX on server frames.
 2. **Narration has two shapes.** Live: `narration` frame, no seq. Replayed (resume):
    `event` with `kind: "narration"` and payload `{text, speaker}`, WITH a seq. Render both; they
    are the same words. Likewise `membership_changed` has a live snapshot shape and a replay fold

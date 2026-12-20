@@ -399,6 +399,87 @@ def test_chat_unknown_room_emits_error() -> None:
     asyncio.run(step())
 
 
+@pytest.mark.asyncio
+async def test_chat_fans_out_to_every_bound_conn_including_sender(tmp_path) -> None:
+    """U8: player chat fans out room-wide as Event(kind=chat_appended) with the
+    store seq; EVERY bound conn receives it INCLUDING the sender (the receipt
+    IS the delivered ack). The handler still returns [] (no self-reorder), and
+    the store event was ALREADY persisted when the fan-out pushed (add_chat
+    writes first -- persist-before-fan-out)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    sender = registry.register("c-sender")
+    assert registry.authenticate("c-sender", rid, OWNER_PLAYER_ID) is True
+    registry.register("c-other")
+    assert registry.authenticate("c-other", rid, BOUND_PLAYER_ID) is True
+    bridge._sink.subscribe("c-sender")
+    bridge._sink.subscribe("c-other")
+    # Persist-before-fan-out probe: snapshot the store log AT PUSH TIME.
+    snapshots: list[list[str]] = []
+    orig_push = bridge._sink.push
+
+    def recording_push(conn_id: str, event: object) -> None:
+        if getattr(event, "kind", None) == "chat_appended":
+            snapshots.append([ev.kind for ev in store.replay(rid)])
+        orig_push(conn_id, event)
+
+    bridge._sink.push = recording_push
+    out = await bridge._on_chat(Chat(text="hello room", room_id=rid), registry, sender)
+    assert out == []  # no self-reorder: the fan-out IS the delivery
+    # At every push the chat_appended event was already in the store.
+    assert snapshots
+    for snap in snapshots:
+        assert "chat_appended" in snap
+    # Both conns -- sender included -- got exactly one chat frame carrying
+    # the store seq and the add_chat payload shape.
+    store_seq = [ev.seq for ev in store.replay(rid) if ev.kind == "chat_appended"]
+    assert len(store_seq) == 1
+    for conn_id in ("c-sender", "c-other"):
+        frames = [json.loads(w) for w in bridge._sink.drain(conn_id)]
+        chats = [f for f in frames if f.get("kind") == "chat_appended"]
+        assert len(chats) == 1
+        assert chats[0]["seq"] == store_seq[0]
+        assert chats[0]["payload"]["turn_request"] == {"role": "player", "text": "hello room"}
+
+
+@pytest.mark.asyncio
+async def test_chat_closed_room_returns_error_frame(tmp_path) -> None:
+    """U8: chat into a CLOSED room returns the Error frame (aligning with
+    _on_steer); no raise, no fan-out."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    conn = registry.register("c-test")
+    assert registry.authenticate("c-test", rid, OWNER_PLAYER_ID) is True
+    bridge._sink.subscribe("c-test")
+    manager.close_room(rid)
+    out = await bridge._on_chat(Chat(text="x", room_id=rid), registry, conn)
+    assert len(out) == 1
+    assert isinstance(out[0], Error)
+    # No fan-out: the sink carries nothing.
+    assert bridge._sink.drain("c-test") == []
+
+
+@pytest.mark.asyncio
+async def test_chat_fanout_leaves_steer_frame_free(tmp_path) -> None:
+    """U8 regression: _on_steer stays frame-free -- no sink push, no return
+    frames -- even with a bound, subscribed conn (the chat fan-out must not
+    leak into the DM steer path)."""
+    store = JsonlEventStore(tmp_path)
+    bridge, registry, manager = _bridge_with_store(store)
+    rid = _room()
+    manager.create_room(rid, "code", **_birth())
+    conn = registry.register("c-test")
+    assert registry.authenticate("c-test", rid, OWNER_PLAYER_ID) is True
+    bridge._sink.subscribe("c-test")
+    out = await bridge._on_steer(Steer(text="hush", room_id=rid), registry, conn)
+    assert out == []
+    assert bridge._sink.drain("c-test") == []
+
+
 def test_unknown_action_emits_error() -> None:
     async def step() -> None:
         bridge, registry, _ = _bridge()

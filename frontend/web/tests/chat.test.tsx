@@ -1,7 +1,8 @@
 // Chat composer tests (D2): role-shaped rail (DM chat|steer toggle vs player
-// chat-only, web:667-672), local echo on send without a delivered-ack claim
-// (L1, api:687-690), steer veto warning while a gate is open (api 3.6), and
-// the POST path through the App-owned transport (transport.send signature).
+// chat-only, web:667-672), U8 real-chat ack (no local echo, no chip: the
+// server chat_appended fan-out IS the delivered ack), steer veto warning
+// while a gate is open (api 3.6), and the POST path through the App-owned
+// transport (transport.send signature).
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useRoomStore } from "../src/state/roomStore";
@@ -77,7 +78,7 @@ beforeEach(() => {
 });
 
 describe("Chat composer", () => {
-  it("player: chat-only rail, echoes locally on send, never claims a delivered ack", () => {
+  it("player: chat-only rail; send posts the frame with NO local echo and NO chip (U8)", () => {
     const transport = fakeTransport();
     renderComposer(transport, false);
     expect(screen.queryByTestId("mode-steer")).toBeNull();
@@ -91,14 +92,11 @@ describe("Chat composer", () => {
     expect(transport.sent).toEqual([
       { type: "chat", room_id: "room-1", text: "light the candle" },
     ]);
-    // Local echo landed in the stage line log (L1).
-    expect(stageLines()).toHaveLength(1);
-    expect(stageLines()[0]).toMatchObject({ kind: "chat", role: "player" });
-    // The chip is a local note; it must not claim delivery.
-    const chip = screen.getByTestId("send-chip");
-    expect(chip.textContent).toContain("echoed locally");
-    // Honest wording: the chip names the absence of an ack, never claims one.
-    expect(chip.textContent).toContain("no delivered ack");
+    // U8: no local echo -- the line renders only when the server fans it
+    // back as a seq-bearing chat_appended event.
+    expect(stageLines()).toHaveLength(0);
+    // No chip at all: chat has a real delivered ack now (the server frame).
+    expect(screen.queryByTestId("send-chip")).toBeNull();
     // Input cleared for the next line.
     expect((screen.getByTestId("composer-input") as HTMLInputElement).value).toBe("");
   });
@@ -115,8 +113,92 @@ describe("Chat composer", () => {
     expect(transport.sent).toEqual([
       { type: "steer", room_id: "room-1", text: "the door slams" },
     ]);
-    expect(stageLines()[0]).toMatchObject({ kind: "chat", role: "dm_steer" });
+    // U8: steer stays frame-free -- no local echo either.
+    expect(stageLines()).toHaveLength(0);
     expect(screen.getByTestId("send-chip").textContent).toContain("steer sent");
+  });
+
+  it("U8: a live chat_appended event renders exactly ONE stage line (sender ack, seq-dedupe)", () => {
+    const transport = fakeTransport();
+    renderComposer(transport, false);
+    fireEvent.change(screen.getByTestId("composer-input"), {
+      target: { value: "light the candle" },
+    });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    // No local line before the server frame.
+    expect(stageLines()).toHaveLength(0);
+    // The server fan-out (seq-bearing, add_chat payload shape) folds into ONE line.
+    const ack: ServerFrame = {
+      type: "event",
+      seq: 7,
+      kind: "chat_appended",
+      room_id: null,
+      payload: { turn_request: { role: "player", text: "light the candle" } },
+    };
+    act(() => {
+      useRunStore.getState().applyFrame(ack);
+    });
+    expect(stageLines()).toHaveLength(1);
+    expect(stageLines()[0]).toMatchObject({
+      kind: "chat",
+      role: "player",
+      text: "light the candle",
+      seq: 7,
+    });
+    // A replay of the SAME seq (resume/reconnect) adds no second line.
+    act(() => {
+      useRunStore.getState().applyFrame(ack);
+    });
+    expect(stageLines()).toHaveLength(1);
+    // A DISTINCT seq is a different line (no content-dedupe).
+    act(() => {
+      useRunStore.getState().applyFrame({ ...ack, seq: 8 });
+    });
+    expect(stageLines()).toHaveLength(2);
+  });
+
+  it("U8 fix: steer-then-chat leaves NO stale steer chip; the chat line renders from the server frame", () => {
+    const transport = fakeTransport();
+    renderComposer(transport, true);
+    // Steer send: the local note appears (steer stays frame-free).
+    fireEvent.click(screen.getByTestId("mode-steer"));
+    fireEvent.change(screen.getByTestId("composer-input"), {
+      target: { value: "the door slams" },
+    });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(screen.getByTestId("send-chip").textContent).toContain("steer sent");
+    // Toggle to chat: the stale steer note is cleared at the toggle itself.
+    fireEvent.click(screen.getByTestId("mode-chat"));
+    expect(screen.queryByTestId("send-chip")).toBeNull();
+    // Chat send: NO chip (the server fan-out IS the delivered ack).
+    fireEvent.change(screen.getByTestId("composer-input"), {
+      target: { value: "light the candle" },
+    });
+    fireEvent.click(screen.getByTestId("composer-send"));
+    expect(screen.queryByTestId("send-chip")).toBeNull();
+    expect(transport.sent).toEqual([
+      { type: "steer", room_id: "room-1", text: "the door slams" },
+      { type: "chat", room_id: "room-1", text: "light the candle" },
+    ]);
+    // The chat line renders exactly once when the server fan-out arrives.
+    const ack: ServerFrame = {
+      type: "event",
+      seq: 7,
+      kind: "chat_appended",
+      room_id: null,
+      payload: { turn_request: { role: "player", text: "light the candle" } },
+    };
+    act(() => {
+      useRunStore.getState().applyFrame(ack);
+    });
+    expect(stageLines()).toHaveLength(1);
+    expect(stageLines()[0]).toMatchObject({
+      kind: "chat",
+      role: "player",
+      text: "light the candle",
+      seq: 7,
+    });
+    expect(screen.queryByTestId("send-chip")).toBeNull();
   });
 
   it("DM steer while a gate is open shows the veto warning (api 3.6)", () => {

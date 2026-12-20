@@ -245,3 +245,31 @@ describe("gate decision recording (web:715-718)", () => {
     expect(state().gateLedger.length).toBe(1);
   });
 });
+describe("chat_appended fold (U8: the server fan-out is the only chat source)", () => {
+  function chatAck(seq: number): ServerFrame {
+    return {
+      type: "event",
+      seq,
+      kind: "chat_appended",
+      room_id: null,
+      payload: { turn_request: { role: "player", text: "hello" } },
+    };
+  }
+
+  it("live server event folds into ONE line; same-seq replay dedupes; distinct seq lands", () => {
+    state().applyFrame(chatAck(2));
+    expect(state().stageLines).toHaveLength(1);
+    expect(state().stageLines[0]).toMatchObject({
+      kind: "chat",
+      role: "player",
+      text: "hello",
+      seq: 2,
+    });
+    // Resume/replay of the SAME seq: dedupe, no duplicate line.
+    state().applyFrame(chatAck(2));
+    expect(state().stageLines).toHaveLength(1);
+    // A DISTINCT seq is a different line (seq-dedupe only, never content).
+    state().applyFrame(chatAck(3));
+    expect(state().stageLines).toHaveLength(2);
+  });
+});
