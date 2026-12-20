@@ -6,7 +6,8 @@ backend (room/session state machine + LangGraph harness) -> MCP engine (atomic t
 persistence, event log) -> persistence. Backend-first strategy: the backend DoD is achieved,
 the wire contract is frozen, FRONTEND SLICE-1 (CLI v1) and GAP-2 units 1-6 are shipped; the encounter seam (Seam-A/B/C) is
 merged and scope.md:76 is true. The web frontend design spec (`docs/mvp/frontend-web.md`) is
-merged; Units 1-5 are ALL DONE and merged -- the web frontend plan is COMPLETE. This file is a handoff
+merged; Units 1-5 are ALL DONE and merged -- the web frontend plan is COMPLETE; the web UX
+program (Units 6-9) is ALL DONE and merged as well. This file is a handoff
 artifact only: current state, TODO, last-task tail, compressed Done archive.
 It is deliberately NOT a log; per-milestone history lives in git and in docs.
 
@@ -39,7 +40,10 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
   same-unit doc ratification (D1 precedent: host-bridge.md 6.2 + frontend-api.md).
 - Operational note: the local 4B implementer model is slow and thrash-prone; keep briefs
   surgical, with verbatim OLD/NEW text and a stop-and-report rule (if checks still fail after
-  all edits, STOP and report verbatim output -- never improvise). The coordinator re-verifies
+  all edits, STOP and report verbatim output -- never improvise). Re-emphasize the DIRTY-TREE
+  rule: an implementer that finds the working tree dirty at start must STOP and report -- never
+  build on a dirty tree (unit 9c deviation: implementer worked on the dirty 9b tree; coordinator
+  had to recover via a stash-dance split). The coordinator re-verifies
   independently (re-runs tests, reproduces reviewer claims) before committing.
 - Operational note: frontend lane commands run inside frontend/web (`npm run build/lint/test`);
   node v26.14.0 via nvm.
@@ -52,19 +56,21 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 
 ## Status
 
-- Master tip: `2acea34` (feat: unit 8 -- chat fan-out + ack). Test
-  baseline: pytest **902 passing** (repo lane) + vitest **184 passing** (frontend/web lane,
-  `npm run test`). `master` pushed; working tree: clean.
+- Master tip: `a2fc5ec` (unit 9b -- character frontend). UNPUSHED at refresh time --
+  coordinator pushes. Test baseline: pytest **935 passing** (repo lane) + vitest **197 passing**
+  (frontend/web lane, `npm run test`). Working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
 - Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): ALL DONE. The web frontend
   slice is complete end-to-end (scaffold -> transport -> join/lobby -> game table).
-- Single immediate next action: UNIT 9 implementation (character flow; design ratified,
-  defaults table approved by stakeholder).
+- Web UX program (Units 6-9): COMPLETE -- all merged; nothing remaining.
+- Immediate next action: none queued. Pending: another docker rebuild after this refresh
+  (character-flow end-to-end manual check by the stakeholder); manual browser verification of
+  ANOMALY A1.
 
 ## TODO
 
-### (e) Web UX program (ACTIVE -- stakeholder-directed, 2026-02; manual-test feedback)
+### (e) Web UX program (COMPLETE -- units 6-9 all merged; remaining NONE)
 
 Stakeholder tested the docker build manually and ruled on four workstreams (in order):
 
@@ -84,9 +90,23 @@ Stakeholder tested the docker build manually and ruled on four workstreams (in o
   round-trip for sender; web-only scope (CLI /say untouched). LESSON: frontend-api.md is a
   SHIPPED-STATE doc ("code wins") -- doc touchpoints land WITH the code, never before it;
   D1 ratification = stakeholder approval, recorded in commit message, not a pre-merged doc.
-- **UNIT 9 -- character flow at join** -- design DONE (/tmp/dnt_unit9_design.md), defaults
-  RATIFIED by stakeholder (one-shot binding; DM character cosmetic; unassigned-only list;
-  name-required create; 1:1). Implementation NEXT.
+- **UNIT 9 -- character flow at join** -- DONE, merged in three commits: 9a `c09267f`
+  (backend: character_select/character_create verbs; room-lock serialization (TOCTOU closed);
+  one-shot binding; unassigned-set validation (other-bound/ghost -> Error "character not
+  available..."); engine character.create call; _require_bound_character chat guard;
+  characters_available fan-out (unassigned-only, claimed-id-excluded); resume re-push for
+  unbound only; docs 3.14/3.15/4.2 in-unit; review BLOCK(4)->fix->BLOCK(1 N1 pre-bind
+  list)->fix->verified; pytest 933) + 9c `53a89b8` (bind fans membership_changed room-wide
+  FIRST then characters_available re-fan-out -- live roster/gating, join-path seq convention;
+  review PASS; pytest 935) + 9b `a2fc5ec` (frontend: picker (list name/class/level +
+  create form name-required), composer gated with visible reason while unbound, bind facts
+  (myCharacter/roster/gating) from folded membership_changed snapshot -- no optimistic HTTP
+  capture, null-name dropped; review BLOCK(D1 backend gap->9c, D2)->fix->PASS; vitest 197).
+  DEVIATION: the 9c implementer worked on the dirty 9b tree; coordinator recovered via a
+  stash-dance split (9c committed backend-only, 9b rebased) -- dirty tree -> STOP and report.
+  Ratified defaults (stakeholder 2026-12-16): name-required create; unassigned-only available
+  list; one-shot binding (rebind -> Error); DM character cosmetic; 1:1 binding; unbound
+  blocked from chat only; observers out of scope.
 - **Env facts from the walkthrough**: OpenRouter free-tier quota EXHAUSTED until
   2026-12-21T00:00Z -- docker LLM turns fail with a 429 banner until reset (external,
   not an app defect). ANOMALY A1 (open): action POSTs inert under headless scripted flows
@@ -240,8 +260,10 @@ Stakeholder tested the docker build manually and ruled on four workstreams (in o
 - LIVE RUN: start -> both containers healthy; smoke -> health PASS / index PASS / SSE PASS
   (stream stayed open); tear-down -> clean, volume preserved. Logs: /tmp/dnt_docker_*.txt.
 
-Immediate next actions: none queued. Web frontend plan COMPLETE, docker deployment shipped
-and pushed. Remaining backlog is the deferred list in sections (b)/(c) below; nothing is
+Immediate next actions: none queued. Web UX program Units 6-9 ALL merged (master tip
+`a2fc5ec`, unpushed at refresh). Docker: coordinator rebuilt after unit 8 (smoke 3/3); another
+rebuild pending after this refresh -- character-flow end-to-end manual check by the
+stakeholder. Remaining backlog is the deferred list in sections (b)/(c) below; nothing is
 queued unless the stakeholder picks one.
 
 ## Unit 5 record (game table, merged `6574376`) -- compressed
@@ -266,6 +288,11 @@ queued unless the stakeholder picks one.
 
 ## Done (compressed archive -- one line per milestone; hashes are the record)
 
+- Unit 9 character flow: 9a backend verbs + one-shot binding + characters_available fan-out
+  `c09267f` (review BLOCK(4)->fix->BLOCK(1)->fix->verified; pytest 933); 9c bind fan-out
+  ordering (membership_changed room-wide first, then re-fan) `53a89b8` (PASS; pytest 935);
+  9b picker + composer gating `a2fc5ec` (BLOCK(D1->9c, D2)->fix->PASS; vitest 197).
+  Dirty-tree deviation (9c on 9b tree) recovered via coordinator stash-dance split.
 - Unit 8 chat fan-out + delivered ack (event chat_appended to all conns incl. sender; steer
   frame-free; closed-room Error; echo/chip removed; api doc in-unit) -- merged 2acea34;
   pytest 902, vitest 184.
