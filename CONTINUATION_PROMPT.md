@@ -52,15 +52,15 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 
 ## Status
 
-- Master tip: `77c2b37` (feat(web): unit 6 -- markdown rendering). Test
-  baseline: pytest **899 passing** (repo lane) + vitest **168 passing** (frontend/web lane,
+- Master tip: `13f4c68` (feat(web): unit 7b). Test
+  baseline: pytest **899 passing** (repo lane) + vitest **181 passing** (frontend/web lane,
   `npm run test`). `master` pushed; working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
 - Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): ALL DONE. The web frontend
   slice is complete end-to-end (scaffold -> transport -> join/lobby -> game table).
-- Single immediate next action: UNIT 7 phase 2 (vision-model critique of the phase-1
-  shots), then the Web UX program below, in order.
+- Single immediate next action: unit 8 design draft (chat fan-out/ack wire proposal) for
+  stakeholder ratification; then unit 9 design; then implementation units.
 
 ## TODO
 
@@ -71,13 +71,12 @@ Stakeholder tested the docker build manually and ruled on four workstreams (in o
 - **UNIT 6 -- markdown rendering, ALL stage lines** -- DONE, merged `77c2b37`
   (react-markdown 10.1.0 + rehype-sanitize 6.0.0, MarkdownLine house-token mapping,
   narration + player/steer chat bodies; review PASS B1-B5; vitest baseline 168).
-- **UNIT 7 -- controls clarity**, informed by the vision-model walkthrough. Phase 1 DONE:
-  14 screenshots + session log at /tmp/dnt_vision_shots/ + /tmp/dnt_vision_session.md
-  (headless Firefox, DM+2 players, full session script). Phase 2 PENDING: delegate the
-  vision model (`Swift-Qwen4-35B-A3B-Basalt-Vision` at http://localhost:8080/v1) to critique
-  the shots as a first-time user; then design + implement fixes. Recon suspects:
-  /tmp/dnt_ux_recon.md (Run-turn-disabled-without-reason, close-room confirm w/o cancel,
-  composer teaches nothing, roster toggle lacks testid).
+- **UNIT 7 -- controls clarity** -- 7a DONE merged `5b950d6` (stage empty state + roster
+  "You" badge + "no character" wording) + 7b DONE merged `13f4c68` (disabled-reason
+  captions, close-room cancel, full invite URL, mode captions, "turn: " ribbon prefix,
+  deck scroll, collapsible DM tools). Vision critique at /tmp/dnt_vision_critique.md;
+  triage rejected: RPG-system selector, kick/promote, turn indicator, timestamps, removing
+  the honest no-ack note (stays until unit 8). Vitest baseline 181.
 - **UNIT 8 -- chat must behave like a real chat** (stakeholder: "otherwise its crap"). TODAY:
   chat persists as `chat_appended` + feeds the DM's next turn via `recent_chat` (verified
   /tmp/dnt_chatchar_recon.md Q1) but has ZERO wire ack and NO live fan-out (frontend-api.md
@@ -270,6 +269,9 @@ queued unless the stakeholder picks one.
 
 ## Done (compressed archive -- one line per milestone; hashes are the record)
 
+- Unit 7a/7b controls clarity: stage empty state, roster You-badge + "no character",
+  disabled-reason captions, close-room cancel, full invite URL, mode captions, "turn: "
+  ribbon prefix, deck scroll, collapsible DM tools -- merged 5b950d6 + 13f4c68; vitest 181.
 - Unit 6 markdown rendering (all stage lines): react-markdown + rehype-sanitize, house-token
   mapping, review PASS -- merged 77c2b37; vitest 168.
 - Docker deployment + DEPLOY.md: caddy one-origin edge (SPA + /sse,/inbound,/health proxy),
