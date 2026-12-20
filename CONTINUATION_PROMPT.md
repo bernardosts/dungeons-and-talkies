@@ -52,15 +52,15 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 
 ## Status
 
-- Master tip: `13f4c68` (feat(web): unit 7b). Test
-  baseline: pytest **899 passing** (repo lane) + vitest **181 passing** (frontend/web lane,
+- Master tip: `2acea34` (feat: unit 8 -- chat fan-out + ack). Test
+  baseline: pytest **902 passing** (repo lane) + vitest **184 passing** (frontend/web lane,
   `npm run test`). `master` pushed; working tree: clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
 - Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): ALL DONE. The web frontend
   slice is complete end-to-end (scaffold -> transport -> join/lobby -> game table).
-- Single immediate next action: unit 8 design draft (chat fan-out/ack wire proposal) for
-  stakeholder ratification; then unit 9 design; then implementation units.
+- Single immediate next action: UNIT 9 implementation (character flow; design ratified,
+  defaults table approved by stakeholder).
 
 ## TODO
 
@@ -77,19 +77,16 @@ Stakeholder tested the docker build manually and ruled on four workstreams (in o
   deck scroll, collapsible DM tools). Vision critique at /tmp/dnt_vision_critique.md;
   triage rejected: RPG-system selector, kick/promote, turn indicator, timestamps, removing
   the honest no-ack note (stays until unit 8). Vitest baseline 181.
-- **UNIT 8 -- chat must behave like a real chat** (stakeholder: "otherwise its crap"). TODAY:
-  chat persists as `chat_appended` + feeds the DM's next turn via `recent_chat` (verified
-  /tmp/dnt_chatchar_recon.md Q1) but has ZERO wire ack and NO live fan-out (frontend-api.md
-  limitation 1). Needs a ratified wire change (D1 precedent): fan-out/ack design ->
-  backend -> frontend. Coordinator drafts the contract proposal; stakeholder ratifies.
-- **UNIT 9 -- character flow at join** (stakeholder: "no playing without a real character").
-  Requirements: a joining player with no associated character AND no available-character list
-  must create one; the available list is DM pre-created ("ready to use") characters; the DM
-  uses the same flow; backend must ENFORCE the character requirement; observer players =
-  FUTURE, out of scope. Today: impossible over the wire (join binds character_id=None;
-  `set_character` seam exists test-only, room_session.py:833-841; engine character tools are
-  DM-gated; /tmp/dnt_chatchar_recon.md Q2). DESIGN-FIRST unit: wire frames + join gating +
-  enforcement semantics; coordinator drafts design with open questions; stakeholder decides.
+- **UNIT 8 -- chat as a real chat** -- DONE, merged `2acea34` (live fan-out as
+  `chat_appended` event incl. sender = ack; steer frame-free; closed-room Error; echo +
+  chip removed; stale-chip fix; frontend-api.md updated IN-UNIT). Review BLOCK->fix->PASS;
+  pytest 902, vitest 184. Ratified defaults: no rate limit v1; DM sees chat live; one
+  round-trip for sender; web-only scope (CLI /say untouched). LESSON: frontend-api.md is a
+  SHIPPED-STATE doc ("code wins") -- doc touchpoints land WITH the code, never before it;
+  D1 ratification = stakeholder approval, recorded in commit message, not a pre-merged doc.
+- **UNIT 9 -- character flow at join** -- design DONE (/tmp/dnt_unit9_design.md), defaults
+  RATIFIED by stakeholder (one-shot binding; DM character cosmetic; unassigned-only list;
+  name-required create; 1:1). Implementation NEXT.
 - **Env facts from the walkthrough**: OpenRouter free-tier quota EXHAUSTED until
   2026-12-21T00:00Z -- docker LLM turns fail with a 429 banner until reset (external,
   not an app defect). ANOMALY A1 (open): action POSTs inert under headless scripted flows
@@ -269,6 +266,9 @@ queued unless the stakeholder picks one.
 
 ## Done (compressed archive -- one line per milestone; hashes are the record)
 
+- Unit 8 chat fan-out + delivered ack (event chat_appended to all conns incl. sender; steer
+  frame-free; closed-room Error; echo/chip removed; api doc in-unit) -- merged 2acea34;
+  pytest 902, vitest 184.
 - Unit 7a/7b controls clarity: stage empty state, roster You-badge + "no character",
   disabled-reason captions, close-room cancel, full invite URL, mode captions, "turn: "
   ribbon prefix, deck scroll, collapsible DM tools -- merged 5b950d6 + 13f4c68; vitest 181.
