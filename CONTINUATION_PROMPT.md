@@ -53,20 +53,32 @@ judge the unit against the spec. The web frontend design spec is `docs/mvp/front
 - Operational note: keep review delegations SLICE-SCOPED (2 reviewers on disjoint file sets,
   serialized) with TARGETED reads (git diff -- <file>, spec line ranges) -- an omnivore
   reviewer loading the whole diff + all specs at once died on context bloat (unit 5).
+- STAKEHOLDER COMMUNICATION CONTRACT (global rule, stakeholder-directed, lives in
+  ~/.pi/agent/APPEND_SYSTEM.md, effective next session): the stakeholder does NOT share
+  session context -- every report must be self-contained (explain terms on first use, spell
+  out abbreviations, never present bare internal IDs/paths/artifacts as if the reader has
+  seen them; plain terms before technical detail). Honor this in this artifact's tone too.
 
 ## Status
 
-- Master tip: `a2fc5ec` (unit 9b -- character frontend). UNPUSHED at refresh time --
-  coordinator pushes. Test baseline: pytest **935 passing** (repo lane) + vitest **197 passing**
-  (frontend/web lane, `npm run test`). Working tree: clean.
+- Master tip: `44c39b7` (continuation refresh), PUSHED. Branch `feature/bots-design`
+  (`ca5b348`, docs-only bots design brief) PUSHED, NOT merged -- awaiting stakeholder
+  ratification. Test baseline unchanged (bots branch is docs-only): pytest **935 passing**
+  (repo lane) + vitest **197 passing** (frontend/web lane, `npm run test`). Working tree:
+  clean.
 - GAP-2 implementation units 1-6 ALL merged. All four fragility gaps CLOSED (gap 1 proven
   live 2026-12-14, verdict PASS). Encounter seam (Seam-A/B/C) merged: scope.md:76 is now TRUE.
 - Web frontend plan (`docs/mvp/frontend-web.md`, Units 1-5): ALL DONE. The web frontend
   slice is complete end-to-end (scaffold -> transport -> join/lobby -> game table).
 - Web UX program (Units 6-9): COMPLETE -- all merged; nothing remaining.
-- Immediate next action: none queued. Pending: another docker rebuild after this refresh
-  (character-flow end-to-end manual check by the stakeholder); manual browser verification of
-  ANOMALY A1.
+- Immediate next action: present the 7 bots open questions to the stakeholder (or get
+  "defaults are fine"); on ratification merge `feature/bots-design` to master and implement
+  the bot process (TODO section (f)). Pending manual checks by the stakeholder: chat fan-out
+  + character picker flows (IN PROGRESS at session end); A1 action-button manual browser
+  check -- if the stakeholder reports action buttons working manually, A1 closes as a
+  test-harness artifact. Docker: stakeholder directed WIPE at session end
+  (`make -C docker wipe` -- destroys all game data); next session start fresh via
+  `make -C docker start` if needed.
 
 ## TODO
 
@@ -114,6 +126,33 @@ Stakeholder tested the docker build manually and ruled on four workstreams (in o
   not isolated; real-user impact UNVERIFIED -- manual browser check pending; see
   /tmp/dnt_vision_session.md "Anomalies"). A2: DM tool form never opens a gate (by design,
   no self-gating, host_bridge _on_dm_tool_call).
+- Manual UI testing by the stakeholder IN PROGRESS at session end: chat fan-out + character
+  picker flows (units 8-9 behavior); also the pending A1 manual browser check -- A1 closes as
+  a test-harness artifact if the stakeholder verifies action buttons work manually.
+
+### (f) AI player bots -- design recorded, AWAITING RATIFICATION
+
+Stakeholder asked for AI-controlled player bots ("think about it"). Design investigation done:
+`docs/mvp/bots-design.md` committed `ca5b348` on branch `feature/bots-design` (PUSHED, NOT
+merged -- do not assume it is on master). Recommendation: EXTERNAL bot clients over the
+frozen wire -- zero backend/wire changes; bots are ordinary clients that join, auto-bind a
+character, and chat on a cooldown; one JSON config; stdlib process mirroring
+`frontend/cli/client.py` (WireClient pattern). Edge flows formalized in doc section 7; 7
+open questions with proposed defaults + rationale in doc section 8:
+(1) human DM always present -- YES (`run_turn` is DM-only);
+(2) no roster bot marker for v1 (wire freeze; naming-convention fallback; marker = future
+ratification item);
+(3) host script now, docker sidecar later;
+(4) persist bot tokens per-bot (token issued once; re-join under a taken name is refused --
+persistence is the only resume path);
+(5) auto-create character on join (fallback: select);
+(6) respect the 5-player cap;
+(7) no DM-bot in v1.
+
+NEXT SESSION ACTION: present the 7 open questions to the stakeholder (or get "defaults are
+fine"); on ratification: merge `feature/bots-design` to master, implement the bot process +
+launcher + config as new units (localdev lane: implement -> adversarial review -> merge);
+docker sidecar optional.
 
 ### (a) Stakeholder decisions needed
 
@@ -260,11 +299,14 @@ Stakeholder tested the docker build manually and ruled on four workstreams (in o
 - LIVE RUN: start -> both containers healthy; smoke -> health PASS / index PASS / SSE PASS
   (stream stayed open); tear-down -> clean, volume preserved. Logs: /tmp/dnt_docker_*.txt.
 
-Immediate next actions: none queued. Web UX program Units 6-9 ALL merged (master tip
-`a2fc5ec`, unpushed at refresh). Docker: coordinator rebuilt after unit 8 (smoke 3/3); another
-rebuild pending after this refresh -- character-flow end-to-end manual check by the
-stakeholder. Remaining backlog is the deferred list in sections (b)/(c) below; nothing is
-queued unless the stakeholder picks one.
+Immediate next actions: present the 7 bots open questions to the stakeholder (TODO section
+(f)); on ratification merge `feature/bots-design` to master and implement the bot units.
+Master tip `44c39b7` (pushed). Docker: containers were RUNNING at http://localhost:8090;
+stakeholder directed WIPE at session end (`make -C docker wipe` destroys all game data);
+start fresh via `make -C docker start` next session if needed. Manual UI testing (chat
+fan-out + character picker flows; A1 action-button browser check) is in the stakeholder's
+hands. Remaining backlog is the deferred list in sections (b)/(c) below; nothing else is
+queued.
 
 ## Unit 5 record (game table, merged `6574376`) -- compressed
 
